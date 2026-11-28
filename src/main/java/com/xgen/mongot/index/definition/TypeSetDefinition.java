@@ -34,9 +34,18 @@ public record TypeSetDefinition(String name, List<FieldTypeDefinition> types)
   private static FieldTypeDefinition parseFieldType(DocumentParser parser)
       throws BsonParseException {
     var type = parser.getField(FieldTypeDefinition.Fields.TYPE).unwrap();
-    return type == FieldTypeDefinition.Type.VECTOR
-        ? TypeSetVectorFieldDefinition.fromBson(parser)
-        : FieldTypeDefinition.parseType(parser, type);
+    var field =
+        type == FieldTypeDefinition.Type.VECTOR
+            ? TypeSetVectorFieldDefinition.fromBson(parser)
+            : FieldTypeDefinition.parseType(parser, type);
+    if (field instanceof NumberFieldDefinition number && number.comparison().isPresent()) {
+      return parser
+          .getContext()
+          .handleSemanticError(
+              "numericComparison describes a static number mapping and cannot be used in a type"
+                  + " set");
+    }
+    return field;
   }
 
   public static TypeSetDefinition fromBson(DocumentParser parser) throws BsonParseException {

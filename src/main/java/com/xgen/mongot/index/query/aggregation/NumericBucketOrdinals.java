@@ -16,7 +16,6 @@ import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SortedNumericDocValues;
 import org.bson.BsonDouble;
-import org.bson.BsonInt64;
 import org.bson.BsonNumber;
 
 /**
@@ -25,19 +24,6 @@ import org.bson.BsonNumber;
  * preserves Lucene's sorted multi-value contract without buffering a document's values.
  */
 public final class NumericBucketOrdinals extends MultiLongValuesSource {
-  /** Whether encoding these boundaries directly in the selected column would lose precision. */
-  public static boolean hasInexactBoundary(TypeField type, List<BsonNumber> boundaries) {
-    return boundaries.stream()
-        .anyMatch(
-            boundary ->
-                type == TypeField.NUMBER_INT64_V2
-                    ? boundary.isDouble()
-                        && MqlComparator.compare(new BsonInt64(boundary.longValue()), boundary) != 0
-                    : boundary.isInt64()
-                        && MqlComparator.compare(new BsonDouble(boundary.doubleValue()), boundary)
-                            != 0);
-  }
-
   private record Column(String name, ImmutableLongArray edges) {
     static Column create(
         FieldPath path, Optional<FieldPath> root, TypeField type, List<BsonNumber> boundaries) {

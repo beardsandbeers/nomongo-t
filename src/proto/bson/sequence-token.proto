@@ -25,4 +25,7 @@ message ProtoSequenceToken {
   // Document meta _id (identical to the _id in MongoDB)
   // Marked as "optional" to maintain compatibility with the previous token format
   optional ProtoValue id = 4;
+
+  // Sort key positions that used exact cross-representation BSON numeric order.
+  repeated uint32 exact_numeric_positions = 5;
 }

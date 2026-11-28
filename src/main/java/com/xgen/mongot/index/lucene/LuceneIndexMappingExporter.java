@@ -10,6 +10,7 @@ import com.xgen.mongot.index.definition.FieldDefinition;
 import com.xgen.mongot.index.definition.FieldTypeDefinition;
 import com.xgen.mongot.index.definition.FieldTypeDefinition.Type;
 import com.xgen.mongot.index.definition.HierarchicalFieldDefinition;
+import com.xgen.mongot.index.definition.NumberFieldDefinition;
 import com.xgen.mongot.index.definition.SearchFieldDefinitionResolver;
 import com.xgen.mongot.index.definition.SearchIndexDefinition;
 import com.xgen.mongot.index.definition.SearchIndexVectorFieldDefinition;
@@ -26,6 +27,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -57,6 +59,8 @@ import org.jetbrains.annotations.Nullable;
 public final class LuceneIndexMappingExporter {
   private final SearchFieldDefinitionResolver resolver;
   private final AnalyzerMapping analyzers;
+  private final Set<String> exportedJoinColumns = new HashSet<>();
+  private final Set<String> sourceJoinPaths = new TreeSet<>();
   private final Map<String, List<List<String>>> vectorSourcePaths = new HashMap<>();
   private final Set<String> legacyPaths;
   private final Map<List<String>, ObservedField> scopes = new HashMap<>();
@@ -113,12 +117,22 @@ public final class LuceneIndexMappingExporter {
   }
 
   private BsonDocument mappings() {
-    return exportDocument(
-        this.resolver.indexDefinition.getMappings(),
-        new BsonDocument(),
-        this.scopes.getOrDefault(List.of(), new ObservedField()),
-        Optional.empty(),
-        Optional.empty());
+    this.sourceJoinPaths.addAll(
+        this.resolver.indexDefinition.getMappings().emptyIntegerJoinPaths());
+    var result =
+        exportDocument(
+            this.resolver.indexDefinition.getMappings(),
+            new BsonDocument(),
+            this.scopes.getOrDefault(List.of(), new ObservedField()),
+            Optional.empty(),
+            Optional.empty());
+    this.sourceJoinPaths.removeAll(this.exportedJoinColumns);
+    if (!this.sourceJoinPaths.isEmpty()) {
+      result.put(
+          "emptyIntegerJoinPaths",
+          new BsonArray(this.sourceJoinPaths.stream().map(BsonString::new).toList()));
+    }
+    return result;
   }
 
   /** Each set of fields and BSON source segments comes from the same pinned partition reader. */
@@ -191,13 +205,32 @@ public final class LuceneIndexMappingExporter {
                   FieldName.getEmbeddedRootPathOrThrow(field.name), path, type, dimensions)
               : isCovered(
                   definition.getMappings(), this.scopes.get(List.of()), path, type, dimensions);
-      if (!covered && couldHaveLiveOlderValue(leaf, field, path, nameLookup)) throw uncovered(path);
+      if (!covered && couldHaveLiveOlderValue(leaf, field, path, nameLookup)) {
+        // A flat root key has one possible spelling. A typed column must still prove that an
+        // older live document populated it. Dotted and embedded names need exact path evidence.
+        if (path.contains(".")
+            || FieldName.EmbeddedField.isTypeOf(field.name)
+            || !hasProvenLiveOlderValue(leaf, field)) {
+          throw uncovered(path);
+        }
+        if (type.isPresent()) {
+          observeLegacyRoot(field, FieldPath.newRoot(path), physical.get(), type.get());
+        } else {
+          descend(
+                      this.scopes.computeIfAbsent(List.of(), unused -> new ObservedField()),
+                      List.of(path))
+                  .present =
+              true;
+        }
+      }
     }
     if (names == null) return;
     var it = names.iterator();
     while (it.next() != null) {
       String path = it.term().utf8ToString();
-      if (!coveredPresence(path) && hasLiveOlderPosting(leaf, it)) throw uncovered(path);
+      if (!coveredPresence(path) && hasLiveOlderPosting(leaf, it)) {
+        throw uncovered(path);
+      }
     }
   }
 
@@ -226,6 +259,23 @@ public final class LuceneIndexMappingExporter {
           dimensions)) return false;
     }
     return true;
+  }
+
+  private static boolean hasProvenLiveOlderValue(LeafReader leaf, FieldInfo field)
+      throws IOException {
+    var docs = fieldDocuments(leaf, field);
+    if (docs != null) {
+      return intersectsLive(leaf, docs, currentDocuments(leaf));
+    }
+    long excluded =
+        (long) leaf.numDeletedDocs()
+            + leaf.docFreq(new Term(MappingObservations.NAME, new BytesRef()));
+    var points = leaf.getPointValues(field.name);
+    if (points != null && points.getDocCount() > excluded) {
+      return true;
+    }
+    // A term-only flat field exposes a document count without enumerating any indexed value.
+    return leaf.getDocCount(field.name) > excluded;
   }
 
   private boolean couldHaveLiveOlderValue(
@@ -738,6 +788,9 @@ public final class LuceneIndexMappingExporter {
       var mapping = exportField(effective.get(), configured.isPresent(), child, path, embeddedRoot);
       if (!mapping.isEmpty()) {
         fields.put(name, mapping.size() == 1 ? mapping.getFirst() : new BsonArray(mapping));
+        if (embeddedRoot.isEmpty() && this.resolver.hasIntegerJoinContributor(path)) {
+          this.sourceJoinPaths.add(path.toString());
+        }
       }
     }
     result.put("dynamic", BsonBoolean.FALSE);
@@ -763,6 +816,15 @@ public final class LuceneIndexMappingExporter {
       }
       @Var BsonDocument mapping = typeDefinition.toBson();
       switch (typeDefinition) {
+        case NumberFieldDefinition number -> {
+          if (embeddedRoot.isEmpty() && number.indexesIntegerJoinKeys()) {
+            this.exportedJoinColumns.add(path.toString());
+          }
+          var comparison = this.resolver.numericComparison(path, embeddedRoot);
+          if (comparison.isPresent()) {
+            mapping = new NumberFieldDefinition(number.options(), comparison).toBson();
+          }
+        }
         case StringFieldDefinition string -> {
           fixStringAnalysis(
               mapping, FieldName.TypeField.STRING.getLuceneFieldName(path, embeddedRoot));

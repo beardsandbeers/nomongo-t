@@ -19,7 +19,7 @@ class DynamicTypeSetPrefixMap<T> {
   private final FieldPath root;
 
   static FieldPath rootPath(MappingVersion version) {
-    return version == MappingVersion.SCOPED ? SCOPED_ROOT : LEGACY_ROOT;
+    return version.usesScopedAnalysis() ? SCOPED_ROOT : LEGACY_ROOT;
   }
 
   DynamicTypeSetPrefixMap(ImmutableMap<String, T> prefixToAnalyzer, MappingVersion version) {

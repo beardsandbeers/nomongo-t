@@ -100,6 +100,17 @@ public record StringFieldDefinition(
             .withDefault(Collections.emptyMap());
   }
 
+  /** Persistent discriminator for incompatible Lucene postings and norms. */
+  public record Layout(IndexOptions options, NormsOptions norms) {
+    public String key() {
+      return this.options.name() + "_" + this.norms.name();
+    }
+  }
+
+  public Layout layout() {
+    return new Layout(this.indexOptions, this.norms);
+  }
+
   public enum IndexOptions {
     DOCS,
     FREQS,

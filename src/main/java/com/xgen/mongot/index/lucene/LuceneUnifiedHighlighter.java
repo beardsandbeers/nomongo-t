@@ -17,10 +17,12 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.stream.Collectors;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.index.FieldInfo;
@@ -101,7 +103,11 @@ class LuceneUnifiedHighlighter {
   public void assertHighlightedTermsValid() throws InvalidQueryException {
     Set<Term> potentialHighlightTerms =
         PublicUnifiedHighlighter.extractTerms(this.searchQuery).stream()
-            .filter(term -> this.highlight.resolvedLuceneFieldNames().contains(term.field()))
+            .filter(
+                term ->
+                    this.highlight.resolvedLuceneFieldNames().stream()
+                        .map(FieldName::highlightSource)
+                        .anyMatch(term.field()::equals))
             .collect(Collectors.toUnmodifiableSet());
 
     for (Term term : potentialHighlightTerms) {
@@ -155,14 +161,37 @@ class LuceneUnifiedHighlighter {
       docSearchHighlights.add(new ArrayList<>());
     }
 
-    mergeSearchHighlightsArray(searchHighlightsArrayByFieldMap, docSearchHighlights);
+    // Several physical posting layouts may contribute passages to one public path.
+    var splitPaths =
+        searchHighlightsArrayByFieldMap.keySet().stream()
+            .filter(
+                name ->
+                    !FieldName.withoutStringLayout(FieldName.highlightSource(name))
+                        .equals(FieldName.highlightSource(name)))
+            .map(LuceneUnifiedHighlighter::fromLuceneStringOrAutocompleteFieldName)
+            .collect(Collectors.toSet());
+    mergeSearchHighlightsArray(
+        splitPaths.isEmpty()
+            ? searchHighlightsArrayByFieldMap
+            : new TreeMap<>(searchHighlightsArrayByFieldMap),
+        docSearchHighlights);
 
     // Lucene's UnifiedHighlighter returns a HashMap whose iteration order depends on field-name
     // hashes and the map's internal capacity (sized to the resolved field count). That order is
     // not a contract we want to expose, and it can shift between shard topologies and Lucene/JDK
     // versions. Sort each doc's highlights by path so callers (and tests) see a stable order.
     for (List<SearchHighlight> doc : docSearchHighlights) {
-      doc.sort(BY_PATH);
+      if (!splitPaths.isEmpty()) {
+        var counts = new HashMap<StringPath, Integer>();
+        doc.sort(
+            BY_PATH.thenComparingDouble(hit -> splitPaths.contains(hit.path()) ? -hit.score() : 0));
+        doc.removeIf(
+            hit ->
+                splitPaths.contains(hit.path())
+                    && counts.merge(hit.path(), 1, Integer::sum) > this.highlight.maxNumPassages());
+      } else {
+        doc.sort(BY_PATH);
+      }
     }
 
     return docSearchHighlights;
@@ -183,7 +212,8 @@ class LuceneUnifiedHighlighter {
   }
 
   @VisibleForTesting
-  static StringPath fromLuceneStringOrAutocompleteFieldName(String luceneFieldName) {
+  static StringPath fromLuceneStringOrAutocompleteFieldName(String name) {
+    String luceneFieldName = FieldName.highlightSource(name);
     if (FieldName.TypeField.STRING.isTypeOf(luceneFieldName)) {
       return new StringFieldPath(
           FieldPath.parse(FieldName.TypeField.STRING.stripPrefix(luceneFieldName)));

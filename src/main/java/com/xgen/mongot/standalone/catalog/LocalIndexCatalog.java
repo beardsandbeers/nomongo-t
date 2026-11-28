@@ -100,7 +100,7 @@ public final class LocalIndexCatalog implements Closeable {
         this.versioned = document.containsKey("catalogVersion");
         if (this.versioned) {
           int version = document.getInt32("catalogVersion").getValue();
-          if (version < 2 || version > 5) {
+          if (version < 2 || version > 6) {
             throw new IOException("Unsupported standalone catalog version " + version);
           }
           if (version >= 3) {
@@ -646,6 +646,19 @@ public final class LocalIndexCatalog implements Closeable {
     }
   }
 
+  private static int requiredCatalogVersion(SearchIndexDefinition search) {
+    if (search.getMappingVersion() == SearchIndexDefinition.MappingVersion.BSON_PATHS
+        || search.carriesBsonPathSyntax()) {
+      return 6;
+    }
+    if (search.getMappingVersion() != SearchIndexDefinition.MappingVersion.LEGACY
+        || search.declaresVectorTypeSet()
+        || search.hasStaticBsonVectorOnlyFields()) {
+      return 5;
+    }
+    return 4;
+  }
+
   private void save(
       LinkedHashMap<String, IndexDefinition> updated,
       LinkedHashMap<String, IndexMigration> changes) {
@@ -677,7 +690,7 @@ public final class LocalIndexCatalog implements Closeable {
       LinkedHashMap<String, IndexSchemaUpdate> schemas) {
     StandaloneDefinitionValidator.validateCatalog(new ArrayList<>(updated.values()));
     // All durable references must be readable, including the source of an unfinished update.
-    boolean requiresV5 =
+    int requiredVersion =
         Stream.of(
                 updated.values().stream(),
                 initializations.values().stream().map(IndexInitialization::definition),
@@ -694,15 +707,13 @@ public final class LocalIndexCatalog implements Closeable {
                                 schema.source().getIndexDefinition(),
                                 schema.target().getIndexDefinition())))
             .flatMap(stream -> stream)
-            .anyMatch(
-                def ->
-                    def instanceof SearchIndexDefinition search
-                        && (search.getMappingVersion()
-                                != SearchIndexDefinition.MappingVersion.LEGACY
-                            || search.declaresVectorTypeSet()
-                            || search.hasStaticBsonVectorOnlyFields()));
+            .filter(SearchIndexDefinition.class::isInstance)
+            .map(SearchIndexDefinition.class::cast)
+            .mapToInt(LocalIndexCatalog::requiredCatalogVersion)
+            .max()
+            .orElse(4);
     boolean useVersioned =
-        requiresV5
+        requiredVersion > 4
             || this.versioned
             || !changes.isEmpty()
             || !initializations.isEmpty()
@@ -712,7 +723,7 @@ public final class LocalIndexCatalog implements Closeable {
             useVersioned ? "entries" : "indexes",
             new BsonArray(updated.values().stream().map(IndexDefinition::toBson).toList()));
     if (useVersioned) {
-      content.append("catalogVersion", new BsonInt32(requiresV5 ? 5 : 4));
+      content.append("catalogVersion", new BsonInt32(requiredVersion));
       content.append(
           "schemas",
           new BsonArray(schemas.values().stream().map(IndexSchemaUpdate::toBson).toList()));

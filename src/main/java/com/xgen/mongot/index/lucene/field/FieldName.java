@@ -57,6 +57,7 @@ public class FieldName {
     EMBEDDED_ROOT("embeddedRoot"),
     FIELD_NAMES("fieldNames"),
     ID("_id"),
+    INTEGER_JOIN("integerJoin"),
     PARENT_FIELD("parentField"),
     /** Internal meta field used to encode null/noData ordering for index sort. */
     NULLNESS("nullness"),
@@ -232,7 +233,8 @@ public class FieldName {
       return name.startsWith(INFERRED_PREFIX);
     }
 
-    private static String withoutScope(String fieldName) {
+    private static String withoutScope(String physical) {
+      String fieldName = withoutStringLayout(physical);
       if (isInferredVectorField(fieldName)) {
         int separator = fieldName.indexOf(':', INFERRED_PREFIX.length());
         return separator < 0 ? fieldName : fieldName.substring(separator + 1);
@@ -356,7 +358,7 @@ public class FieldName {
     private static final int PREFIX_UTF_8_CODE_UNIT_COUNT = PREFIX.length();
 
     public static boolean isTypeOf(String luceneFieldName) {
-      return luceneFieldName.startsWith(PREFIX);
+      return withoutStringLayout(luceneFieldName).startsWith(PREFIX);
     }
 
     /**
@@ -368,7 +370,7 @@ public class FieldName {
       return fieldName ->
           embeddedRoot
               .map(FieldName.EmbeddedField::getPrefix)
-              .map(fieldName::startsWith)
+              .map(withoutStringLayout(fieldName)::startsWith)
               .orElse(!isTypeOf(fieldName));
     }
 
@@ -438,7 +440,8 @@ public class FieldName {
      * detail.
      */
     @VisibleForTesting
-    static String stripPrefix(String fieldName) {
+    static String stripPrefix(String physical) {
+      String fieldName = withoutStringLayout(physical);
       if (!fieldName.startsWith(PREFIX)) {
         return fieldName;
       }
@@ -465,7 +468,8 @@ public class FieldName {
           StandardCharsets.UTF_8);
     }
 
-    private static String getEmbeddedRoot(String fieldName) {
+    private static String getEmbeddedRoot(String physical) {
+      String fieldName = withoutStringLayout(physical);
       if (!fieldName.startsWith(PREFIX)) {
         return fieldName;
       }
@@ -490,6 +494,29 @@ public class FieldName {
     }
   }
 
+  private static final String HIGHLIGHT_PREFIX = "$meta/storedHighlight/";
+
+  public static String storedHighlightField(String physical) {
+    return HIGHLIGHT_PREFIX + physical;
+  }
+
+  public static String highlightSource(String field) {
+    return field.startsWith(HIGHLIGHT_PREFIX) ? field.substring(HIGHLIGHT_PREFIX.length()) : field;
+  }
+
+  private static final String STRING_LAYOUT = "$stringLayout:";
+
+  /** Layout precedes the entire ordinary field name so BSON keys can contain any delimiter. */
+  public static String stringLayoutField(String ordinary, String layout) {
+    return STRING_LAYOUT + layout + "/" + ordinary;
+  }
+
+  public static String withoutStringLayout(String physical) {
+    return physical.startsWith(STRING_LAYOUT)
+        ? physical.substring(physical.indexOf('/') + 1)
+        : physical;
+  }
+
   /** Returns the field name to be stored in lucene documents for the given StringPath. */
   public static String getLuceneFieldNameForStringPath(
       StringPath stringPath, Optional<FieldPath> embeddedRoot) {
@@ -500,7 +527,8 @@ public class FieldName {
     };
   }
 
-  public static String stripAnyPrefixFromLuceneFieldName(String luceneFieldName) {
+  public static String stripAnyPrefixFromLuceneFieldName(String physical) {
+    String luceneFieldName = withoutStringLayout(physical);
     if (EmbeddedField.isTypeOf(luceneFieldName)) {
       String withoutPrefix = EmbeddedField.stripPrefix(luceneFieldName);
 
@@ -559,13 +587,14 @@ public class FieldName {
    * TypeFields or MultiFields, and can optionally be embedded. This method does not handle
    * StaticField or MetaField types.
    *
-   * @param luceneFieldName The full Lucene field name, e.g., "$embedded:3/foo/$type:token/foo.bar"
-   *     or "$multi/field0.multi0".
+   * @param physical The full Lucene field name, e.g., "$embedded:3/foo/$type:token/foo.bar" or
+   *     "$multi/field0.multi0".
    * @return A {@link Components} object containing the extracted components.
    * @throws IllegalArgumentException if the field name does not conform to the expected format
    *     (i.e., not a TypeField or MultiField, or an invalid embedded structure).
    */
-  public static Components extractFieldNameComponents(String luceneFieldName) {
+  public static Components extractFieldNameComponents(String physical) {
+    String luceneFieldName = withoutStringLayout(physical);
     // 1. Check for Embedded Field first
     if (EmbeddedField.isTypeOf(luceneFieldName)) {
       try {
@@ -618,6 +647,10 @@ public class FieldName {
               "Field name does not contain a valid TypeField or MultiField component: %s",
               fieldName));
     }
+  }
+
+  public static String integerJoinField(FieldPath path) {
+    return MetaField.INTEGER_JOIN.getLuceneFieldName() + "/" + path;
   }
 
   public static String getNullnessFieldName(FieldPath path) {

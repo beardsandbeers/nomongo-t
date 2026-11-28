@@ -1,8 +1,5 @@
 package com.xgen.mongot.index.lucene.query;
 
-import static com.xgen.mongot.index.lucene.field.FieldName.getLuceneFieldNameForStringPath;
-
-import com.xgen.mongot.index.lucene.field.FieldName;
 import com.xgen.mongot.index.lucene.query.context.SearchQueryFactoryContext;
 import com.xgen.mongot.index.lucene.query.util.BooleanComposer;
 import com.xgen.mongot.index.lucene.query.util.SafeQueryBuilder;
@@ -119,7 +116,14 @@ class TextQueryFactory {
                 singleQueryContext.getEmbeddedRoot(),
                 operator.paths(),
                 operator.query()))
-        .mapChecked(buildSingle, BooleanClause.Occur.SHOULD);
+        .mapChecked(
+            pq ->
+                pq.acrossFields(
+                    this.queryFactoryContext,
+                    singleQueryContext.getEmbeddedRoot(),
+                    operator.synonyms().isPresent() && matchCriteria == MatchCriteria.PHRASE_SLOP_0,
+                    buildSingle),
+            BooleanClause.Occur.SHOULD);
   }
 
   private Query createQuery(
@@ -133,9 +137,7 @@ class TextQueryFactory {
     BooleanClause.Occur occur = Check.isPresent(matchCriteria.occur, "occur");
     return builder
         .createBooleanQuery(
-            getLuceneFieldNameForStringPath(pq.getPath(), singleQueryContext.getEmbeddedRoot()),
-            pq.getQuery(),
-            occur)
+            pq.fieldName(singleQueryContext.getEmbeddedRoot()), pq.getQuery(), occur)
         .orElse(MATCH_NO_DOCS_QUERY);
   }
 
@@ -164,8 +166,7 @@ class TextQueryFactory {
     }
 
     // Now build a fuzzy query per token
-    String field =
-        getLuceneFieldNameForStringPath(pq.getPath(), singleQueryContext.getEmbeddedRoot());
+    String field = pq.fieldName(singleQueryContext.getEmbeddedRoot());
 
     if (tokens.size() == 1) {
       return new FuzzyQuery(
@@ -209,9 +210,7 @@ class TextQueryFactory {
     Optional<Query> synonymQuery =
         synonymQueryBuilder
             .createBooleanQuery(
-                getLuceneFieldNameForStringPath(pq.getPath(), singleQueryContext.getEmbeddedRoot()),
-                pq.getQuery(),
-                occur)
+                pq.fieldName(singleQueryContext.getEmbeddedRoot()), pq.getQuery(), occur)
             .map(TextQueryFactory::rewriteBooleanQueryToDismaxForSynonymTerm);
 
     if (synonymQuery.isEmpty()) {
@@ -224,9 +223,7 @@ class TextQueryFactory {
 
     Optional<Query> exactMatchQuery =
         originalQueryBuilder.createBooleanQuery(
-            getLuceneFieldNameForStringPath(pq.getPath(), singleQueryContext.getEmbeddedRoot()),
-            pq.getQuery(),
-            occur);
+            pq.fieldName(singleQueryContext.getEmbeddedRoot()), pq.getQuery(), occur);
 
     // If the underlying synonym query contains Lucene PhraseQuery or MultiPhraseQuery, check that
     // the queried path is indexed with position information.
@@ -292,10 +289,7 @@ class TextQueryFactory {
             synonymMappingName, pq.getPath(), singleQueryContext.getEmbeddedRoot());
 
     try (TokenStream queryGraph =
-        analyzer.tokenStream(
-            FieldName.getLuceneFieldNameForStringPath(
-                pq.getPath(), singleQueryContext.getEmbeddedRoot()),
-            pq.getQuery())) {
+        analyzer.tokenStream(pq.fieldName(singleQueryContext.getEmbeddedRoot()), pq.getQuery())) {
       TokenStreamToTermAutomatonQuery termAutomatonQuery = new TokenStreamToTermAutomatonQuery();
       // Do not preserve position increments. Enabling position increments disallows creation of
       // queries from token streams with holes in them
@@ -305,9 +299,7 @@ class TextQueryFactory {
           () ->
               SafeTermAutomatonQueryWrapper.create(
                   termAutomatonQuery.toQuery(
-                      FieldName.getLuceneFieldNameForStringPath(
-                          pq.getPath(), singleQueryContext.getEmbeddedRoot()),
-                      queryGraph)),
+                      pq.fieldName(singleQueryContext.getEmbeddedRoot()), queryGraph)),
           IOException.class);
     } catch (IllegalArgumentException | IOException e) {
       // The synonym analyzer yielded an empty tokenstream since the synonym mapping was empty, so

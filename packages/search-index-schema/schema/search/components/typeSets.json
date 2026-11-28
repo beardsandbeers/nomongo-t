@@ -57,7 +57,10 @@
               "$ref": "mappings/fields/geo.json"
             },
             {
-              "$ref": "mappings/fields/number.json"
+              "allOf": [
+                { "$ref": "mappings/fields/number.json" },
+                { "not": { "required": ["numericComparison"] } }
+              ]
             },
             {
               "$ref": "mappings/fields/objectId.json"

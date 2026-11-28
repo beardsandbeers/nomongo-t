@@ -69,6 +69,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.TreeMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -78,6 +79,9 @@ import java.util.stream.IntStream;
 import org.apache.lucene.search.IndexSearcher;
 import org.bson.BsonArray;
 import org.bson.BsonDocument;
+import org.bson.BsonInt32;
+import org.bson.BsonString;
+import org.bson.BsonValue;
 import org.bson.RawBsonDocument;
 import org.junit.Rule;
 import org.junit.Test;
@@ -3569,6 +3573,304 @@ public class StandaloneGrpcServerTest {
     }
   }
 
+  @Test
+  public void search_integerJoin_mustNotMatchFractionalAlias() throws Exception {
+    try (var f = new Fixture(data())) {
+      String mapping =
+          """
+          {mappings:{dynamic:{typeSet:'literal'},fields:{
+            a:{type:'document',dynamic:{typeSet:'nested'}},
+            fk:{type:'number',representation:'int64',indexDoubles:false}}},
+           typeSets:[{name:'literal',types:[{type:'vector',similarity:'euclidean'},
+                          {type:'number',representation:'int64'}]},
+                     {name:'nested',types:[{type:'number',representation:'int64',
+                                           indexDoubles:false}]}]}
+          """;
+      String id = f.create("integer-join", mapping);
+      f.upsert(id, "{_id:1,'a.b':42.75}");
+      f.upsert(id, "{_id:2,a:{b:42}}");
+      f.upsert(id, "{_id:3,fk:42}");
+
+      var hits =
+          f.query(
+                  id,
+                  "{compound:{filter:[{join:{localField:'a.b',foreignField:'fk',"
+                      + "operator:{equals:{path:'fk',value:42}}}}]}}")
+              .getArray("results");
+
+      assertThat(hits.stream().map(h -> h.asDocument().getNumber("_id").intValue()).toList())
+          .containsExactly(2);
+    }
+  }
+
+  @Test
+  public void search_integerJoinSparseForeignAlias_preservesEmptyDomainOnReplay() throws Exception {
+    try (var f = new Fixture(data())) {
+      String original =
+          f.create(
+              "sparse-join",
+              "{mappings:{dynamic:{typeSet:'lossy'},fields:{a:{type:'document',"
+                  + "dynamic:{typeSet:'clean'}},"
+                  + "fk:{type:'number',representation:'int64',indexDoubles:false}}},"
+                  + "typeSets:[{name:'lossy',types:[{type:'number',representation:'int64'}]},"
+                  + "{name:'clean',types:[{type:'number',representation:'int64',"
+                  + "indexDoubles:false}]}]}");
+      String fractional = "{_id:1,'a.b':42.75}";
+      String localKey = "{_id:2,fk:42}";
+      f.upsert(original, fractional);
+      f.upsert(original, localKey);
+      var exported = exportMappings(f, original);
+      var mappings = BsonDocument.parse(exported.getMappingsJson());
+      assertThat(mappings.getArray("emptyIntegerJoinPaths")).contains(new BsonString("a.b"));
+      String replay = f.create("sparse-replay", exported.getDefinitionJson());
+      f.upsert(replay, fractional);
+      f.upsert(replay, localKey);
+
+      String query =
+          "{compound:{filter:[{join:{localField:'fk',foreignField:'a.b',operator:{"
+              + "exists:{path:'a.b'}}}}]}}";
+      assertThat(f.query(original, query).getArray("results")).isEmpty();
+      assertThat(f.query(replay, query).getArray("results")).isEmpty();
+      assertThat(BsonDocument.parse(exportMappings(f, replay).getMappingsJson()))
+          .isEqualTo(mappings);
+      f.upsert(original, "{_id:3,a:{b:[42,42]}}");
+      assertThat(
+              f.query(original, query).getArray("results").stream()
+                  .map(hit -> hit.asDocument().getInt32("_id").getValue())
+                  .toList())
+          .containsExactly(2);
+    }
+  }
+
+  @Test
+  public void search_multiHighlightWithUnmappedSibling_marksMatchedText() throws Exception {
+    try (var f = new Fixture(data())) {
+      String id =
+          f.create(
+              "highlight",
+              ALIAS_TYPE_SETS.formatted(
+                  "{type:'string',store:true}",
+                  "{type:'string',store:true,multi:{exact:{type:'string',analyzer:"
+                      + "'lucene.keyword'}}}"));
+      f.upsert(id, "{_id:1,'a.b':'LEFT',a:{b:'blue'}}");
+
+      var response =
+          f.query(
+              id,
+              "{text:{path:{value:'a.b',multi:'exact'},query:'blue'},"
+                  + "highlight:{path:{value:'a.b',multi:'exact'}}}");
+      var text =
+          response
+              .getArray("results")
+              .getFirst()
+              .asDocument()
+              .getArray("$searchHighlights")
+              .getFirst()
+              .asDocument()
+              .getArray("texts")
+              .getFirst()
+              .asDocument();
+
+      assertThat(text.getString("value").getValue()).isEqualTo("blue");
+    }
+  }
+
+  @Test
+  public void search_moreLikeThisWithMultiAlias_preservesHitsOnReplay() throws Exception {
+    try (var f = new Fixture(data())) {
+      String original =
+          f.create(
+              "like",
+              ALIAS_TYPE_SETS.formatted(
+                  "{type:'string',analyzer:'lucene.keyword',multi:{words:{type:"
+                      + "'string',analyzer:'lucene.standard'}}}",
+                  "{type:'string',analyzer:'lucene.keyword'}"));
+      List<String> docs =
+          List.of(
+              "{_id:1,'a.b':'blue sky'}",
+              "{_id:2,'a.b':'blue sea'}",
+              "{_id:3,a:{b:'orange tree'}}");
+      for (String doc : docs) {
+        f.upsert(original, doc);
+      }
+      String replay = f.create("like-replay", exportMappings(f, original).getDefinitionJson());
+      for (String doc : docs) {
+        f.upsert(replay, doc);
+      }
+      String query = "{moreLikeThis:{like:{a:{b:'blue boat'}}}}";
+
+      for (String index : List.of(original, replay)) {
+        assertThat(
+                f.query(index, query).getArray("results").stream()
+                    .map(hit -> hit.asDocument().getInt32("_id").getValue())
+                    .toList())
+            .containsExactly(1, 2);
+      }
+    }
+  }
+
+  @Test
+  public void searchMeta_unaliasedInt64FractionalRange_isIndependentOfPathDepth() throws Exception {
+    try (var f = new Fixture(data())) {
+      String id =
+          f.create(
+              "depth",
+              """
+              {mappings:{dynamic:false,fields:{flat:{type:'number',representation:'int64'},
+                n:{type:'document',fields:{v:{type:'number',representation:'int64'}}}}}}
+              """);
+      f.upsert(id, "{_id:1,flat:1,n:{v:1}}");
+      f.upsert(id, "{_id:2,flat:2,n:{v:2}}");
+      f.upsert(id, "{_id:3,flat:1,n:{v:1}}");
+      String facet = "{type:'number',path:'%s',boundaries:[1.5,2.5],default:'other'}";
+
+      for (String field : List.of("flat", "n.v")) {
+        assertThat(
+                facetBuckets(f, "depth", facet.formatted(field)).stream()
+                    .map(bucket -> bucket.asDocument().getNumber("count").intValue())
+                    .toList())
+            .containsExactly(2, 1)
+            .inOrder();
+      }
+    }
+  }
+
+  @Test
+  public void search_scopedSortWithSingleObservedNumericAlias_preservesHitsOnReplay()
+      throws Exception {
+    var flags = DynamicFeatureFlagRegistry.communityDefault();
+    try (var f =
+        new Fixture(
+            StandaloneConfig.development(data(), 0),
+            new io.grpc.Metadata(),
+            FeatureFlags.communityDefaults(),
+            flags)) {
+      flags.updateDynamicFeatureFlags(
+          List.of(enabledFlag(DynamicFeatureFlags.ENABLE_EMBEDDED_SCOPED_SORT)));
+      String id =
+          f.create(
+              "scoped",
+              """
+              {mappings:{fields:{title:{type:'string'},items:{type:'embeddedDocuments',
+                    dynamic:{typeSet:'literal'},
+                    fields:{a:{type:'document',dynamic:{typeSet:'nested'}}}}}},
+               typeSets:[{name:'literal',types:[{type:'vector',similarity:'euclidean'},
+                               {type:'number',representation:'int64'}]},
+                         {name:'nested',types:[{type:'number'}]}]}
+              """);
+      String high = "{_id:1,title:'coffee',items:[{'a.b':8}]}";
+      String low = "{_id:2,title:'coffee',items:[{'a.b':1}]}";
+      f.upsert(id, high);
+      f.upsert(id, low);
+      String replay = f.create("scoped-replay", exportMappings(f, id).getDefinitionJson());
+      f.upsert(replay, high);
+      f.upsert(replay, low);
+      String query =
+          "{text:{path:'title',query:'coffee'},sort:{'items.a.b':{order:1,"
+              + "embeddedDocument:{path:'items',operator:{exists:{path:'items.a.b'}}}}}}";
+
+      var expected = f.query(replay, query).getArray("results");
+      assertThat(expected.stream().map(h -> h.asDocument().getNumber("_id").intValue()).toList())
+          .containsExactly(2, 1)
+          .inOrder();
+      assertThat(f.query(id, query).getArray("results")).isEqualTo(expected);
+    }
+  }
+
+  @Test
+  public void upsert_acceptedAliasedStringOptions_canIndexBothSpellings() throws Exception {
+    try (var f = new Fixture(data())) {
+      String id =
+          f.create(
+              "options",
+              ALIAS_TYPE_SETS.formatted(
+                  "{type:'string',indexOptions:'docs'}", "{type:'string',indexOptions:'offsets'}"));
+      f.upsert(id, "{_id:1,'a.b':'blue'}");
+      f.upsert(id, "{_id:2,a:{b:'orange'}}");
+
+      assertThat(f.query(id, "{text:{path:'a.b',query:'orange'}}").getArray("results")).hasSize(1);
+    }
+  }
+
+  @Test
+  public void getIndexMappings_scalarOnlyAliases_preserveLiteralAndNestedValues() throws Exception {
+    try (var f = new Fixture(data())) {
+      String definition =
+          ALIAS_TYPE_SETS
+              .formatted("{type:'number',representation:'int64'}", "{type:'number'}")
+              .replace("{type:'vector',similarity:'euclidean'},", "");
+      assertFacetReplay(
+          f,
+          "scalar",
+          definition,
+          List.of("{_id:1,'a.b':1}", "{_id:2,a:{b:8}}"),
+          "{type:'number',path:'a.b',boundaries:[0,5,10]}",
+          List.of(1, 1));
+      String id = f.create("ordinary-dynamic", "{mappings:{dynamic:true}}");
+      f.upsert(id, "{_id:1,'a.b':1,a:{b:8}}");
+      var fields =
+          BsonDocument.parse(exportMappings(f, id).getMappingsJson()).getDocument("fields");
+      assertThat(fields.keySet()).containsAtLeast("a.b", "a");
+    }
+  }
+
+  @Test
+  public void search_incompatibleStringLayouts_preservePhraseTermsAndHighlightsOnReplay()
+      throws Exception {
+    try (var f = new Fixture(data())) {
+      String original =
+          f.create(
+              "variants",
+              ALIAS_TYPE_SETS.formatted(
+                  "{type:'string',indexOptions:'docs',norms:'omit'}",
+                  "{type:'string',indexOptions:'offsets'}"));
+      var documents =
+          List.of(
+              "{_id:1,'a.b':'red hat',a:{b:'blue bell'}}",
+              "{_id:2,'a.b':'blue bell'}",
+              "{_id:3,a:{b:'red hat'}}");
+      for (String document : documents) {
+        f.upsert(original, document);
+      }
+      String replay = f.create("variants-replay", exportMappings(f, original).getDefinitionJson());
+      for (String document : documents) {
+        f.upsert(replay, document);
+      }
+      for (String index : List.of(original, replay)) {
+        String both = "{text:{path:'a.b',query:'red blue',matchCriteria:'all'}}";
+        assertThat(
+                f.query(index, both).getArray("results").stream()
+                    .map(hit -> hit.asDocument().getInt32("_id").getValue())
+                    .toList())
+            .containsExactly(1);
+        String phrase = "{phrase:{path:'a.b',query:'blue bell'}}";
+        assertThat(
+                f.query(index, phrase).getArray("results").stream()
+                    .map(hit -> hit.asDocument().getInt32("_id").getValue())
+                    .toList())
+            .containsExactly(1);
+        assertThat(
+                f.query(index, "{queryString:{defaultPath:'a.b',query:'blue'}}")
+                    .getArray("results"))
+            .hasSize(2);
+        var highlighted =
+            f.query(index, "{text:{path:'a.b',query:'blue'},highlight:{path:'a.b'}}")
+                .getArray("results");
+        assertThat(highlighted).hasSize(2);
+        for (var hit : highlighted) {
+          assertThat(
+                  hit.asDocument().getArray("$searchHighlights").stream()
+                      .flatMap(passage -> passage.asDocument().getArray("texts").stream())
+                      .map(BsonValue::asDocument)
+                      .filter(text -> text.getString("type").getValue().equals("hit"))
+                      .map(text -> text.getString("value").getValue())
+                      .toList())
+              .containsExactly("blue");
+        }
+      }
+    }
+  }
+
   private static final String ALIAS_TYPE_SETS =
       """
       {mappings:{dynamic:{typeSet:'d'},fields:{a:{type:'document',dynamic:{typeSet:'s'}}}},
@@ -4084,6 +4386,11 @@ public class StandaloneGrpcServerTest {
             f.query(index, mixedDocumentQuery).getArray("results").getFirst().asDocument();
         assertThat(mixedDoc.getArray("$searchHighlights")).isNotEmpty();
         assertThat(mixedDoc.getArray("$searchHighlights").toString()).contains("blue");
+        var hidden =
+            f.query(index, "{text:{path:'a.b',query:'red'},highlight:{path:'a.b'}}")
+                .getArray("results");
+        assertThat(hidden).hasSize(1);
+        assertThat(hidden.getFirst().asDocument().getArray("$searchHighlights")).isEmpty();
       }
       var multi = "{value:'a.b',multi:'exact'}";
       for (String term : List.of("snow", "green", "blue")) {
@@ -4147,6 +4454,158 @@ public class StandaloneGrpcServerTest {
       var child = f.fieldStats(replay, 100, ".child").getFieldsList();
       assertThat(child).hasSize(1);
       assertThat(child.getFirst().getConfigured()).isTrue();
+    }
+  }
+
+  @Test
+  public void search_functionScore_readsEachScalarAliasBeforeAndAfterReplay() throws Exception {
+    try (var f = new Fixture(data())) {
+      var id =
+          f.create(
+              "score",
+              ALIAS_TYPE_SETS
+                  .formatted("{type:'number',representation:'int64'}", "{type:'number'}")
+                  .replace("fields:{a:", "fields:{tag:{type:'string'},a:"));
+      var documents =
+          List.of(
+              "{_id:1,tag:'all','a.b':7}",
+              "{_id:2,tag:'all',a:{b:9.0}}",
+              "{_id:3,tag:'all'}",
+              "{_id:4,tag:'all','a.b':[3,5]}",
+              "{_id:5,tag:'all','a.b':11,a:{b:15.0}}",
+              "{_id:6,tag:'all',a:{b:15.0},'a.b':11}");
+      for (var document : documents) {
+        f.upsert(id, document);
+      }
+      String replay = f.create("score-replay", exportMappings(f, id).getDefinitionJson());
+      for (var document : documents) {
+        f.upsert(replay, document);
+      }
+      String query =
+          "{text:{path:'tag',query:'all',score:{function:{path:{value:'a.b',undefined:1}}}}}";
+
+      var scoresByIndex = new ArrayList<Map<Integer, Double>>();
+      for (String index : List.of(id, replay)) {
+        var scores = new TreeMap<Integer, Double>();
+        for (var hit : f.query(index, query).getArray("results")) {
+          var result = hit.asDocument();
+          scores.put(
+              result.getNumber("_id").intValue(), result.getNumber("$searchScore").doubleValue());
+        }
+        scoresByIndex.add(scores);
+      }
+      var expected = Map.of(1, 7.0, 2, 9.0, 3, 1.0, 4, 1.0, 5, 11.0, 6, 11.0);
+      for (String index : List.of(id, replay)) {
+        var baseline = f.query(index, "{text:{path:'tag',query:'all'}}").getArray("results");
+        var unboosted = new TreeMap<Integer, Double>();
+        baseline.forEach(
+            hit ->
+                unboosted.put(
+                    hit.asDocument().getInt32("_id").getValue(),
+                    hit.asDocument().getNumber("$searchScore").doubleValue()));
+        var boosted =
+            f.query(index, "{text:{path:'tag',query:'all',score:{boost:{path:'a.b',undefined:1}}}}")
+                .getArray("results");
+        assertThat(boosted).hasSize(expected.size());
+        boosted.forEach(
+            hit -> {
+              int doc = hit.asDocument().getInt32("_id").getValue();
+              assertThat(hit.asDocument().getNumber("$searchScore").doubleValue())
+                  .isWithin(1e-5)
+                  .of(unboosted.get(doc) * expected.get(doc));
+            });
+      }
+      assertThat(scoresByIndex).containsExactly(expected, expected).inOrder();
+    }
+  }
+
+  @Test
+  public void search_legacyNumericReplay_usesOriginalScoreColumnOnSparseData() throws Exception {
+    try (var f = new Fixture(data())) {
+      var id =
+          f.create(
+              "legacy-numeric",
+              "{mappings:{fields:{tag:{type:'string'},a:{type:'document',fields:{b:{type:'number',"
+                  + "representation:'int64',numericComparison:'legacyDouble'}}}}}}");
+      f.upsert(id, "{_id:1,tag:'all',a:{b:7}}");
+      var result =
+          f.query(
+              id,
+              "{text:{path:'tag',query:'all',score:{function:{path:{value:'a.b',undefined:1}}}}}");
+      assertThat(
+              result
+                  .getArray("results")
+                  .getFirst()
+                  .asDocument()
+                  .getNumber("$searchScore")
+                  .doubleValue())
+          .isEqualTo(1.0);
+      var mapping =
+          BsonDocument.parse(exportMappings(f, id).getMappingsJson())
+              .getDocument("fields")
+              .getDocument("a")
+              .getDocument("fields")
+              .getDocument("b");
+      assertThat(mapping.getString("numericComparison").getValue()).isEqualTo("legacyDouble");
+    }
+  }
+
+  private static String createMixedPrecisionIndex(Fixture f, String name, int partitions)
+      throws Exception {
+    var definition =
+        BsonDocument.parse(
+            ALIAS_TYPE_SETS.formatted("{type:'number',representation:'int64'}", "{type:'number'}"));
+    definition.append("numPartitions", new BsonInt32(partitions));
+    var fields = definition.getDocument("mappings").getDocument("fields");
+    fields.append("tag", BsonDocument.parse("{type:'string'}"));
+    fields.append("tie", BsonDocument.parse("{type:'number',representation:'int64'}"));
+    var id = f.create(name, definition.toJson());
+    // With two partitions the writer routes BSON int32 IDs 1 and 3 to different partitions.
+    f.upsert(id, "{_id:1,tag:'all','a.b':NumberLong('9007199254740993'),tie:1}");
+    f.upsert(id, "{_id:3,tag:'all',a:{b:9007199254740992.0},tie:2}");
+    return id;
+  }
+
+  @Test
+  public void search_mixedNumericSort_comparesPrimaryKeyBeforeTiebreaker() throws Exception {
+    try (var f = new Fixture(data())) {
+      var orders = new ArrayList<List<Integer>>();
+      for (int partitions : List.of(1, 2)) {
+        var id = createMixedPrecisionIndex(f, "precision" + partitions, partitions);
+        for (int direction : List.of(1, -1)) {
+          var query =
+              "{text:{query:'all',path:'tag'},sort:{'a.b':%d,tie:%d}}"
+                  .formatted(direction, direction);
+          var hits = f.query(id, query).getArray("results");
+          orders.add(
+              hits.stream().map(hit -> hit.asDocument().getNumber("_id").intValue()).toList());
+        }
+      }
+      var ascending = List.of(3, 1);
+      var descending = List.of(1, 3);
+      assertThat(orders).containsExactly(ascending, descending, ascending, descending).inOrder();
+    }
+  }
+
+  @Test
+  public void searchMeta_mixedNumericMin_comparesValuesAcrossDocumentsExactly() throws Exception {
+    try (var f = new Fixture(data())) {
+      var actual = new ArrayList<BsonDocument>();
+      for (int partitions : List.of(1, 2)) {
+        String name = "extrema" + partitions;
+        createMixedPrecisionIndex(f, name, partitions);
+        var buckets =
+            facetBuckets(
+                f,
+                name,
+                "{type:'number',path:'tie',boundaries:[0,3],"
+                    + "aggregations:{lo:{type:'min',path:'a.b'},hi:{type:'max',path:'a.b'}}}");
+        var bucket = buckets.getFirst().asDocument();
+        actual.add(new BsonDocument("lo", bucket.get("lo")).append("hi", bucket.get("hi")));
+      }
+      var expected =
+          BsonDocument.parse("{lo:9007199254740992.0,hi:NumberLong('9007199254740993')}");
+      assertThat(actual).containsExactly(expected, expected).inOrder();
     }
   }
 

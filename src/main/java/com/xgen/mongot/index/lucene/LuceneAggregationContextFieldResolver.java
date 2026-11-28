@@ -46,6 +46,13 @@ public final class LuceneAggregationContextFieldResolver implements AggregationF
     this.tokenFields = tokenFields;
   }
 
+  @Override
+  public boolean usesExactNumericOrder(FieldPath path) {
+    return this.facetContext
+        .getFieldDefinitionResolver()
+        .usesExactNumericOrder(path, Optional.empty());
+  }
+
   public FieldDefinition getFieldDefinition(FieldPath path, Optional<FieldPath> returnScope)
       throws InvalidQueryException {
     return this.facetContext

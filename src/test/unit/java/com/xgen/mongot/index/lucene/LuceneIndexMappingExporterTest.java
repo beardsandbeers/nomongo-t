@@ -202,7 +202,7 @@ public class LuceneIndexMappingExporterTest {
                 com.xgen.mongot.index.definition.IndexDefinition.fromBson(current)
                     .asSearchDefinition()
                     .getMappingVersion())
-            .isEqualTo(MappingVersion.SCOPED);
+            .isEqualTo(MappingVersion.BSON_PATHS);
       }
     }
   }
@@ -460,6 +460,28 @@ public class LuceneIndexMappingExporterTest {
   private static BsonDocument snapshot(List<DirectoryReader> readers) throws IOException {
     return LuceneIndexMappingExporter.exportSnapshot(
         SearchIndexDefinitionBuilder.VALID_INDEX, IndexFormatVersion.CURRENT, readers);
+  }
+
+  @Test
+  public void exportSnapshot_unobservedOrdinaryField_requiresUniqueLiveSpelling() throws Exception {
+    try (var dir = new ByteBuffersDirectory();
+        var writer =
+            new IndexWriter(dir, new IndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE))) {
+      var flat = new Document();
+      flat.add(new StringField("$type:string/title", "known", Field.Store.NO));
+      writer.addDocument(flat);
+      try (var reader = DirectoryReader.open(writer)) {
+        assertThat(snapshot(List.of(reader)).getDocument("fields").containsKey("title")).isTrue();
+      }
+      var dotted = new Document();
+      dotted.add(new StringField("$type:string/a.b", "ambiguous", Field.Store.NO));
+      writer.addDocument(dotted);
+      try (var reader = DirectoryReader.open(writer)) {
+        assertThrows(
+            LuceneIndexMappingExporter.MappingExportException.class,
+            () -> snapshot(List.of(reader)));
+      }
+    }
   }
 
   @Test

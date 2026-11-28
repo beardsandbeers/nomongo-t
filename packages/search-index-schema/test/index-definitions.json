@@ -1,5 +1,36 @@
 [
   {
+    "name": "static exported alias with numeric read semantics",
+    "indexType": "search",
+    "valid": true,
+    "definition": {
+      "mappings": {
+        "dynamic": false,
+        "emptyIntegerJoinPaths": ["a.b"],
+        "fields": {
+          "a.b": { "type": "number", "representation": "int64", "numericComparison": "bson" }
+        }
+      }
+    }
+  },
+  {
+    "name": "numeric replay policy belongs to a static number declaration",
+    "indexType": "search",
+    "valid": false,
+    "definition": {
+      "typeSets": [{ "name": "n", "types": [{ "type": "number", "numericComparison": "bson" }] }],
+      "mappings": { "dynamic": { "typeSet": "n" } }
+    }
+  },
+  {
+    "name": "invalid numeric comparison option",
+    "indexType": "search",
+    "valid": false,
+    "definition": {
+      "mappings": { "fields": { "v": { "type": "number", "numericComparison": "unknown" } } }
+    }
+  },
+  {
     "name": "static Search vector with BSON-only input",
     "indexType": "search",
     "valid": true,

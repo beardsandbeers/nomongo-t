@@ -189,12 +189,8 @@ public class LuceneFacetContext {
       Optional<FieldPath> root,
       FieldName.TypeField type) {
     var path = FieldPath.parse(facet.path());
-    // An export may contain only the observed spelling. Compare against the same BSON
-    // boundaries even if the other representation is absent from the static mapping.
-    return path.isNested()
-        && v2Types.contains(type)
-        && (this.fieldDefinitionResolver.hasBothNumericRepresentations(path, root)
-            || NumericBucketOrdinals.hasInexactBoundary(type, facet.boundaries()));
+    return v2Types.contains(type)
+        && this.fieldDefinitionResolver.usesExactNumericBoundaries(path, root);
   }
 
   static LongRange[] ordinalRanges(FacetDefinition.BoundaryFacetDefinition<?> facet) {

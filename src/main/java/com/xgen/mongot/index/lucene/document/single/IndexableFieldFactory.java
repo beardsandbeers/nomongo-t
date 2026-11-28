@@ -22,7 +22,9 @@ import com.xgen.mongot.index.lucene.field.FieldValue;
 import com.xgen.mongot.index.lucene.util.AnalyzedText;
 import com.xgen.mongot.index.lucene.util.FieldTypeBuilder;
 import com.xgen.mongot.index.lucene.util.LuceneDoubleConversionUtils;
+import com.xgen.mongot.index.path.string.StringFieldPath;
 import com.xgen.mongot.index.path.string.StringMultiFieldPath;
+import com.xgen.mongot.index.path.string.StringPath;
 import com.xgen.mongot.util.FieldPath;
 import com.xgen.mongot.util.LoggableIdUtils;
 import com.xgen.mongot.util.bson.ByteUtils;
@@ -225,51 +227,59 @@ public class IndexableFieldFactory {
       FieldPath fieldPath,
       String value,
       StringFieldDefinition fieldDefinition) {
-    String luceneFieldName =
-        FieldName.TypeField.STRING.getLuceneFieldName(fieldPath, document.getEmbeddedRoot());
-    addSingleStringField(
-        document,
-        luceneFieldName,
-        value,
-        fieldDefinition.indexOptions(),
-        fieldDefinition.storeFlag(),
-        fieldDefinition.norms());
+    var basePath = new StringFieldPath(fieldPath);
+    addSingleStringField(document, basePath, value, fieldDefinition, fieldDefinition.storeFlag());
 
     // handle multi fields
     for (Map.Entry<String, StringFieldDefinition> entry : fieldDefinition.multi().entrySet()) {
       String multiName = entry.getKey();
       StringFieldDefinition multiDefinition = entry.getValue();
 
-      // Don't store the multi field if the base field is already stored.
+      var multiPath = new StringMultiFieldPath(fieldPath, multiName);
+      boolean separateStorage =
+          document instanceof DocumentWrapper search
+              && search
+                  .getResolver()
+                  .needsSeparateMultiStorage(multiPath, document.getEmbeddedRoot());
       addSingleStringField(
           document,
-          FieldName.MultiField.getLuceneFieldName(
-              new StringMultiFieldPath(fieldPath, multiName), document.getEmbeddedRoot()),
+          multiPath,
           value,
-          multiDefinition.indexOptions(),
-          multiDefinition.storeFlag() && !fieldDefinition.storeFlag(),
-          multiDefinition.norms());
+          multiDefinition,
+          multiDefinition.storeFlag() && (separateStorage || !fieldDefinition.storeFlag()));
     }
+  }
+
+  private static String stringFieldName(
+      AbstractDocumentWrapper document, StringPath path, StringFieldDefinition definition) {
+    var ordinary = FieldName.getLuceneFieldNameForStringPath(path, document.getEmbeddedRoot());
+    if (document instanceof DocumentWrapper search
+        && search.getResolver().stringLayouts(path, document.getEmbeddedRoot()).size() > 1) {
+      return FieldName.stringLayoutField(ordinary, definition.layout().key());
+    }
+    return ordinary;
   }
 
   private static void addSingleStringField(
       AbstractDocumentWrapper document,
-      String luceneFieldName,
+      StringPath path,
       String value,
-      StringFieldDefinition.IndexOptions indexOptions,
-      boolean store,
-      StringFieldDefinition.NormsOptions norms) {
-
+      StringFieldDefinition definition,
+      boolean store) {
+    String physical = stringFieldName(document, path, definition);
     FieldType fieldType =
         new FieldTypeBuilder()
-            .withIndexOptions(indexOptions)
+            .withIndexOptions(definition.indexOptions())
             .tokenized(true)
             .stored(store)
-            .omitNorms(norms == StringFieldDefinition.NormsOptions.OMIT)
+            .omitNorms(definition.norms() == StringFieldDefinition.NormsOptions.OMIT)
             .build();
-
-    IndexableField indexableField = new Field(luceneFieldName, value, fieldType);
-    document.put(indexableField);
+    if (document instanceof DocumentWrapper search
+        && search.getResolver().needsHighlightProjection(path, document.getEmbeddedRoot())) {
+      StoredHighlightField.add(document, physical, value, fieldType, definition.storeFlag());
+    } else {
+      document.put(new Field(physical, value, fieldType));
+    }
   }
 
   static void addStringFacetField(AbstractDocumentWrapper document, FieldPath path, String value) {

@@ -1,6 +1,5 @@
 package com.xgen.mongot.index.lucene.query;
 
-import static com.xgen.mongot.index.lucene.field.FieldName.getLuceneFieldNameForStringPath;
 import static com.xgen.mongot.index.query.InvalidQueryException.Type;
 import static com.xgen.mongot.index.query.InvalidQueryException.validate;
 
@@ -71,8 +70,14 @@ class TermLevelQueryFactory {
                     operator.query()))
             .mapChecked(
                 pq ->
-                    luceneConstructor.apply(
-                        normalizedTerm(pq, operator, singleQueryContext.getEmbeddedRoot())),
+                    pq.acrossFields(
+                        this.queryFactoryContext,
+                        singleQueryContext.getEmbeddedRoot(),
+                        false,
+                        physical ->
+                            luceneConstructor.apply(
+                                normalizedTerm(
+                                    physical, operator, singleQueryContext.getEmbeddedRoot()))),
                 BooleanClause.Occur.SHOULD);
     return unscored;
   }
@@ -82,7 +87,7 @@ class TermLevelQueryFactory {
       throws InvalidQueryException {
     StringPath path = pq.getPath();
     Analyzer analyzer = validAnalyzer(operator, path, embeddedRoot);
-    String fieldName = getLuceneFieldNameForStringPath(path, embeddedRoot);
+    String fieldName = pq.fieldName(embeddedRoot);
     BytesRef normalized = analyzer.normalize(fieldName, pq.getQuery());
     return new Term(fieldName, normalized);
   }

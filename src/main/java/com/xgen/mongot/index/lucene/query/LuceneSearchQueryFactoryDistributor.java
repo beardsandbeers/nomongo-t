@@ -13,7 +13,6 @@ import com.xgen.mongot.index.analyzer.definition.StockNormalizerName;
 import com.xgen.mongot.index.analyzer.wrapper.LuceneAnalyzer;
 import com.xgen.mongot.index.analyzer.wrapper.QueryAnalyzerWrapper;
 import com.xgen.mongot.index.definition.EmbeddedDocumentsFieldDefinition;
-import com.xgen.mongot.index.definition.NumericFieldOptions;
 import com.xgen.mongot.index.definition.SearchFieldDefinitionResolver;
 import com.xgen.mongot.index.definition.SearchIndexDefinition;
 import com.xgen.mongot.index.lucene.explain.explainers.SortFeatureExplainer;
@@ -406,11 +405,11 @@ public class LuceneSearchQueryFactoryDistributor {
       fields.add(new JoinField(JoinField.Type.OBJECT_ID, StockNormalizerName.NONE));
     }
     var number = this.queryFactoryContext.getNumericFieldDefinition(path, Optional.empty());
-    if (number.isPresent()) {
-      var options = number.get().options();
-      if (options.representation() == NumericFieldOptions.Representation.INT64
-          && options.indexIntegers()
-          && !options.indexDoubles()) {
+    var resolver = this.queryFactoryContext.getFieldDefinitionResolver();
+    if (number.isPresent() || resolver.hasEmptyIntegerJoin(path)) {
+      boolean eligible =
+          resolver.hasIntegerJoinContributor(path) || resolver.hasEmptyIntegerJoin(path);
+      if (eligible) {
         fields.add(new JoinField(JoinField.Type.INT64, StockNormalizerName.NONE));
       } else if (fields.isEmpty()) {
         throw new InvalidQueryException(
@@ -427,6 +426,31 @@ public class LuceneSearchQueryFactoryDistributor {
               .formatted(path));
     }
     return List.copyOf(fields);
+  }
+
+  /** Selects the physical join column for this index generation and BSON key domain. */
+  public String joinColumn(FieldPath path, JoinField.Type type) throws InvalidQueryException {
+    if (type == JoinField.Type.INT64
+        && this.queryFactoryContext.getFieldDefinitionResolver().hasEmptyIntegerJoin(path)) {
+      return FieldName.integerJoinField(path);
+    }
+    if (type == JoinField.Type.INT64
+        && this.queryFactoryContext.getFieldDefinitionResolver().hasLossyIntegerContributor(path)) {
+      if (!this.queryFactoryContext.getFieldDefinitionResolver().usesBsonPathLayout()) {
+        throw new InvalidQueryException(
+            "Integer join path '"
+                + path
+                + "' shares a lossy column; rebuild the index for exact integer joins");
+      }
+      return FieldName.integerJoinField(path);
+    }
+    var field =
+        switch (type) {
+          case TOKEN -> FieldName.TypeField.TOKEN;
+          case OBJECT_ID -> FieldName.TypeField.OBJECT_ID;
+          case INT64 -> FieldName.TypeField.NUMBER_INT64_V2;
+        };
+    return field.getLuceneFieldName(path, Optional.empty());
   }
 
   public Query createVectorQuery(
@@ -619,7 +643,13 @@ public class LuceneSearchQueryFactoryDistributor {
           field.field(),
           scopePath);
       // Types without a specialized scoped engine also use the mixed comparator on their own.
-      boolean multiType = declaredTypes > 1;
+      boolean multiType =
+          declaredTypes > 1
+              || this.queryFactoryContext.usesExactNumericOrder(
+                  field.field(), Optional.of(scopePath))
+              || this.queryFactoryContext
+                  .getFieldDefinitionResolver()
+                  .hasBothNumericRepresentations(field.field(), Optional.of(scopePath));
       boolean useMixed =
           multiType
               || booleanDefinition.isPresent()
@@ -688,7 +718,13 @@ public class LuceneSearchQueryFactoryDistributor {
       ScopeFilters scopeFilters = new ScopeFilters(parentFilter, childFilter);
       SortField scopedSort;
       if (useMixed) {
-        scopedSort = MqlMixedSort.scoped(field, scopePath, scopeFilters);
+        scopedSort =
+            MqlMixedSort.scoped(
+                field,
+                scopePath,
+                scopeFilters,
+                this.queryFactoryContext.usesExactNumericOrder(
+                    field.field(), Optional.of(scopePath)));
       } else {
         scopedSort =
             switch (sortType.orElseThrow()) {
@@ -725,7 +761,10 @@ public class LuceneSearchQueryFactoryDistributor {
       return switch (operator) {
         case JoinOperator ignored ->
             throw new InvalidQueryException("join requires query planning");
-        case MaterializedJoinOperator joinOperator -> JoinQueryFactory.fromJoin(joinOperator);
+        case MaterializedJoinOperator joinOperator ->
+            JoinQueryFactory.fromJoin(
+                joinOperator,
+                joinColumn(joinOperator.join().localField(), joinOperator.field().type()));
         case AllDocumentsOperator allDocumentsOperator ->
             this.allDocsQueryFactory.fromAllDocuments(singleQueryContext);
         case AutocompleteOperator autocompleteOperator ->
@@ -796,7 +835,8 @@ public class LuceneSearchQueryFactoryDistributor {
         case SearchOperator searchOperator ->
             this.searchQueryFactory.fromSearch(searchOperator, singleQueryContext);
         case SpanOperator spanOperator ->
-            this.spanQueryFactory.fromSpan(spanOperator, singleQueryContext);
+            this.spanQueryFactory.acrossFields(
+                spanOperator, singleQueryContext, this.queryFactoryContext);
         case TermOperator termOperator ->
             this.termQueryFactory.fromTerm(termOperator, singleQueryContext);
         case TextOperator textOperator ->

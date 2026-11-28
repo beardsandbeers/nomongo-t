@@ -24,6 +24,20 @@ public class IndexUpdateCompatibilityTest {
   public static Object[][] cases() {
     return new Object[][] {
       {
+        "add multi to explicit root field under dynamic root",
+        "{mappings:{dynamic:true,fields:{title:{type:'string'}}}}",
+        "{mappings:{dynamic:true,fields:{title:{type:'string',multi:{exact:{type:"
+            + "'string',analyzer:'lucene.keyword'}}}}}}",
+        "PRESERVE_CONTENT"
+      },
+      {
+        "add a field under a closed document with a dynamic alias outside it",
+        "{mappings:{dynamic:true,fields:{a:{type:'document',dynamic:false}}}}",
+        "{mappings:{dynamic:true,fields:{a:{type:'document',dynamic:false,fields:{"
+            + "b:{type:'number',representation:'int64'}}}}}}",
+        "REBUILD_REQUIRED"
+      },
+      {
         "dotted path collision",
         mapping("'a.b':{type:'string'}"),
         mapping("'a.b':{type:'string'},a:{type:'document',fields:{b:{type:'token'}}}"),
@@ -59,6 +73,20 @@ public class IndexUpdateCompatibilityTest {
         "{mappings:{dynamic:true,fields:{doc:{type:'document',dynamic:false,"
             + "fields:{x:{type:'string'}}}}}}",
         "PRESERVE_CONTENT"
+      },
+      {
+        "query-only analyzer under a closed document with a dynamic alias",
+        "{mappings:{dynamic:true,fields:{doc:{type:'document',fields:{x:{type:'string'}}}}}}",
+        "{mappings:{dynamic:true,fields:{doc:{type:'document',fields:{x:{type:"
+            + "'string',searchAnalyzer:'lucene.keyword'}}}}}}",
+        "PRESERVE_CONTENT"
+      },
+      {
+        "alias under a newly added static document has incompatible postings",
+        "{mappings:{dynamic:true,fields:{doc:{type:'document',dynamic:false}}}}",
+        "{mappings:{dynamic:true,fields:{doc:{type:'document',dynamic:false,"
+            + "fields:{child:{type:'document',fields:{x:{type:'string',indexOptions:'docs'}}}}}}}}",
+        "REBUILD_REQUIRED"
       },
       {
         "dynamic replacement",

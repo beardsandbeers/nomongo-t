@@ -40,7 +40,8 @@ public record UserSearchIndexDefinition(
         Field.builder("searchAnalyzer").stringField().optional().noDefault();
     static final Field.Required<DocumentFieldDefinition> MAPPINGS =
         Field.builder("mappings")
-            .classField(DocumentFieldDefinition::fromBson, DocumentFieldDefinition::fieldTypeToBson)
+            .classField(
+                DocumentFieldDefinition::fromMappingsBson, DocumentFieldDefinition::fieldTypeToBson)
             .disallowUnknownFields()
             .required();
     static final Field.Optional<List<CustomAnalyzerDefinition>> ANALYZERS =

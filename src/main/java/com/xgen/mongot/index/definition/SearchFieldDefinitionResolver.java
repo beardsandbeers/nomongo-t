@@ -7,6 +7,8 @@ import com.xgen.mongot.index.path.string.StringPath;
 import com.xgen.mongot.index.version.IndexCapabilities;
 import com.xgen.mongot.index.version.IndexFormatVersion;
 import com.xgen.mongot.util.FieldPath;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -80,10 +82,85 @@ public class SearchFieldDefinitionResolver implements FieldDefinitionResolver {
                 .filter(matches));
   }
 
+  public List<StringFieldDefinition.Layout> stringLayouts(
+      StringPath path, Optional<FieldPath> root) {
+    if (!usesBsonPathLayout() || !path.getBaseFieldPath().toString().contains(".")) {
+      return List.of();
+    }
+    return getQueryFieldDefinitions(path.getBaseFieldPath(), root).stream()
+        .flatMap(field -> field.stringFieldDefinition().stream())
+        .flatMap(
+            base ->
+                (path.isField()
+                        ? Optional.of(base)
+                        : base.getMultiDefinition(path.asMultiField().getMulti()))
+                    .stream())
+        .map(StringFieldDefinition::layout)
+        .distinct()
+        .toList();
+  }
+
+  public boolean usesBsonPathLayout() {
+    return this.indexDefinition.getMappingVersion()
+        == SearchIndexDefinition.MappingVersion.BSON_PATHS;
+  }
+
+  public boolean hasAmbiguousLegacyMultiStorage(
+      StringMultiFieldPath path, Optional<FieldPath> root) {
+    if (usesBsonPathLayout()
+        || !path.getFieldPath().toString().contains(".")
+        || !storesMultiInBase(path, root)) {
+      return false;
+    }
+    return getQueryFieldDefinitions(path.getFieldPath(), root).stream()
+        .flatMap(field -> field.stringFieldDefinition().stream())
+        .filter(StringFieldDefinition::storeFlag)
+        .anyMatch(
+            base ->
+                base.getMultiDefinition(path.getMulti())
+                    .filter(StringFieldDefinition::storeFlag)
+                    .isEmpty());
+  }
+
+  public boolean needsHighlightProjection(StringPath path, Optional<FieldPath> root) {
+    if (!usesBsonPathLayout() || !path.getBaseFieldPath().toString().contains(".")) {
+      return false;
+    }
+    return getQueryFieldDefinitions(path.getBaseFieldPath(), root).stream()
+            .flatMap(field -> field.stringFieldDefinition().stream())
+            .flatMap(
+                base ->
+                    (path.isField()
+                            ? Optional.of(base)
+                            : base.getMultiDefinition(path.asMultiField().getMulti()))
+                        .stream())
+            .map(StringFieldDefinition::storeFlag)
+            .distinct()
+            .limit(2)
+            .count()
+        == 2;
+  }
+
+  public boolean needsSeparateMultiStorage(StringMultiFieldPath path, Optional<FieldPath> root) {
+    if (!usesBsonPathLayout() || !path.getFieldPath().toString().contains(".")) {
+      return false;
+    }
+    var bases =
+        getQueryFieldDefinitions(path.getFieldPath(), root).stream()
+            .flatMap(field -> field.stringFieldDefinition().stream())
+            .distinct()
+            .toList();
+    // Every stored base occurrence must be eligible for the same multi, in the same order.
+    return bases.size() > 1;
+  }
+
   /**
    * Check the base and multi on the same BSON declaration: unrelated aliases can each supply one.
    */
   public boolean storesMultiInBase(StringMultiFieldPath multi, Optional<FieldPath> root) {
+    if (needsSeparateMultiStorage(multi, root)) {
+      return false;
+    }
     var path = multi.getFieldPath();
     Function<FieldDefinition, Optional<StringFieldDefinition>> stored =
         field ->
@@ -98,24 +175,72 @@ public class SearchFieldDefinitionResolver implements FieldDefinitionResolver {
     return getFieldDefinition(path, root).flatMap(stored).isPresent();
   }
 
+  /** Integer points/DocValues may also contain rounded doubles from another BSON spelling. */
+  public boolean hasIntegerJoinContributor(FieldPath path) {
+    return getQueryFieldDefinitions(path, Optional.empty()).stream()
+        .flatMap(field -> field.numberFieldDefinition().stream())
+        .anyMatch(NumberFieldDefinition::indexesIntegerJoinKeys);
+  }
+
+  public boolean hasEmptyIntegerJoin(FieldPath path) {
+    return this.indexDefinition.getMappings().emptyIntegerJoinPaths().contains(path.toString());
+  }
+
+  public boolean hasLossyIntegerContributor(FieldPath path) {
+    return path.toString().contains(".")
+        && getQueryFieldDefinitions(path, Optional.empty()).stream()
+            .flatMap(field -> field.numberFieldDefinition().stream())
+            .anyMatch(
+                number ->
+                    number.options().representation() == NumericFieldOptions.Representation.INT64
+                        && number.options().indexDoubles());
+  }
+
+  public boolean usesExactNumericOrder(FieldPath path, Optional<FieldPath> root) {
+    return numericComparison(path, root)
+        .filter(rule -> rule == NumberFieldDefinition.Comparison.BSON)
+        .isPresent();
+  }
+
+  public boolean usesExactNumericBoundaries(FieldPath path, Optional<FieldPath> root) {
+    return numericComparison(path, root).isPresent();
+  }
+
+  public Optional<NumberFieldDefinition.Comparison> numericComparison(
+      FieldPath path, Optional<FieldPath> root) {
+    var explicit =
+        getQueryFieldDefinition(
+            path,
+            root,
+            field -> field.numberFieldDefinition().flatMap(NumberFieldDefinition::comparison));
+    if (explicit.isPresent() || !hasBothNumericRepresentations(path, root)) {
+      return explicit;
+    }
+    if (usesBsonPathLayout()) {
+      return Optional.of(NumberFieldDefinition.Comparison.BSON);
+    }
+    // Record what this older generation actually reads. Static replay can otherwise select the
+    // opposite scalar column or switch the order of large adjacent int64 and double sort keys.
+    return getQueryFieldDefinition(path, root, FieldDefinition::numberFieldDefinition)
+        .map(
+            number ->
+                number.options().representation() == NumericFieldOptions.Representation.INT64
+                    ? NumberFieldDefinition.Comparison.LEGACY_INT64
+                    : NumberFieldDefinition.Comparison.LEGACY_DOUBLE);
+  }
+
   /** Both physical number columns may be populated by different BSON spellings of a dotted path. */
   public boolean hasBothNumericRepresentations(FieldPath path, Optional<FieldPath> root) {
     if (!path.toString().contains(".")) {
       return false;
     }
-    for (var representation : NumericFieldOptions.Representation.values()) {
-      if (getQueryFieldDefinition(
-              path,
-              root,
-              field ->
-                  field
-                      .numberFieldDefinition()
-                      .filter(n -> n.options().representation() == representation))
-          .isEmpty()) {
-        return false;
-      }
-    }
-    return true;
+    return getQueryFieldDefinitions(path, root).stream()
+            .flatMap(field -> field.numberFieldDefinition().stream())
+            .map(number -> number.options().representation())
+            .distinct()
+            .limit(2)
+            .count()
+        == 2;
   }
 
   /** A query or change event carries a dotted name and can refer to multiple BSON spellings. */
@@ -123,9 +248,24 @@ public class SearchFieldDefinitionResolver implements FieldDefinitionResolver {
       FieldPath path,
       Optional<FieldPath> embeddedRoot,
       Function<FieldDefinition, Optional<T>> select) {
-    return getFieldDefinition(path, embeddedRoot)
+    var logical = canonicalQueryPath(path);
+    var scope = embeddedRoot.map(SearchFieldDefinitionResolver::canonicalQueryPath);
+    return getFieldDefinition(logical, scope)
         .flatMap(select)
-        .or(() -> findAlias(path, embeddedRoot, select));
+        .or(() -> findAlias(logical, scope, select));
+  }
+
+  // Export visits real BSON keys. Its query policy must have exactly the same ancestors as a
+  // subsequent public query for the same dotted name, regardless of which spelling was visited.
+  private static FieldPath canonicalQueryPath(FieldPath path) {
+    if (path.toString().contains(".")) {
+      for (var component : path.getPathHierarchy()) {
+        if (component.getLeaf().contains(".")) {
+          return FieldPath.parse(path.toString());
+        }
+      }
+    }
+    return path;
   }
 
   /**
@@ -141,6 +281,34 @@ public class SearchFieldDefinitionResolver implements FieldDefinitionResolver {
             .getFieldHierarchyContext()
             .getEmbeddedFieldDefinitionByEmbeddedRoot()
             .get(embeddedRoot));
+  }
+
+  /** MongoDB supplied exact string components and identified array indexes separately. */
+  public boolean isUsedBsonPath(List<String> keys) {
+    return isUsedBsonPath(this.indexDefinition.getMappings(), keys, 0)
+        || this.indexDefinition
+            .getStoredSource()
+            .isPathToStored(FieldPath.parse(String.join(".", keys)));
+  }
+
+  private boolean isUsedBsonPath(HierarchicalFieldDefinition parent, List<String> keys, int index) {
+    var field = parent.getField(keys.get(index)).or(() -> getDynamicFieldDefinition(parent));
+    if (field.isEmpty()) {
+      return false;
+    }
+    if (index + 1 == keys.size() || field.get().geoFieldDefinition().isPresent()) {
+      return true;
+    }
+    return field
+            .get()
+            .documentFieldDefinition()
+            .filter(child -> isUsedBsonPath(child, keys, index + 1))
+            .isPresent()
+        || field
+            .get()
+            .embeddedDocumentsFieldDefinition()
+            .filter(child -> isUsedBsonPath(child, keys, index + 1))
+            .isPresent();
   }
 
   @Override
@@ -197,32 +365,42 @@ public class SearchFieldDefinitionResolver implements FieldDefinitionResolver {
     return getQueryFieldDefinition(path, embeddedRoot, select).isPresent();
   }
 
-  /** Resolve alternate BSON key boundaries against the configured schema alone. */
-  private <T> Optional<T> findAlias(
-      FieldPath path, Optional<FieldPath> root, Function<FieldDefinition, Optional<T>> select) {
+  /** Enumerates the declarations that can receive this public dotted path during BSON traversal. */
+  public List<FieldDefinition> getQueryFieldDefinitions(FieldPath path, Optional<FieldPath> root) {
+    var fields = new ArrayList<FieldDefinition>();
     String dotted = path.toString();
     if (root.isEmpty()) {
-      return dotted.contains(".")
-          ? findAlias(this.indexDefinition.getMappings(), dotted, select)
-          : Optional.empty();
+      collectContributors(this.indexDefinition.getMappings(), dotted, fields);
+    } else {
+      String prefix = root.get() + ".";
+      if (dotted.startsWith(prefix)) {
+        for (var scope : this.indexDefinition.embeddedScopes(root.get().toString())) {
+          collectContributors(scope.mapping(), dotted.substring(prefix.length()), fields);
+        }
+      }
     }
-    String prefix = root.get() + ".";
-    if (!dotted.startsWith(prefix)) return Optional.empty();
-    for (var scope : this.indexDefinition.embeddedScopes(root.get().toString())) {
-      var match = findAlias(scope.mapping(), dotted.substring(prefix.length()), select);
-      if (match.isPresent()) return match;
-    }
-    return Optional.empty();
+    return List.copyOf(fields);
   }
 
   private <T> Optional<T> findAlias(
-      HierarchicalFieldDefinition parent,
-      String remaining,
-      Function<FieldDefinition, Optional<T>> select) {
-    if (parent.fields().isEmpty()) return getDynamicFieldDefinition(parent).flatMap(select);
+      FieldPath path, Optional<FieldPath> root, Function<FieldDefinition, Optional<T>> select) {
+    if (root.isEmpty() && !path.toString().contains(".")) {
+      return Optional.empty();
+    }
+    return getQueryFieldDefinitions(path, root).stream()
+        .map(select)
+        .flatMap(Optional::stream)
+        .findFirst();
+  }
+
+  private void collectContributors(
+      HierarchicalFieldDefinition parent, String remaining, List<FieldDefinition> fields) {
+    if (parent.fields().isEmpty()) {
+      getDynamicFieldDefinition(parent).ifPresent(fields::add);
+      return;
+    }
     var whole = parent.getField(remaining);
-    var exact = whole.flatMap(select);
-    if (exact.isPresent()) return exact;
+    whole.ifPresent(fields::add);
     @Var boolean implicitDocument = false;
     for (int end = remaining.lastIndexOf('.');
         end >= 0;
@@ -231,19 +409,16 @@ public class SearchFieldDefinitionResolver implements FieldDefinitionResolver {
       if (prefix.isEmpty()) {
         implicitDocument = true;
       } else if (prefix.get().documentFieldDefinition().isPresent()) {
-        var match =
-            findAlias(
-                prefix.get().documentFieldDefinition().get(), remaining.substring(end + 1), select);
-        if (match.isPresent()) return match;
+        collectContributors(
+            prefix.get().documentFieldDefinition().get(), remaining.substring(end + 1), fields);
       }
     }
     var dynamic = getDynamicFieldDefinition(parent);
     if (whole.isEmpty()
         || (implicitDocument
             && dynamic.flatMap(FieldDefinition::documentFieldDefinition).isPresent())) {
-      return dynamic.flatMap(select);
+      dynamic.ifPresent(fields::add);
     }
-    return Optional.empty();
   }
 
   public IndexCapabilities getIndexCapabilities() {

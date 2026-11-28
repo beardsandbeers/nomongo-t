@@ -2,6 +2,8 @@ package com.xgen.mongot.index.lucene.query;
 
 import static com.xgen.mongot.index.query.operators.SpanContainsOperator.SpanToReturn.OUTER;
 
+import com.xgen.mongot.index.lucene.field.FieldName;
+import com.xgen.mongot.index.lucene.query.context.SearchQueryFactoryContext;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.operators.Operator;
 import com.xgen.mongot.index.query.operators.SpanContainsOperator;
@@ -12,7 +14,9 @@ import com.xgen.mongot.index.query.operators.SpanOrOperator;
 import com.xgen.mongot.index.query.operators.SpanSubtractOperator;
 import com.xgen.mongot.index.query.operators.SpanTermOperator;
 import com.xgen.mongot.util.CheckedStream;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import org.apache.lucene.queries.spans.SpanContainingQuery;
 import org.apache.lucene.queries.spans.SpanFirstQuery;
 import org.apache.lucene.queries.spans.SpanMultiTermQueryWrapper;
@@ -22,13 +26,49 @@ import org.apache.lucene.queries.spans.SpanOrQuery;
 import org.apache.lucene.queries.spans.SpanQuery;
 import org.apache.lucene.queries.spans.SpanTermQuery;
 import org.apache.lucene.queries.spans.SpanWithinQuery;
+import org.apache.lucene.search.Query;
 
 class SpanQueryFactory {
 
   private final TermQueryFactory termQueryFactory;
+  private final Optional<String> physical;
 
   SpanQueryFactory(TermQueryFactory termQueryFactory) {
+    this(termQueryFactory, Optional.empty());
+  }
+
+  private SpanQueryFactory(TermQueryFactory termQueryFactory, Optional<String> physical) {
     this.termQueryFactory = termQueryFactory;
+    this.physical = physical;
+  }
+
+  Query acrossFields(
+      SpanOperator operator, SingleQueryContext context, SearchQueryFactoryContext mappings)
+      throws InvalidQueryException {
+    var paths = operator.getPaths().stream().distinct().toList();
+    if (paths.size() != 1) {
+      return fromSpan(operator, context);
+    }
+    var fields = mappings.stringFields(paths.getFirst(), context.getEmbeddedRoot(), true);
+    if (fields.size() == 1
+        && fields
+            .getFirst()
+            .equals(
+                FieldName.getLuceneFieldNameForStringPath(
+                    paths.getFirst(), context.getEmbeddedRoot()))) {
+      return fromSpan(operator, context);
+    }
+    var variants = new ArrayList<Query>();
+    for (String field : fields) {
+      variants.add(
+          new SpanQueryFactory(this.termQueryFactory, Optional.of(field))
+              .fromSpan(operator, context));
+    }
+    return StringPathQuery.combineFields(variants);
+  }
+
+  private StringPathQuery resolve(StringPathQuery query) {
+    return this.physical.map(query::forField).orElse(query);
   }
 
   SpanQuery fromSpan(SpanOperator operator, SingleQueryContext singleQueryContext)
@@ -94,7 +134,7 @@ class SpanQueryFactory {
                 StringPathQuery.product(
                     operator.termOperator().paths(), operator.termOperator().query()))
             .mapAndCollectChecked(
-                pq -> this.termQueryFactory.normalizedTerm(pq, singleQueryContext))
+                pq -> this.termQueryFactory.normalizedTerm(resolve(pq), singleQueryContext))
             .stream()
             .map(SpanTermQuery::new)
             .toArray(SpanQuery[]::new);
@@ -117,7 +157,7 @@ class SpanQueryFactory {
         CheckedStream.from(
                 StringPathQuery.product(
                     operator.termOperator().paths(), operator.termOperator().query()))
-            .mapAndCollectChecked(termQueryBuilder)
+            .mapAndCollectChecked(pq -> termQueryBuilder.apply(resolve(pq)))
             .stream()
             .map(SpanMultiTermQueryWrapper::new)
             .toArray(SpanMultiTermQueryWrapper[]::new);

@@ -36,7 +36,8 @@ public final class AnalyzerMapping {
             : Optional.of(new DynamicTypeSetPrefixMap<>(dynamic, index.getMappingVersion()));
   }
 
-  public Optional<FieldTypeDefinition> resolve(String physicalName) {
+  public Optional<FieldTypeDefinition> resolve(String field) {
+    String physicalName = FieldName.withoutStringLayout(field);
     return Optional.ofNullable(this.fields.get(physicalName))
         .or(() -> this.prefixes.flatMap(prefix -> prefix.getNearestRoot(physicalName)));
   }
@@ -97,7 +98,7 @@ public final class AnalyzerMapping {
         DynamicTypeSetPrefixMap.rootPath(index.getMappingVersion()),
         Optional.empty(),
         index.getMappings());
-    if (index.getMappingVersion() == MappingVersion.SCOPED) {
+    if (index.getMappingVersion().usesScopedAnalysis()) {
       visitDynamicScopes(fields, index, index.getMappings(), Optional.empty(), Optional.empty());
     } else {
       visit(
@@ -150,7 +151,7 @@ public final class AnalyzerMapping {
       FieldPath path,
       Optional<FieldPath> root,
       HierarchicalFieldDefinition scope) {
-    if (index.getMappingVersion() == MappingVersion.SCOPED
+    if (index.getMappingVersion().usesScopedAnalysis()
         || scope.dynamic() instanceof DynamicDefinition.Document) {
       index.getDynamicFieldDefinition(scope).ifPresent(field -> add(fields, path, root, field));
     }

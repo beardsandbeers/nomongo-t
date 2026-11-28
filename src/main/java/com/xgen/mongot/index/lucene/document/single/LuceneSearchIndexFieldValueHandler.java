@@ -8,6 +8,7 @@ import com.xgen.mongot.index.definition.GeoFieldDefinition;
 import com.xgen.mongot.index.definition.NumberFacetFieldDefinition;
 import com.xgen.mongot.index.definition.NumberFieldDefinition;
 import com.xgen.mongot.index.definition.NumericFieldOptions;
+import com.xgen.mongot.index.definition.SearchIndexDefinition;
 import com.xgen.mongot.index.definition.SearchIndexVectorFieldDefinition;
 import com.xgen.mongot.index.definition.SortableNumberBetaV1FieldDefinition;
 import com.xgen.mongot.index.definition.StringFieldDefinition;
@@ -24,6 +25,7 @@ import java.io.IOException;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
+import org.apache.lucene.document.LongField;
 import org.bson.BsonValue;
 import org.bson.types.Binary;
 import org.bson.types.ObjectId;
@@ -321,6 +323,18 @@ public class LuceneSearchIndexFieldValueHandler implements FieldValueHandler {
           this.path,
           supplier.get(),
           numberFieldDefinition.options().representation());
+      var resolver = this.documentWrapper.getResolver();
+      if (this.documentWrapper.getEmbeddedRoot().isEmpty()
+          && resolver.indexDefinition.getMappingVersion()
+              == SearchIndexDefinition.MappingVersion.BSON_PATHS
+          && numberFieldDefinition.indexesIntegerJoinKeys()
+          && resolver.hasLossyIntegerContributor(this.path)) {
+        this.documentWrapper.put(
+            new LongField(
+                FieldName.integerJoinField(this.path),
+                supplier.get(),
+                org.apache.lucene.document.Field.Store.NO));
+      }
       addNullnessFieldIfNeeded(Optional.of(numberFieldDefinition.options().representation()));
     }
   }

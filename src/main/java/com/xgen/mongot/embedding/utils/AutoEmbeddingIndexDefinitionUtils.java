@@ -199,7 +199,8 @@ public class AutoEmbeddingIndexDefinitionUtils {
               fieldsWithVectors, entry.getKey(), DynamicDefinition.DISABLED, entry.getValue());
     }
     try {
-      return DocumentFieldDefinition.create(rawMappings.dynamic(), fieldsWithVectors);
+      return DocumentFieldDefinition.create(rawMappings.dynamic(), fieldsWithVectors)
+          .withEmptyIntegerJoinPaths(rawMappings.emptyIntegerJoinPaths());
     } catch (IllegalEmbeddedFieldException e) {
       throw new IllegalStateException("Failed to create derived mappings", e);
     }

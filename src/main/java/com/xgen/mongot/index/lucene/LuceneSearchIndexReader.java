@@ -485,13 +485,7 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
       }
       var searcher = joinSearcher(checkWork);
       var query = foreignJoinPredicate(operator, searcher);
-      FieldName.TypeField typeField =
-          switch (type) {
-            case TOKEN -> FieldName.TypeField.TOKEN;
-            case OBJECT_ID -> FieldName.TypeField.OBJECT_ID;
-            case INT64 -> FieldName.TypeField.NUMBER_INT64_V2;
-          };
-      String field = typeField.getLuceneFieldName(path, Optional.empty());
+      String field = LuceneSearchIndexReader.this.queryFactory.joinColumn(path, type);
       // Collect sequentially: DocValues iterators and the bounded key collector are
       // execution-local.
       if (type == JoinField.Type.INT64) {

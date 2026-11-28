@@ -1,11 +1,18 @@
 package com.xgen.mongot.standalone.catalog;
 
+import com.xgen.mongot.index.definition.FieldDefinition;
+import com.xgen.mongot.index.definition.FieldTypeDefinition;
 import com.xgen.mongot.index.definition.IndexDefinition;
+import com.xgen.mongot.index.definition.SearchFieldDefinitionResolver;
+import com.xgen.mongot.index.path.string.StringMultiFieldPath;
+import com.xgen.mongot.index.version.IndexFormatVersion;
+import com.xgen.mongot.util.FieldPath;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import org.bson.BsonBoolean;
 import org.bson.BsonDocument;
@@ -25,7 +32,19 @@ public final class IndexUpdateCompatibility {
 
   public record Result(Kind kind, List<String> reasons) {}
 
-  private IndexUpdateCompatibility() {}
+  private final SearchFieldDefinitionResolver oldResolver;
+
+  private final SearchFieldDefinitionResolver newResolver;
+
+  private IndexUpdateCompatibility(IndexDefinition before, IndexDefinition after) {
+    this.newResolver =
+        after
+            .asSearchDefinition()
+            .withMappingVersion(before.asSearchDefinition().getMappingVersion())
+            .createFieldDefinitionResolver(IndexFormatVersion.CURRENT);
+    this.oldResolver =
+        before.asSearchDefinition().createFieldDefinitionResolver(IndexFormatVersion.CURRENT);
+  }
 
   /** Classifies validated definitions; unrecognized indexing changes require an empty rebuild. */
   public static Result classify(IndexDefinition before, IndexDefinition after) {
@@ -58,11 +77,14 @@ public final class IndexUpdateCompatibility {
         new RawBsonDocument(oldBytes).decode(new org.bson.codecs.BsonDocumentCodec());
     BsonDocument newDefinition =
         new RawBsonDocument(newBytes).decode(new org.bson.codecs.BsonDocumentCodec());
-    compareDocument(
-        oldDefinition.getDocument("mappings"),
-        newDefinition.getDocument("mappings"),
-        "mappings",
-        reasons);
+    new IndexUpdateCompatibility(before, after)
+        .compareDocument(
+            oldDefinition.getDocument("mappings"),
+            newDefinition.getDocument("mappings"),
+            Optional.empty(),
+            "mappings",
+            false,
+            reasons);
     compareAnalyzers(oldDefinition, newDefinition, reasons);
     // These are the only global properties whose differences have explicit preservation rules.
     for (String key : List.of("mappings", "analyzers", "searchAnalyzer")) {
@@ -104,8 +126,14 @@ public final class IndexUpdateCompatibility {
     return result;
   }
 
-  private static void compareDocument(
-      BsonDocument before, BsonDocument after, String path, List<String> reasons) {
+  private void compareDocument(
+      BsonDocument before,
+      BsonDocument after,
+      Optional<FieldPath> parent,
+      String path,
+      boolean dynamicAncestor,
+      List<String> reasons) {
+    boolean dynamic = !before.get("dynamic", BsonBoolean.FALSE).equals(BsonBoolean.FALSE);
     BsonDocument oldOptions = before.clone();
     BsonDocument newOptions = after.clone();
     oldOptions.remove("fields");
@@ -121,14 +149,28 @@ public final class IndexUpdateCompatibility {
           if (!newFields.containsKey(name)) {
             reasons.add(fieldPath + " was removed");
           } else {
-            compareField(oldField, newFields.get(name), fieldPath, reasons);
+            var replacement = newFields.get(name);
+            if (dynamicAncestor
+                && !oldField.equals(replacement)
+                && changesAliasedStringStorage(childPath(parent, name), oldField, replacement)) {
+              reasons.add(fieldPath + " changes a string field reachable through dynamic aliases");
+            } else {
+              compareField(
+                  oldField,
+                  replacement,
+                  childPath(parent, name),
+                  fieldPath,
+                  dynamic || dynamicAncestor,
+                  reasons);
+            }
           }
         });
     newFields.forEach(
         (name, field) -> {
           if (!oldFields.containsKey(name)
-              && (!before.get("dynamic", BsonBoolean.FALSE).equals(BsonBoolean.FALSE)
-                  || !isAdditiveField(field))) {
+              && (dynamic
+                  || !isAdditiveField(field)
+                  || (dynamicAncestor && conflictsWithAlias(childPath(parent, name), field)))) {
             reasons.add(
                 path
                     + ".fields."
@@ -136,6 +178,60 @@ public final class IndexUpdateCompatibility {
                     + " replaces a dynamic mapping or adds an unsupported type");
           }
         });
+  }
+
+  private boolean changesAliasedStringStorage(FieldPath path, BsonValue before, BsonValue after) {
+    var oldString = types(before).get("string");
+    var newString = types(after).get("string");
+    if (oldString == null || newString == null) {
+      return false;
+    }
+    var oldMulti = oldString.getDocument("multi", new BsonDocument());
+    var newMulti = newString.getDocument("multi", new BsonDocument());
+    var existing =
+        this.oldResolver.getQueryFieldDefinitions(path, Optional.empty()).stream()
+            .flatMap(field -> field.stringFieldDefinition().stream())
+            .toList();
+    if (existing.size() < 2) {
+      return false;
+    }
+    if (!oldMulti.keySet().containsAll(newMulti.keySet())) {
+      return true;
+    }
+    return existing.stream()
+        .flatMap(string -> string.multi().keySet().stream())
+        .distinct()
+        .map(name -> new StringMultiFieldPath(path, name))
+        .anyMatch(
+            multi ->
+                this.oldResolver.storesMultiInBase(multi, Optional.empty())
+                    != this.newResolver.storesMultiInBase(multi, Optional.empty()));
+  }
+
+  private static FieldPath childPath(Optional<FieldPath> parent, String name) {
+    return parent.map(path -> path.newChild(name)).orElseGet(() -> FieldPath.newRoot(name));
+  }
+
+  // A closed subtree may still share Lucene fields with a literal spelling in a dynamic ancestor.
+  private boolean conflictsWithAlias(FieldPath path, BsonValue addition) {
+    var added = types(addition);
+    var document = added.get("document");
+    if (document != null
+        && document.getDocument("fields", new BsonDocument()).entrySet().stream()
+            .anyMatch(
+                entry -> conflictsWithAlias(path.newChild(entry.getKey()), entry.getValue()))) {
+      return true;
+    }
+    return this.oldResolver.getQueryFieldDefinitions(path, Optional.empty()).stream()
+        .flatMap(FieldDefinition::getAllDefinitions)
+        .flatMap(Optional::stream)
+        .filter(definition -> definition.getType() != FieldTypeDefinition.Type.DOCUMENT)
+        .map(FieldTypeDefinition::toBson)
+        .anyMatch(
+            previous -> {
+              var replacement = added.get(previous.getString("type").getValue());
+              return replacement != null && !previous.equals(replacement);
+            });
   }
 
   private static Map<String, BsonDocument> types(BsonValue field) {
@@ -173,8 +269,13 @@ public final class IndexUpdateCompatibility {
                             .allMatch(IndexUpdateCompatibility::isAdditiveField)));
   }
 
-  private static void compareField(
-      BsonValue before, BsonValue after, String path, List<String> reasons) {
+  private void compareField(
+      BsonValue before,
+      BsonValue after,
+      FieldPath publicPath,
+      String path,
+      boolean dynamicAncestor,
+      List<String> reasons) {
     Map<String, BsonDocument> oldTypes = types(before);
     Map<String, BsonDocument> newTypes = types(after);
     if (!oldTypes.keySet().equals(newTypes.keySet())) {
@@ -185,7 +286,9 @@ public final class IndexUpdateCompatibility {
         (type, oldField) -> {
           BsonDocument newField = newTypes.get(type);
           switch (type) {
-            case "document" -> compareDocument(oldField, newField, path, reasons);
+            case "document" ->
+                compareDocument(
+                    oldField, newField, Optional.of(publicPath), path, dynamicAncestor, reasons);
             case "string" -> compareString(oldField, newField, path, reasons);
             default -> {
               if (!oldField.equals(newField)) {

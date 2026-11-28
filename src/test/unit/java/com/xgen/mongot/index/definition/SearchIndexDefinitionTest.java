@@ -933,6 +933,22 @@ public class SearchIndexDefinitionTest {
   }
 
   public static class DefinitionTest {
+    @Test
+    public void fromBson_conflictingNumericReplayPolicies_reportsPath() {
+      var definition = SearchIndexDefinitionBuilder.VALID_INDEX.toBson();
+      definition.put(
+          "mappings",
+          BsonDocument.parse(
+              "{fields:{'a.b':{type:'number',numericComparison:'bson'},"
+                  + "a:{type:'document',fields:{b:{type:'number',"
+                  + "numericComparison:'legacyInt64'}}}}}"));
+      var error =
+          Assert.assertThrows(
+              BsonParseException.class, () -> SearchIndexDefinition.fromBson(definition));
+      Truth.assertThat(error)
+          .hasMessageThat()
+          .contains("Conflicting numericComparison rules for path 'a.b'");
+    }
 
     private static final ObjectId BASIC_INDEX_ID = new ObjectId("507f191e810c19729de860ea");
     private static final UUID BASIC_COLLECTION_UUID =

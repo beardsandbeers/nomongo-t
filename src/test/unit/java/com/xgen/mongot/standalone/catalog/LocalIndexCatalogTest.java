@@ -44,7 +44,7 @@ public class LocalIndexCatalogTest {
                typeSets:[{name:'v',types:[{type:'vector',similarity:'euclidean'}]}]}
               """));
       var upgraded = BsonDocument.parse(Files.readString(dir.resolve("indexes.json")));
-      assertThat(upgraded.getInt32("catalogVersion").getValue()).isEqualTo(5);
+      assertThat(upgraded.getInt32("catalogVersion").getValue()).isEqualTo(6);
     }
     try (var reopened = new LocalIndexCatalog(dir)) {
       assertThat(reopened.definitions()).hasSize(2);
@@ -117,7 +117,7 @@ public class LocalIndexCatalogTest {
       assertThat(preserve.candidate().asSearchDefinition().getMappingVersion())
           .isEqualTo(MappingVersion.LEGACY);
       assertThat(rebuild.candidate().asSearchDefinition().getMappingVersion())
-          .isEqualTo(MappingVersion.SCOPED);
+          .isEqualTo(MappingVersion.BSON_PATHS);
     }
   }
 

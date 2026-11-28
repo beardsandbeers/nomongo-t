@@ -246,25 +246,38 @@ public class SearchQueryFactoryContext implements QueryFactoryContext {
    * Gets all the Lucene field names associated with a given path, including those corresponding to
    * any multi analyzers.
    */
+  public List<String> stringFields(
+      StringPath path, Optional<FieldPath> root, boolean positionsOnly) {
+    var ordinary = FieldName.getLuceneFieldNameForStringPath(path, root);
+    var layouts = this.fieldDefinitionResolver.stringLayouts(path, root);
+    if (layouts.size() < 2) {
+      return List.of(ordinary);
+    }
+    return layouts.stream()
+        .filter(layout -> !positionsOnly || layout.options().containsPositionInfo())
+        .map(layout -> FieldName.stringLayoutField(ordinary, layout.key()))
+        .toList();
+  }
+
   public List<String> getAllLuceneFieldNames(
       StringFieldPath stringFieldPath, Optional<FieldPath> embeddedRoot) {
 
     // All multis in this field, if any.
     var multiFieldNames =
         this.fieldDefinitionResolver
-            .getStringFieldDefinition(stringFieldPath, embeddedRoot)
-            .map(x -> x.multi().keySet())
-            .orElse(ImmutableSet.of());
+            .getQueryFieldDefinitions(stringFieldPath.getBaseFieldPath(), embeddedRoot)
+            .stream()
+            .flatMap(field -> field.stringFieldDefinition().stream())
+            .flatMap(string -> string.multi().keySet().stream())
+            .collect(ImmutableSet.toImmutableSet());
 
     List<String> luceneFieldNames = new ArrayList<>(multiFieldNames.size() + 1);
-    luceneFieldNames.add(FieldName.getLuceneFieldNameForStringPath(stringFieldPath, embeddedRoot));
+    luceneFieldNames.addAll(stringFields(stringFieldPath, embeddedRoot, false));
 
     // Get the analyzer to search each multi with.
     for (String multiName : multiFieldNames) {
       var pathForMulti = new StringMultiFieldPath(stringFieldPath.getBaseFieldPath(), multiName);
-      String luceneFieldName =
-          FieldName.getLuceneFieldNameForStringPath(pathForMulti, embeddedRoot);
-      luceneFieldNames.add(luceneFieldName);
+      luceneFieldNames.addAll(stringFields(pathForMulti, embeddedRoot, false));
     }
 
     return luceneFieldNames;
@@ -345,8 +358,23 @@ public class SearchQueryFactoryContext implements QueryFactoryContext {
     return this.metrics;
   }
 
+  public boolean usesExactNumericOrder(FieldPath path, Optional<FieldPath> root) {
+    return this.fieldDefinitionResolver.usesExactNumericOrder(path, root);
+  }
+
+  public boolean readsBothNumericScoreColumns(FieldPath path, Optional<FieldPath> embeddedRoot) {
+    return usesExactNumericOrder(path, embeddedRoot)
+        && this.fieldDefinitionResolver.hasBothNumericRepresentations(path, embeddedRoot);
+  }
+
   public Optional<NumericFieldOptions.Representation> getNumericRepresentation(
       FieldPath path, Optional<FieldPath> embeddedRoot) {
-    return getNumericFieldDefinition(path, embeddedRoot).map(def -> def.options().representation());
+    return this.fieldDefinitionResolver
+        .numericComparison(path, embeddedRoot)
+        .flatMap(NumberFieldDefinition.Comparison::legacyScoreColumn)
+        .or(
+            () ->
+                getNumericFieldDefinition(path, embeddedRoot)
+                    .map(def -> def.options().representation()));
   }
 }

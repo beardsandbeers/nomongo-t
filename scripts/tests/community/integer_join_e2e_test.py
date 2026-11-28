@@ -12,12 +12,12 @@ import os
 import secrets
 import shutil
 import struct
-import urllib.request
-from queue import Queue
 import subprocess
 import tempfile
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from queue import Queue
 
 import grpc
 import yaml
@@ -141,6 +141,231 @@ def read_local(client, index_id, query=QUERY):
     assert total == len(ids), (total, ids)
     assert len(ids) == len(set(ids)), ids
     return ids, pages
+
+
+def check_alias_join_and_highlight(db, passed):
+    collection = db.aliased_values
+    collection.insert_many(
+        [
+            {"_id": 1, "tag": "fractional", "a.b": 42.75},
+            {"_id": 2, "tag": "integer", "a": {"b": 42}},
+            {"_id": 3, "tag": "reference", "fk": 42},
+            {"_id": 4, "tag": "text", "a.b": "LEFT", "a": {"b": "blue"}},
+        ]
+    )
+    definition = {
+        "mappings": {
+            "dynamic": {"typeSet": "literal"},
+            "fields": {
+                "a": {"type": "document", "dynamic": {"typeSet": "nested"}},
+                "fk": INTEGER,
+                "tag": {"type": "token"},
+            },
+        },
+        "typeSets": [
+            {
+                "name": "literal",
+                "types": [{"type": "number", "representation": "int64"}, {"type": "string"}],
+            },
+            {
+                "name": "nested",
+                "types": [
+                    INTEGER,
+                    {
+                        "type": "string",
+                        "multi": {"exact": {"type": "string", "analyzer": "lucene.keyword"}},
+                    },
+                ],
+            },
+        ],
+    }
+    db.command(
+        {
+            "createSearchIndexes": collection.name,
+            "indexes": [{"name": "alias", "definition": definition}],
+        }
+    )
+
+    def search(query, projection):
+        return list(
+            collection.aggregate(
+                [{"$search": {"index": "alias", **query}}, {"$project": projection}]
+            )
+        )
+
+    wait_for(
+        "all four replicated aliases",
+        lambda: search({"exists": {"path": "tag"}}, {"_id": 1}),
+        lambda rows: len(rows) == 4,
+    )
+
+    def join_ids(local, foreign, tag):
+        join = {
+            "localField": local,
+            "foreignField": foreign,
+            "operator": {"equals": {"path": "tag", "value": tag}},
+        }
+        return [
+            row["_id"] for row in search({"compound": {"filter": [{"join": join}]}}, {"_id": 1})
+        ]
+
+    assert join_ids("a.b", "fk", "reference") == [2]
+    assert join_ids("fk", "a.b", "fractional") == []
+    assert join_ids("fk", "a.b", "integer") == [3]
+    passed("native integer join excludes a fractional BSON alias in each direction")
+
+    multi = {"value": "a.b", "multi": "exact"}
+    rows = search(
+        {"text": {"path": multi, "query": "blue"}, "highlight": {"path": multi}},
+        {"highlight": {"$meta": "searchHighlights"}},
+    )
+    assert [row["_id"] for row in rows] == [4], rows
+    hits = [
+        text["value"]
+        for passage in rows[0]["highlight"]
+        for text in passage["texts"]
+        if text["type"] == "hit"
+    ]
+    assert hits == ["blue"], rows
+    passed("native multi highlight marks the eligible text on the correct BSON spelling")
+
+
+def check_literal_path_update(db, passed):
+    collection = db.literal_path_updates
+    collection.insert_one({"_id": "changed", "a.0.b": "beforetoken", "padding": "x" * 1500})
+    definition = {
+        "mappings": {
+            "dynamic": False,
+            "fields": {"a.0.b": {"type": "string"}, "title": {"type": "string"}},
+        }
+    }
+    db.command(
+        {
+            "createSearchIndexes": collection.name,
+            "indexes": [{"name": "literal", "definition": definition}],
+        }
+    )
+
+    def ids(path, text):
+        query = {"index": "literal", "text": {"path": path, "query": text}}
+        return [
+            doc["_id"]
+            for doc in collection.aggregate([{"$search": query}, {"$project": {"_id": 1}}])
+        ]
+
+    wait_for(
+        "initial literal in native search",
+        lambda: ids("a.0.b", "beforetoken"),
+        lambda hits: hits == ["changed"],
+    )
+    with collection.watch(show_expanded_events=True, max_await_time_ms=500) as changes:
+        collection.update_one(
+            {"_id": "changed"},
+            [
+                {
+                    "$replaceWith": {
+                        "$setField": {
+                            "field": {"$literal": "a.0.b"},
+                            "input": "$$ROOT",
+                            "value": "aftertoken",
+                        }
+                    }
+                }
+            ],
+        )
+        event = wait_for("literal-key update event", changes.try_next)
+        assert (
+            event["operationType"] == "update"
+            and event["updateDescription"]["updatedFields"]["a.0.b"] == "aftertoken"
+        ), event
+
+    collection.insert_one({"_id": "barrier", "title": "laterwrite"})
+    wait_for(
+        "subsequent native index write",
+        lambda: ids("title", "laterwrite"),
+        lambda hits: hits == ["barrier"],
+    )
+    assert ids("a.0.b", "beforetoken") == []
+    assert ids("a.0.b", "aftertoken") == ["changed"]
+    passed("replicated literal numeric-component update replaces the prior indexed text")
+
+
+def check_mixed_numeric_paging(db, passed):
+    collection = db.numeric_alias_pages
+    collection.insert_many(
+        [
+            {"_id": 1, "a.b": Int64(2**53 + 1), "title": "sample", "tie": 1},
+            {"_id": 3, "a": {"b": float(2**53)}, "title": "sample", "tie": 2},
+        ]
+    )
+    definition = {
+        "numPartitions": 2,
+        "mappings": {
+            "dynamic": {"typeSet": "integer"},
+            "fields": {
+                "a": {"type": "document", "dynamic": {"typeSet": "double"}},
+                "title": {"type": "string"},
+                "tie": INTEGER,
+            },
+        },
+        "typeSets": [
+            {"name": "integer", "types": [{"type": "number", "representation": "int64"}]},
+            {"name": "double", "types": [{"type": "number", "representation": "double"}]},
+        ],
+    }
+    db.command(
+        {
+            "createSearchIndexes": collection.name,
+            "indexes": [{"name": "mixed", "definition": definition}],
+        }
+    )
+
+    def page(direction, **continuation):
+        search = {
+            "index": "mixed",
+            "text": {"path": "title", "query": "sample"},
+            "sort": {"a.b": direction, "tie": direction},
+            **continuation,
+        }
+        return list(
+            collection.aggregate(
+                [
+                    {"$search": search},
+                    {"$limit": 1},
+                    {"$project": {"token": {"$meta": "searchSequenceToken"}}},
+                ]
+            )
+        )
+
+    wait_for(
+        "both replicated numeric documents",
+        lambda: list(
+            collection.aggregate([{"$search": {"index": "mixed", "exists": {"path": "title"}}}])
+        ),
+        lambda hits: len(hits) == 2,
+    )
+    for direction, expected in [(1, [3, 1]), (-1, [1, 3])]:
+        first = page(direction)[0]
+        second = page(direction, searchAfter=first["token"])[0]
+        assert [first["_id"], second["_id"]] == expected
+        assert page(direction, searchBefore=second["token"])[0]["_id"] == first["_id"]
+        assert page(direction, searchAfter=second["token"]) == []
+    passed("native mixed numeric sort and forward/backward tokens across two partitions")
+    metric = {
+        "type": "number",
+        "path": "tie",
+        "boundaries": [0, 3],
+        "aggregations": {
+            "lo": {"type": "min", "path": "a.b"},
+            "hi": {"type": "max", "path": "a.b"},
+        },
+    }
+    meta = {"index": "mixed", "facet": {"facets": {"numbers": metric}}}
+    with collection.aggregate([{"$searchMeta": meta}]) as results:
+        bucket = next(results)["facet"]["numbers"]["buckets"][0]
+    assert isinstance(bucket["lo"], float) and bucket["lo"] == float(2**53), bucket
+    assert isinstance(bucket["hi"], Int64) and bucket["hi"] == 2**53 + 1, bucket
+    passed("native mixed numeric minimum and maximum retain their BSON types")
 
 
 def check_coupled_continuations(db, client, metrics_address, passed):
@@ -455,6 +680,9 @@ def run(args):
             lambda: client.get_status(api.GetStatusRequest()).management_ready,
         )
         db = mongo.integer_join_e2e
+        check_literal_path_update(db, passed)
+        check_alias_join_and_highlight(db, passed)
+        check_mixed_numeric_paging(db, passed)
         oid = ObjectId("507f1f77bcf86cd799439011")
         parents = [
             {"_id": Int64(-(2**63)), "office": "Berlin"},

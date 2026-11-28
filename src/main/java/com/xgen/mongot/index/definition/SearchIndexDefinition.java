@@ -65,7 +65,12 @@ public final class SearchIndexDefinition implements IndexDefinition {
   public enum MappingVersion {
     LEGACY,
     TYPE_SET_SIMILARITY,
-    SCOPED
+    SCOPED,
+    BSON_PATHS;
+
+    public boolean usesScopedAnalysis() {
+      return this == SCOPED || this == BSON_PATHS;
+    }
   }
 
   public static class Fields {
@@ -91,7 +96,8 @@ public final class SearchIndexDefinition implements IndexDefinition {
              * Encode to and from a DocumentFieldDefinition instead of FieldDataTypeDefinition so
              * that "type": "document" does not have to be included.
              */
-            .classField(DocumentFieldDefinition::fromBson, DocumentFieldDefinition::fieldTypeToBson)
+            .classField(
+                DocumentFieldDefinition::fromMappingsBson, DocumentFieldDefinition::fieldTypeToBson)
             .disallowUnknownFields()
             .required();
 
@@ -147,10 +153,57 @@ public final class SearchIndexDefinition implements IndexDefinition {
   private final ImmutableListMultimap<String, EmbeddedScope> embeddedScopes;
   private final Supplier<Boolean> hasTypeSetVectorFields =
       Suppliers.memoize(() -> dynamicVectorFields().findAny().isPresent());
-  private final Supplier<Boolean> usesEmbeddedVectorTypeSet =
-      Suppliers.memoize(this::usesEmbeddedVectorTypeSet);
   private final Supplier<Boolean> hasStaticBsonVectorOnlyFields =
       Suppliers.memoize(() -> hasStaticBsonVectorOnlyFields(getMappings()));
+  private final Supplier<Boolean> hasDynamicMappings =
+      Suppliers.memoize(() -> hasDynamicMappings(getMappings()));
+
+  private static boolean hasDynamicMappings(HierarchicalFieldDefinition scope) {
+    return scope.dynamic().isEnabled()
+        || scope.fields().values().stream()
+            .anyMatch(
+                field ->
+                    field
+                            .documentFieldDefinition()
+                            .filter(SearchIndexDefinition::hasDynamicMappings)
+                            .isPresent()
+                        || field
+                            .embeddedDocumentsFieldDefinition()
+                            .filter(SearchIndexDefinition::hasDynamicMappings)
+                            .isPresent());
+  }
+
+  private final Supplier<Boolean> carriesBsonPathSyntax =
+      Suppliers.memoize(
+          () ->
+              !getMappings().emptyIntegerJoinPaths().isEmpty()
+                  || hasNumericComparison(getMappings())
+                  || getTypeSetsMap().values().stream()
+                      .flatMap(set -> set.types().stream())
+                      .anyMatch(
+                          type ->
+                              type instanceof NumberFieldDefinition number
+                                  && number.comparison().isPresent()));
+
+  public boolean carriesBsonPathSyntax() {
+    return this.carriesBsonPathSyntax.get();
+  }
+
+  private static boolean hasNumericComparison(HierarchicalFieldDefinition scope) {
+    return scope.fields().values().stream()
+        .anyMatch(
+            field ->
+                field.numberFieldDefinition().flatMap(NumberFieldDefinition::comparison).isPresent()
+                    || field
+                        .documentFieldDefinition()
+                        .filter(SearchIndexDefinition::hasNumericComparison)
+                        .isPresent()
+                    || field
+                        .embeddedDocumentsFieldDefinition()
+                        .filter(SearchIndexDefinition::hasNumericComparison)
+                        .isPresent());
+  }
+
   private final Supplier<Boolean> hasAliasedFields = Suppliers.memoize(this::hasAliasedFields);
   private final Supplier<FieldHierarchyContext> legacyFields =
       Suppliers.memoize(() -> FieldHierarchyContext.legacy(getMappings()));
@@ -355,9 +408,53 @@ public final class SearchIndexDefinition implements IndexDefinition {
   /** Keep the original on-disk format when no mapping can select different physical analyzers. */
   public SearchIndexDefinition forNewGeneration() {
     return withMappingVersion(
-        this.hasAliasedFields.get() || usesNamedTypeSet() || declaresVectorTypeSet()
-            ? MappingVersion.SCOPED
+        carriesBsonPathSyntax()
+                || this.hasAliasedFields.get()
+                || usesNamedTypeSet()
+                || declaresVectorTypeSet()
+                || needsPathLayout(this.mappings, false)
+                || (this.hasDynamicMappings.get() && hasLiteralDot(this.mappings))
+            ? MappingVersion.BSON_PATHS
             : MappingVersion.LEGACY);
+  }
+
+  private static boolean hasLiteralDot(HierarchicalFieldDefinition scope) {
+    return scope.fields().entrySet().stream()
+        .anyMatch(
+            entry ->
+                entry.getKey().contains(".")
+                    || entry
+                        .getValue()
+                        .documentFieldDefinition()
+                        .filter(SearchIndexDefinition::hasLiteralDot)
+                        .isPresent()
+                    || entry
+                        .getValue()
+                        .embeddedDocumentsFieldDefinition()
+                        .filter(SearchIndexDefinition::hasLiteralDot)
+                        .isPresent());
+  }
+
+  private static boolean needsPathLayout(
+      HierarchicalFieldDefinition scope, boolean inheritedDynamic) {
+    boolean dynamic = scope.dynamic().isEnabled() || inheritedDynamic;
+    return scope.fields().entrySet().stream()
+        .anyMatch(
+            entry -> {
+              var field = entry.getValue();
+              return (inheritedDynamic
+                      && (field.numberFieldDefinition().isPresent()
+                          || field.stringFieldDefinition().isPresent()))
+                  || (dynamic && entry.getKey().contains("."))
+                  || field
+                      .documentFieldDefinition()
+                      .filter(child -> needsPathLayout(child, dynamic))
+                      .isPresent()
+                  || field
+                      .embeddedDocumentsFieldDefinition()
+                      .filter(child -> needsPathLayout(child, false))
+                      .isPresent();
+            });
   }
 
   /** An unused vector type set still needs a reader that understands its BSON schema. */
@@ -551,7 +648,7 @@ public final class SearchIndexDefinition implements IndexDefinition {
             Fields.TYPE_SET_SIMILARITY, this.mappingVersion == MappingVersion.TYPE_SET_SIMILARITY)
         .field(
             Fields.MAPPING_VERSION,
-            this.mappingVersion == MappingVersion.SCOPED
+            this.mappingVersion.usesScopedAnalysis()
                 ? Optional.of(this.mappingVersion)
                 : Optional.empty())
         .field(IndexDefinition.Fields.STORED_SOURCE, this.storedSource)
@@ -766,17 +863,10 @@ public final class SearchIndexDefinition implements IndexDefinition {
     return this.hasTypeSetVectorFields.get();
   }
 
-  private boolean usesEmbeddedVectorTypeSet() {
-    // Embedded documents can use the scalar entries in a vector type set. Their literal and
-    // nested keys still need exact export metadata, even though they do not index vectors.
-    return declaresVectorTypeSet()
-        && this.embeddedScopes.values().stream()
-            .anyMatch(scope -> dynamicVectorFields(scope.mapping()).findAny().isPresent());
-  }
-
   public boolean requiresMappingObservations() {
-    return hasTypeSetVectorFields()
-        || this.usesEmbeddedVectorTypeSet.get()
+    // Static fields already carry their exact declarations. Dynamic scopes and colliding embedded
+    // roots need the per-document evidence that is lost when Lucene flattens their field names.
+    return this.hasDynamicMappings.get()
         || this.embeddedScopes.size() > this.embeddedScopes.keySet().size();
   }
 

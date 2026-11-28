@@ -1030,7 +1030,7 @@ public class AutoEmbeddingIndexDefinitionUtilsTest {
             raw, MV_DATABASE_NAME, UUID.randomUUID(), metadata);
 
     Truth.assertThat(derived.getMappingVersion())
-        .isEqualTo(SearchIndexDefinition.MappingVersion.SCOPED);
+        .isEqualTo(SearchIndexDefinition.MappingVersion.BSON_PATHS);
   }
 
   @Test

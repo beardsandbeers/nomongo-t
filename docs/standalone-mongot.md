@@ -186,7 +186,7 @@ the type set. Independently built indexes can learn different lengths if their i
 dimensions. A vector query on a shard that has yet to observe the path returns an empty local
 result. Numeric arrays require an explicit static vector mapping.
 
-For indexes using vector type sets, Lucene indexes each distinct combination of field type and BSON key
+For dynamic Search mappings, Lucene records each distinct combination of field type and BSON key
 segments with the IDs of the documents that contain it. Mapping export reads these combinations
 once per segment. On segments with deletions, it checks matching IDs for a surviving document
 when the document frequency alone cannot establish that one survives. The literal key `"a.b"`
@@ -199,10 +199,34 @@ Exported vector fields use `bsonVectorOnly: true`. Numeric arrays require an ord
 vector mapping. A wrong-length vector at an explicitly mapped spelling leaves the other spelling
 eligible in the same document.
 
+### BSON path aliases
+
+A query for `a.b` can select both `{"a.b":7}` and `{"a":{"b":9.0}}`. The same declarations
+govern gRPC ingestion and MongoDB replication. On current generations, an integer equality join
+includes BSON int32/int64 values written by an integer-only declaration. If another declaration
+rounds doubles into int64 on that path, the writer maintains a separate lossless join column.
+A generation written before this layout requires a source rebuild to use such an ambiguous join.
+
+For a numeric function score or path boost, a scalar in either numeric column supplies the value.
+If both columns have scalars in the same document, the integer column has priority. Missing fields
+and array-only inputs use the operator's `undefined` value. Incompatible string postings and norms
+use distinct Lucene fields on the shared logical path. A phrase must match within a field with
+positions. A named multi highlights values stored for that multi.
+
 Numeric facets on a shared dotted path read both `int64` and `double` representations. For example,
 if one document has `{"a.b":2,"a":{"b":3}}`, it counts once in the range `[0,5)`. Values in
 different ranges count once in each range. Bucket boundaries retain their BSON precision even when
-only one representation was observed before export. A `sum` or `avg` metric skips a document with multiple
+only one representation was observed before export. Exported number mappings carry
+`"numericComparison":"bson"` when the source uses mixed numeric comparisons. This preserves bucket
+boundaries, sort order and extrema on a static replay. Ordinary single-representation fields keep
+their existing boundary arithmetic at every depth. Exports from earlier generations can specify
+`"numericComparison":"legacyInt64"` or `"legacyDouble"` to preserve their sort policy and
+single-column score lookup. If the source accepts an integer equality join but no eligible integers
+were observed at an exported path, `mappings.emptyIntegerJoinPaths` records that empty domain.
+Forward and backward pagination tokens retain the numeric order of the issuing query. Restart
+pagination when the server reports a token from an incompatible ordering.
+
+A `sum` or `avg` metric skips a document with multiple
 numeric values at the metric path. Highlighting reads the stored string values for the requested
 path or multi-field. These rules also apply after replaying an exported static mapping.
 
@@ -215,12 +239,12 @@ dotted name while only one vector is searchable. A path observed solely through 
 is exported as an empty static `document` mapping. This lets the reindexed document match
 `exists` and null queries. Embedded-document roots with the same dotted name keep their own children.
 
-Indexes using a vector type set or aliased embedded-document roots need exact BSON paths for
+Dynamic Search indexes and indexes with aliased embedded-document roots need exact BSON paths for
 export. For segments written before those paths and field presence were recorded together,
 export checks field metadata against explicit mappings and live observations from all partitions.
 If those already cover every possible spelling, export succeeds. Otherwise it returns
 `FAILED_PRECONDITION`. Rebuild the affected index from its source documents before retrying export.
-Queries remain available during this compatibility check. Other Search indexes use the ordinary
+Queries remain available during this compatibility check. Plain static Search indexes use the ordinary
 field-metadata export. Export also returns `FAILED_PRECONDITION` if an older generation indexed
 a token or autocomplete field with the index-wide analyzer because another mapping masked its
 field-specific analyzer. Rebuild the affected index to export a static mapping with matching analysis.
@@ -320,6 +344,11 @@ must remain unchanged. Adding an explicit field under a dynamic mapping is curre
 because it replaces the implicit mapping. Vector mapping changes and additions of embedded,
 autocomplete, geo, or legacy facet representations also use the rebuild path in this release.
 
+A closed document under a dynamic ancestor can still share a public path with a literal dotted key.
+For example, with `dynamic:true` at the root and `dynamic:false` on `doc`, adding `doc.x` as an
+ordinary string preserves content. Adding `doc.x` as `number` with `representation:"int64"` requires
+a rebuild because the literal `"doc.x"` already accepts numbers as doubles.
+
 A compatible change keeps the same physical Lucene index, writer, files, and `generation_id`.
 It increments the schema revision and publishes new ingestion and query configuration in place.
 Existing cursors and foreign-join readers remain usable with their captured query configuration.
@@ -369,7 +398,12 @@ to the same dotted field in a scope.
 Reopening a generation or applying a content-preserving update retains its original analyzers
 and scoring. A rebuild selects the current rules. Catalogs containing only ordinary definitions
 and generation records can still be written as version 4 and reopened by a version-4 binary.
-To roll back a version-5 catalog, restore a stopped backup made with the earlier binary.
+Catalog version 6 identifies generations with the new BSON path layout. Both source and target
+generations of pending updates count toward the catalog version. To roll back a version-5 or
+version-6 catalog, restore a compatible stopped backup on a separate volume. For a replicated index
+that already skipped updates to a literal key such as `"a.0.b"`, rebuild the affected index from
+MongoDB using native synchronization. Restarting from the previous checkpoint cannot recover the
+skipped update. A standalone index requires its own source corpus for a rebuild.
 
 If `indexes.json` is missing and the journal still contains a live or staged locally owned
 generation, startup stops before altering the journal or deleting index files. Restore the

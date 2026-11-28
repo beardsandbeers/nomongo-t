@@ -97,6 +97,7 @@ public class HighlightResolver {
         Streams.concat(
                 luceneFieldNamesForResolvedWildcardPaths,
                 luceneFieldNamesForResolvedNonWildcardPaths)
+            .flatMap(name -> highlightFields(name, returnScope))
             .distinct()
             .toList();
 
@@ -124,6 +125,25 @@ public class HighlightResolver {
         unresolvedHighlight.maxNumPassages(),
         unresolvedHighlight.maxCharsToExamine(),
         partialStorage);
+  }
+
+  private Stream<String> highlightFields(String name, Optional<FieldPath> root) {
+    StringPath path;
+    if (FieldName.MultiField.isTypeOf(name)) {
+      path = FieldName.MultiField.getFieldPath(name);
+    } else if (FieldName.TypeField.STRING.isTypeOf(name)) {
+      path = new StringFieldPath(FieldName.getFieldPath(name));
+    } else {
+      return Stream.of(name);
+    }
+    var layouts = this.queryTimeMappingChecks.stringLayouts(path, root);
+    Stream<String> fields =
+        layouts.size() < 2
+            ? Stream.of(name)
+            : layouts.stream().map(layout -> FieldName.stringLayoutField(name, layout.key()));
+    return this.queryTimeMappingChecks.needsHighlightProjection(path, root)
+        ? fields.map(FieldName::storedHighlightField)
+        : fields;
   }
 
   private static Stream<StringPath> resolveWildcardPaths(
