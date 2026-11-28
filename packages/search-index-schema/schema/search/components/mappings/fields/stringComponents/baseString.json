@@ -2,15 +2,49 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "search/components/mappings/fields/stringComponents/baseString.json",
   "type": "object",
-  "if": {
-    "required": ["emptyPhrasePositions"],
-    "properties": { "emptyPhrasePositions": { "const": true } }
-  },
-  "then": {
-    "required": ["indexOptions"],
-    "properties": { "indexOptions": { "enum": ["docs", "freqs"] } }
-  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["emptyPhrasePositions"],
+        "properties": {
+          "emptyPhrasePositions": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "required": ["indexOptions"],
+        "properties": {
+          "indexOptions": {
+            "enum": ["docs", "freqs"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["emptyHighlightStorage"],
+        "properties": {
+          "emptyHighlightStorage": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "required": ["store"],
+        "properties": {
+          "store": {
+            "const": false
+          }
+        }
+      }
+    }
+  ],
   "properties": {
+    "emptyHighlightStorage": {
+      "type": "boolean",
+      "description": "Static replay can accept explicit highlights with no eligible stored text."
+    },
     "emptyPhrasePositions": {
       "type": "boolean",
       "description": "Static replay accepts phrases that have no eligible positions in this layout."

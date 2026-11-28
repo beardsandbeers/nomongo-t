@@ -3,7 +3,6 @@ package com.xgen.mongot.index.lucene;
 import static com.xgen.mongot.util.Check.checkState;
 
 import com.xgen.mongot.index.IntermediateFacetBucket;
-import com.xgen.mongot.index.definition.FieldTypeDefinition;
 import com.xgen.mongot.index.lucene.explain.explainers.FacetFeatureExplainer;
 import com.xgen.mongot.index.lucene.explain.timing.ExplainTimings;
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
@@ -278,14 +277,16 @@ public class LuceneFacetCollectorMetaBatchProducerFactory {
                     queryInfo.getFeatureExplainer(
                         FacetFeatureExplainer.class, FacetFeatureExplainer::new));
 
-    Map<FieldTypeDefinition.Type, Map<String, FacetDefinition.StringFacetDefinition>>
-        facetableStringTypeToNameToDefinition =
-            LuceneFacetResultUtil.groupFacetableStringDefinitions(
-                facetContext, definitions, returnScope);
+    var stringFacetGroups =
+        LuceneFacetResultUtil.groupFacetableStringDefinitions(
+            facetContext,
+            definitions,
+            returnScope,
+            searcher.getTokenFacetsStateCache().isPresent());
 
     List<LuceneMetaBucketProducer> stringFacetBucketProducers =
         getStringFacetFieldBucketProducers(
-            facetableStringTypeToNameToDefinition.get(FieldTypeDefinition.Type.STRING_FACET),
+            stringFacetGroups.legacy(),
             searcher,
             collector,
             facetFeatureExplainer,
@@ -294,7 +295,7 @@ public class LuceneFacetCollectorMetaBatchProducerFactory {
     List<LuceneMetaBucketProducer> tokenFacetBucketProducers =
         getTokenFieldBucketProducers(
             facetFeatureExplainer,
-            facetableStringTypeToNameToDefinition.get(FieldTypeDefinition.Type.TOKEN),
+            stringFacetGroups.token(),
             searcher,
             collector,
             totalHits,
@@ -303,6 +304,15 @@ public class LuceneFacetCollectorMetaBatchProducerFactory {
 
     List<LuceneMetaBucketProducer> result = new ArrayList<>(stringFacetBucketProducers);
     result.addAll(tokenFacetBucketProducers);
+    for (var entry : stringFacetGroups.aliases().entrySet()) {
+      var definition = entry.getValue();
+      var counts =
+          LuceneFacetResultUtil.countStringFacetAliases(
+              facetContext, definition, returnScope, collector);
+      result.add(
+          LuceneStringFacetMetaBucketProducer.create(
+              counts.getAllChildren(definition.path()), entry.getKey()));
+    }
     return result;
   }
 

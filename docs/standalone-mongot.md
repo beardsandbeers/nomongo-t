@@ -199,9 +199,10 @@ Exported vector fields use `bsonVectorOnly: true`. Numeric arrays require an ord
 vector mapping. A wrong-length vector at an explicitly mapped spelling leaves the other spelling
 eligible in the same document.
 
-When creating or updating a Search index, explicit `vector` declarations for two spellings of the
-same path must use the same specification. For example, choose the same `numDimensions` and
-`similarity` in the declaration for `"a.b"` and the declaration under `a.fields.b`.
+When creating or updating a Search index, explicit `vector` and legacy `knnVector` declarations for
+two spellings of the same path must use the same effective specification. For example, match
+`numDimensions` on a `vector` declaration with `dimensions` on a `knnVector` declaration and use
+the same `similarity` on both.
 
 ### BSON path aliases
 
@@ -212,8 +213,23 @@ rounds doubles into int64 on that path, the writer maintains a separate lossless
 A generation written before this layout requires a source rebuild to use such an ambiguous join.
 
 A range facet on `a.b` can count values from both spellings even if one uses `numberFacet` or
-`dateFacet` and the other uses `number` or `date`. Each document counts once per occupied
-bucket. `moreLikeThis` selects eligible terms across all local partitions of a Search index.
+`dateFacet` and the other uses `number` or `date`. A string facet can combine `stringFacet`
+and `token` values from different spellings when token faceting is enabled. Each document counts
+once per occupied bucket. When a spelling defines both a legacy facet and a modern type, that
+spelling retains the ordinary precedence for a co-declared field. For example, a legacy
+`numberFacet` with `indexDoubles:false` still excludes doubles from that spelling while the
+other spelling can facet on doubles.
+
+Some co-declared mappings need separate facet DocValues to preserve which values are eligible.
+Two legacy range-facet declarations can also need separate storage when one document supplies
+values under both spellings.
+If a query reports that an older generation needs a rebuild for a mixed facet, rebuild from
+the source documents. Standalone catalogs using these new columns require this version of
+mongot or later.
+
+`moreLikeThis` selects eligible terms across all local partitions of a Search index, including in
+a Search `vectorSearch.filter`. Term selection uses the population of each searched field when
+ranking candidates.
 
 For a numeric function score or path boost, a scalar in either numeric column supplies the value.
 If both columns have scalars in the same document, the integer column has priority. Missing fields

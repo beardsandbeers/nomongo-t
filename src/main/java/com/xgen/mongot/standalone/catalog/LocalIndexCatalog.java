@@ -100,7 +100,7 @@ public final class LocalIndexCatalog implements Closeable {
         this.versioned = document.containsKey("catalogVersion");
         if (this.versioned) {
           int version = document.getInt32("catalogVersion").getValue();
-          if (version < 2 || version > 6) {
+          if (version < 2 || version > 7) {
             throw new IOException("Unsupported standalone catalog version " + version);
           }
           if (version >= 3) {
@@ -647,8 +647,10 @@ public final class LocalIndexCatalog implements Closeable {
   }
 
   private static int requiredCatalogVersion(SearchIndexDefinition search) {
-    if (search.getMappingVersion() == SearchIndexDefinition.MappingVersion.BSON_PATHS
-        || search.carriesBsonPathSyntax()) {
+    if (search.getMappingVersion() == SearchIndexDefinition.MappingVersion.FACET_ALIASES) {
+      return 7;
+    }
+    if (search.getMappingVersion().usesBsonPathLayout() || search.carriesBsonPathSyntax()) {
       return 6;
     }
     if (search.getMappingVersion() != SearchIndexDefinition.MappingVersion.LEGACY

@@ -66,10 +66,15 @@ public final class SearchIndexDefinition implements IndexDefinition {
     LEGACY,
     TYPE_SET_SIMILARITY,
     SCOPED,
-    BSON_PATHS;
+    BSON_PATHS,
+    FACET_ALIASES;
 
     public boolean usesScopedAnalysis() {
-      return this == SCOPED || this == BSON_PATHS;
+      return this == SCOPED || usesBsonPathLayout();
+    }
+
+    public boolean usesBsonPathLayout() {
+      return this == BSON_PATHS || this == FACET_ALIASES;
     }
   }
 
@@ -414,6 +419,9 @@ public final class SearchIndexDefinition implements IndexDefinition {
 
   /** Keep the original on-disk format when no mapping can select different physical analyzers. */
   public SearchIndexDefinition forNewGeneration() {
+    if (createFieldDefinitionResolver(IndexFormatVersion.CURRENT).needsFacetAliasColumns()) {
+      return withMappingVersion(MappingVersion.FACET_ALIASES);
+    }
     return withMappingVersion(
         carriesBsonPathSyntax()
                 || this.hasAliasedFields.get()

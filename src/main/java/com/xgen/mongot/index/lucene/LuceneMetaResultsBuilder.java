@@ -6,7 +6,6 @@ import static java.lang.String.format;
 import com.xgen.mongot.index.FacetBucket;
 import com.xgen.mongot.index.FacetInfo;
 import com.xgen.mongot.index.MetaResults;
-import com.xgen.mongot.index.definition.FieldTypeDefinition;
 import com.xgen.mongot.index.lucene.explain.explainers.FacetFeatureExplainer;
 import com.xgen.mongot.index.lucene.explain.timing.ExplainTimings;
 import com.xgen.mongot.index.lucene.facet.ParentDedupedLongRangeFacetCounts;
@@ -350,35 +349,52 @@ class LuceneMetaResultsBuilder {
     if (stringFacetToDefinition.isEmpty()) {
       return Map.of();
     }
-    Map<FieldTypeDefinition.Type, Map<String, FacetDefinition.StringFacetDefinition>>
-        facetableStringTypeToNameToDefinition =
-            LuceneFacetResultUtil.groupFacetableStringDefinitions(
-                this.facetContext, stringFacetToDefinition, returnScope);
+    var stringFacetGroups =
+        LuceneFacetResultUtil.groupFacetableStringDefinitions(
+            this.facetContext,
+            stringFacetToDefinition,
+            returnScope,
+            searcher.getTokenFacetsStateCache().isPresent());
 
-    return Stream.of(
-            getStringFacetFieldDrillSidewaysResults(
-                facetableStringTypeToNameToDefinition.get(FieldTypeDefinition.Type.STRING_FACET),
-                facetToDrillSidewaysResultsConverter,
-                searcher),
-            getTokenFieldDrillSidewaysResults(
-                facetableStringTypeToNameToDefinition.get(FieldTypeDefinition.Type.TOKEN),
-                returnScope,
-                facetToDrillSidewaysResultsConverter,
-                searcher))
-        .flatMap(map -> map.entrySet().stream())
-        .collect(
-            Collectors.toMap(
-                Map.Entry::getKey,
-                Map.Entry::getValue,
-                (facetInfo1, facetInfo2) -> {
-                  if (!facetInfo1.buckets().isEmpty() && !facetInfo2.buckets().isEmpty()) {
-                    throw new IllegalStateException(
-                        String.format(
-                            "Facet has different facet infos as string and token types - %s and %s",
-                            facetInfo1, facetInfo2));
-                  }
-                  return facetInfo1.buckets().isEmpty() ? facetInfo2 : facetInfo1;
-                }));
+    var facets =
+        Stream.of(
+                getStringFacetFieldDrillSidewaysResults(
+                    stringFacetGroups.legacy(), facetToDrillSidewaysResultsConverter, searcher),
+                getTokenFieldDrillSidewaysResults(
+                    stringFacetGroups.token(),
+                    returnScope,
+                    facetToDrillSidewaysResultsConverter,
+                    searcher))
+            .flatMap(map -> map.entrySet().stream())
+            .collect(
+                Collectors.toMap(
+                    Map.Entry::getKey,
+                    Map.Entry::getValue,
+                    (facetInfo1, facetInfo2) -> {
+                      if (!facetInfo1.buckets().isEmpty() && !facetInfo2.buckets().isEmpty()) {
+                        throw new IllegalStateException(
+                            String.format(
+                                "Facet has different facet infos as string and token types - %s and"
+                                    + " %s",
+                                facetInfo1, facetInfo2));
+                      }
+                      return facetInfo1.buckets().isEmpty() ? facetInfo2 : facetInfo1;
+                    }));
+    for (var entry : stringFacetGroups.aliases().entrySet()) {
+      var definition = entry.getValue();
+      var result = facetToDrillSidewaysResultsConverter.apply(entry.getKey());
+      if (result.isPresent()) {
+        populateFacetBuckets(
+            result.get().facets,
+            entry.getKey(),
+            definition.path(),
+            definition.numBuckets(),
+            facets);
+      } else {
+        facets.put(entry.getKey(), new FacetInfo(List.of()));
+      }
+    }
+    return facets;
   }
 
   private Map<String, FacetInfo> getTokenFieldDrillSidewaysResults(
@@ -643,22 +659,20 @@ class LuceneMetaResultsBuilder {
     }
     Optional<FacetFeatureExplainer> explainer = LuceneFacetResultUtil.getFacetFeatureExplainer();
 
-    Map<FieldTypeDefinition.Type, Map<String, FacetDefinition.StringFacetDefinition>>
-        facetableStringTypeToNameToDefinition =
-            LuceneFacetResultUtil.groupFacetableStringDefinitions(
-                this.facetContext, stringFacetDefinitions, returnScope);
+    var stringFacetGroups =
+        LuceneFacetResultUtil.groupFacetableStringDefinitions(
+            this.facetContext,
+            stringFacetDefinitions,
+            returnScope,
+            searcher.getTokenFacetsStateCache().isPresent());
 
     var stringFacetFieldResults =
         getStringFacetFieldResult(
-            explainer,
-            facetableStringTypeToNameToDefinition.get(FieldTypeDefinition.Type.STRING_FACET),
-            searcher,
-            collector,
-            concurrentQuery);
+            explainer, stringFacetGroups.legacy(), searcher, collector, concurrentQuery);
     var tokenFieldResults =
         getTokenFieldResult(
             explainer,
-            facetableStringTypeToNameToDefinition.get(FieldTypeDefinition.Type.TOKEN),
+            stringFacetGroups.token(),
             searcher,
             collector,
             totalHits,
@@ -666,6 +680,14 @@ class LuceneMetaResultsBuilder {
             concurrentQuery);
     var result = new HashMap<>(stringFacetFieldResults);
     result.putAll(tokenFieldResults);
+    for (var entry : stringFacetGroups.aliases().entrySet()) {
+      var definition = entry.getValue();
+      var counts =
+          LuceneFacetResultUtil.countStringFacetAliases(
+              this.facetContext, definition, returnScope, collector);
+      populateFacetBuckets(
+          counts, entry.getKey(), definition.path(), definition.numBuckets(), result);
+    }
     return result;
   }
 

@@ -3880,6 +3880,293 @@ public class StandaloneGrpcServerTest {
       """;
 
   @Test
+  public void createAndUpdateIndex_conflictingLegacyAndModernVectorAliases_rejectBeforePublication()
+      throws Exception {
+    Similarity.load();
+    String mapping =
+        """
+        {numPartitions:2,mappings:{fields:{title:{type:'string'},
+          'a.b':{type:'vector',numDimensions:2,similarity:'euclidean'},
+          a:{type:'document',fields:{b:{type:'knnVector',dimensions:%d,similarity:'%s'}}}}}}
+        """;
+    try (var f = new Fixture(data())) {
+      var id = f.create("compatible-vector-aliases", mapping.formatted(2, "euclidean"));
+      var generation = f.ready(id, 1).getGenerationId();
+      f.upsert(id, "{_id:1,'a.b':[1,0],title:'control'}");
+      f.upsert(id, "{_id:3,a:{b:[0,1]},title:'control'}");
+      String exact = exactVectorQuery("a.b", "[1,0]");
+      assertThat(hitIds(f.query(id, exact))).containsExactly(1, 3);
+
+      var failedUpdate =
+          assertThrows(
+              StatusRuntimeException.class,
+              () ->
+                  f.catalog.updateIndex(
+                      UpdateIndexRequest.newBuilder()
+                          .setIndexId(id)
+                          .setExpectedRevision(1)
+                          .setDefinitionBson(bson(mapping.formatted(3, "euclidean")))
+                          .build()));
+      assertThat(failedUpdate.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+      assertThat(f.ready(id, 1).getGenerationId()).isEqualTo(generation);
+      assertThat(hitIds(f.query(id, exact))).containsExactly(1, 3);
+      assertThat(hitIds(f.query(id, "{text:{path:'title',query:'control'}}")))
+          .containsExactly(1, 3);
+      assertThat(
+              assertThrows(
+                      StatusRuntimeException.class,
+                      () -> f.create("conflicting-vector-aliases", mapping.formatted(2, "cosine")))
+                  .getMessage())
+          .contains("Conflicting vector specifications");
+    }
+  }
+
+  @Test
+  public void search_vectorFilterWithMoreLikeThis_usesAllPartitions() throws Exception {
+    Similarity.load();
+    try (var f = new Fixture(data())) {
+      var id =
+          f.create(
+              "vector-mlt-filter",
+              """
+              {numPartitions:2,mappings:{fields:{title:{type:'string'},
+                v:{type:'vector',numDimensions:2,similarity:'euclidean'}}}}
+              """);
+      f.upsert(id, "{_id:1,title:'shared polar',v:[1,0]}");
+      f.upsert(id, "{_id:3,title:'shared',v:[1,0]}");
+      f.upsert(id, "{_id:4,title:'other',v:[1,0]}");
+      var vector = "{vectorSearch:{path:'v',queryVector:[1,0],limit:8,exact:true%s}}";
+      assertThat(hitIds(f.query(id, vector.formatted("")))).containsExactly(1, 3, 4);
+      assertThat(
+              hitIds(f.query(id, vector.formatted(",filter:{text:{path:'title',query:'shared'}}"))))
+          .containsExactly(1, 3);
+      assertThat(
+              hitIds(
+                  f.query(id, vector.formatted(",filter:{moreLikeThis:{like:{title:'shared'}}}"))))
+          .containsExactly(1, 3);
+      assertThat(
+              hitIds(
+                  f.query(
+                      id,
+                      vector.formatted(
+                          ",filter:{compound:{must:[{moreLikeThis:{like:{title:'shared'}}}]}}"))))
+          .containsExactly(1, 3);
+      assertThat(
+              hitIds(
+                  f.query(id, vector.formatted(",filter:{moreLikeThis:{like:{title:'polar'}}}"))))
+          .isEmpty();
+    }
+  }
+
+  @Test
+  public void search_moreLikeThisTermLimit_ranksAgainstEachFieldsDocumentCount() throws Exception {
+    try (var f = new Fixture(data())) {
+      var single = f.create("sparse-mlt-one", "{mappings:{dynamic:true}}");
+      var multi = f.create("sparse-mlt-two", "{numPartitions:2,mappings:{dynamic:true}}");
+      String words =
+          java.util.stream.IntStream.range(0, 25)
+              .mapToObj(i -> "word" + i)
+              .collect(java.util.stream.Collectors.joining(" "));
+      var docs =
+          java.util.stream.IntStream.rangeClosed(1, 32)
+              .mapToObj(
+                  i -> {
+                    String common = i >= 3 && i <= 5 ? words : "other";
+                    return "{_id:%d,common:'%s'%s}"
+                        .formatted(i, common, i <= 2 ? ",rare:'polar'" : "");
+                  })
+              .toList();
+      upsertVisibleBatch(f, single, docs);
+      upsertVisibleBatch(f, multi, docs.reversed());
+      assertThat(hitIds(f.query(multi, "{exists:{path:'common'}}"))).hasSize(32);
+      String query = "{moreLikeThis:{like:{common:'%s',rare:'polar'}}}".formatted(words);
+      assertThat(hitIds(f.query(single, query))).containsExactly(3, 4, 5);
+      assertThat(hitIds(f.query(multi, query))).containsExactly(3, 4, 5);
+      assertThat(hitIds(f.query(multi, "{moreLikeThis:{like:{rare:'polar',common:'word0'}}}")))
+          .containsExactly(1, 2, 3, 4, 5);
+    }
+  }
+
+  @Test
+  public void search_moreLikeThisTiedCandidates_preservesLuceneSelectionAcrossPartitions()
+      throws Exception {
+    try (var f = new Fixture(data())) {
+      var single = f.create("mlt-ties-one", "{mappings:{dynamic:true}}");
+      var multi = f.create("mlt-ties-two", "{numPartitions:2,mappings:{dynamic:true}}");
+      var docs =
+          IntStream.range(0, 80)
+              .mapToObj(i -> "{_id:%d,common:'word%d'}".formatted(i + 1, i / 2))
+              .toList();
+      var words =
+          IntStream.range(0, 40)
+              .mapToObj(i -> ("word" + i + " ").repeat(i % 2 == 0 ? 3 : 1))
+              .collect(java.util.stream.Collectors.joining(" "));
+      var query = "{moreLikeThis:{like:{common:'%s'}}}".formatted(words);
+      upsertVisibleBatch(f, single, docs);
+      upsertVisibleBatch(f, multi, docs.reversed());
+
+      var expected = hitIds(f.query(single, query));
+      var actual = hitIds(f.query(multi, query));
+
+      assertThat(expected).hasSize(50);
+      assertThat(expected).containsAtLeast(67, 68);
+      assertThat(expected).containsNoneOf(47, 48);
+      assertThat(actual).containsExactlyElementsIn(expected);
+    }
+  }
+
+  @Test
+  public void searchMeta_numericFacetExclusion_keepsOtherSpellingsAndOrdinarySearch()
+      throws Exception {
+    try (var f = new Fixture(data())) {
+      String mapping =
+          """
+          {numPartitions:2,mappings:{fields:{
+            'a.b':[{type:'numberFacet',indexDoubles:false},{type:'number'}],
+            a:{type:'document',fields:{b:{type:'number'}}}}}}
+          """;
+      var docs = List.of("{_id:1,'a.b':4.5}", "{_id:2,a:{b:4.5}}", "{_id:3,'a.b':3}");
+      var id = f.create("facet-exclusion-search", mapping);
+      upsertAll(f, id, docs);
+      assertThat(hitIds(f.query(id, "{equals:{path:'a.b',value:4.5}}"))).containsExactly(1, 2);
+      assertFacetReplay(
+          f,
+          "facet-exclusion-replay",
+          mapping,
+          docs,
+          "{type:'number',path:'a.b',boundaries:[0,10],default:'other'}",
+          List.of(2, 1));
+    }
+  }
+
+  @Test
+  public void searchMeta_mixedLegacyAndModernFacet_preservesAdjacentInt64Edges() throws Exception {
+    try (var f = new Fixture(data())) {
+      String mapping =
+          """
+          {numPartitions:2,mappings:{fields:{'a.b':{type:'%s',representation:'int64'},
+            a:{type:'document',fields:{b:{type:'number',representation:'double'}}}}}}
+          """;
+      var docs =
+          List.of(
+              "{_id:1,a:{b:{$numberDouble:'9007199254740992'}}}",
+              "{_id:3,'a.b':{$numberLong:'9007199254740993'}}");
+      String facet =
+          """
+          {type:'number',path:'a.b',boundaries:[{$numberLong:'9007199254740992'},
+          {$numberLong:'9007199254740993'},{$numberLong:'9007199254740994'}],default:'other'}
+          """;
+      assertFacetReplay(
+          f, "precise-modern-facet", mapping.formatted("number"), docs, facet, List.of(1, 1, 0));
+      assertFacetReplay(
+          f,
+          "precise-legacy-facet",
+          mapping.formatted("numberFacet"),
+          docs.reversed(),
+          facet,
+          List.of(1, 1, 0));
+    }
+  }
+
+  @Test
+  public void searchMeta_legacyFacetAliases_countOneDocumentInSeparateBuckets() throws Exception {
+    try (var f = new Fixture(data())) {
+      String mapping =
+          """
+          {mappings:{fields:{'a.b':{type:'%1$sFacet'},
+            a:{type:'document',fields:{b:{type:'%1$sFacet'}}}}}}
+          """;
+      assertFacetReplay(
+          f,
+          "two-legacy-numbers",
+          mapping.formatted("number"),
+          List.of("{_id:1,'a.b':3,a:{b:12}}"),
+          "{type:'number',path:'a.b',boundaries:[0,10,20],default:'other'}",
+          List.of(1, 1, 0));
+      assertFacetReplay(
+          f,
+          "two-legacy-dates",
+          mapping.formatted("date"),
+          List.of(
+              "{_id:1,'a.b':{$date:'2025-06-01T00:00:00Z'},a:{b:{$date:'2026-06-01T00:00:00Z'}}}"),
+          """
+          {type:'date',path:'a.b',boundaries:[{$date:'2025-01-01T00:00:00Z'},
+            {$date:'2026-01-01T00:00:00Z'},{$date:'2027-01-01T00:00:00Z'}],default:'other'}
+          """,
+          List.of(1, 1, 0));
+    }
+  }
+
+  @Test
+  public void searchMeta_stringFacetAndTokenAliases_countEachLabelOncePerDocument()
+      throws Exception {
+    try (var f = new Fixture(data())) {
+      var id =
+          f.create(
+              "legacy-string-facet-aliases",
+              """
+              {numPartitions:2,mappings:{fields:{'a.b':{type:'stringFacet'},
+                a:{type:'document',fields:{b:{type:'token'}}}}}}
+              """);
+      var docs =
+          List.of(
+              "{_id:1,'a.b':'red'}",
+              "{_id:2,a:{b:'blue'}}",
+              "{_id:3,'a.b':'red',a:{b:['red','red']}}",
+              "{_id:4,'a.b':'red',a:{b:'blue'}}");
+      upsertAll(f, id, docs);
+      String replay =
+          f.create("legacy-string-facet-replay", exportMappings(f, id).getDefinitionJson());
+      upsertAll(f, replay, docs.reversed());
+      assertStringAliasFacets(f, id);
+      assertStringAliasFacets(f, replay);
+    }
+  }
+
+  private static void assertStringAliasFacets(Fixture f, String id) throws Exception {
+    var response =
+        f.queries.searchMeta(
+            SearchMetaRequest.newBuilder()
+                .setTargetIndexId(id)
+                .setQueryBson(bson("{facet:{facets:{g:{type:'string',path:'a.b'}}}}"))
+                .build());
+    var buckets =
+        new RawBsonDocument(response.getMetadataBson().toByteArray())
+            .getDocument("facet")
+            .getDocument("g")
+            .getArray("buckets");
+    assertThat(
+            buckets.stream()
+                .map(BsonValue::asDocument)
+                .collect(
+                    java.util.stream.Collectors.toMap(
+                        b -> b.getString("_id").getValue(), b -> b.getNumber("count").intValue())))
+        .containsExactly("red", 3, "blue", 2);
+  }
+
+  private static void upsertVisibleBatch(Fixture fixture, String index, List<String> documents) {
+    assertThat(
+            fixture
+                .docs
+                .upsert(
+                    UpsertRequest.newBuilder()
+                        .setIndexId(index)
+                        .setWriteConcern(DocumentWriteConcern.DOCUMENT_WRITE_CONCERN_VISIBLE)
+                        .addAllDocumentsBson(
+                            documents.stream().map(StandaloneGrpcServerTest::bson).toList())
+                        .build())
+                .getIndexedCount())
+        .isEqualTo(documents.size());
+  }
+
+  private static void upsertAll(Fixture fixture, String index, List<String> documents)
+      throws Exception {
+    for (var document : documents) {
+      fixture.upsert(index, document);
+    }
+  }
+
+  @Test
   public void createAndUpdateIndex_conflictingExplicitVectorAliases_rejectBeforePublication()
       throws Exception {
     Similarity.load();

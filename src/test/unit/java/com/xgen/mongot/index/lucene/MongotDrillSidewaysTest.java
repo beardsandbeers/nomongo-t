@@ -33,6 +33,7 @@ import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.SortedNumericDocValuesField;
+import org.apache.lucene.document.SortedSetDocValuesField;
 import org.apache.lucene.facet.DrillDownQuery;
 import org.apache.lucene.facet.FacetResult;
 import org.apache.lucene.facet.Facets;
@@ -41,6 +42,8 @@ import org.apache.lucene.facet.FacetsCollectorManager;
 import org.apache.lucene.facet.FacetsConfig;
 import org.apache.lucene.facet.MultiFacets;
 import org.apache.lucene.facet.range.LongRange;
+import org.apache.lucene.facet.sortedset.DefaultSortedSetDocValuesReaderState;
+import org.apache.lucene.facet.sortedset.SortedSetDocValuesFacetField;
 import org.apache.lucene.facet.sortedset.SortedSetDocValuesReaderState;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
@@ -50,6 +53,7 @@ import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.TopScoreDocCollectorManager;
 import org.apache.lucene.store.ByteBuffersDirectory;
+import org.apache.lucene.util.BytesRef;
 import org.bson.BsonDateTime;
 import org.bson.BsonDocument;
 import org.bson.BsonDouble;
@@ -311,6 +315,64 @@ public class MongotDrillSidewaysTest {
         var range = result.getAllChildren(modern);
         assertEquals(3, range.value.intValue());
         assertEquals(3, range.labelValues[0].value.intValue());
+      }
+    }
+  }
+
+  @Test
+  public void buildFacetsResult_stringFacetAndTokenAliases_countsEachLabelOnce() throws Exception {
+    var definition = SearchIndexDefinitionBuilder.VALID_INDEX.toBson();
+    definition.put(
+        "mappings",
+        BsonDocument.parse(
+            "{fields:{'a.b':{type:'stringFacet'},a:{type:'document',fields:{b:{type:'token'}}}}}"));
+    var resolver =
+        SearchIndexDefinition.fromBson(definition)
+            .forNewGeneration()
+            .createFieldDefinitionResolver(IndexFormatVersion.CURRENT);
+    var context = new LuceneFacetContext(resolver, resolver.indexCapabilities);
+    var query =
+        FacetCollectorBuilder.facet()
+            .operator(OperatorBuilder.exists().path("_id").build())
+            .facetDefinitions(Map.of("color", new FacetDefinition.StringFacetDefinition("a.b", 10)))
+            .build();
+    var token =
+        FieldName.TypeField.TOKEN.getLuceneFieldName(FieldPath.parse("a.b"), Optional.empty());
+    var config = new FacetsConfig();
+    config.setMultiValued("a.b", true);
+    var both = new Document();
+    both.add(new SortedSetDocValuesFacetField("a.b", "red"));
+    both.add(new SortedSetDocValuesField(token, new BytesRef("red")));
+    var nested = new Document();
+    nested.add(new SortedSetDocValuesField(token, new BytesRef("blue")));
+
+    try (var directory = new ByteBuffersDirectory();
+        var writer = new IndexWriter(directory, new IndexWriterConfig())) {
+      writer.addDocument(config.build(both));
+      writer.addDocument(config.build(nested));
+      try (var reader = DirectoryReader.open(writer)) {
+        var searcher = new IndexSearcher(reader);
+        var drillSideways =
+            new MongotDrillSideways(
+                searcher,
+                config,
+                query,
+                context,
+                Optional.empty(),
+                Optional.of(new DefaultSortedSetDocValuesReaderState(reader, config)),
+                Optional.of(TokenFacetsStateCache.create(reader, Optional.empty())),
+                Optional.empty());
+        var hits = searcher.search(new MatchAllDocsQuery(), new FacetsCollectorManager());
+
+        var result =
+            drillSideways.buildFacetsResult(new FacetsCollector[] {hits}, new String[] {"color"});
+        var counts = result.getAllChildren("a.b");
+
+        assertEquals(2, counts.labelValues.length);
+        assertEquals("blue", counts.labelValues[0].label);
+        assertEquals(1, counts.labelValues[0].value.intValue());
+        assertEquals("red", counts.labelValues[1].label);
+        assertEquals(1, counts.labelValues[1].value.intValue());
       }
     }
   }

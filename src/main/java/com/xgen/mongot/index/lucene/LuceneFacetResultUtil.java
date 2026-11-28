@@ -1,11 +1,11 @@
 package com.xgen.mongot.index.lucene;
 
 import com.xgen.mongot.index.CountResult;
-import com.xgen.mongot.index.definition.FacetableStringFieldDefinition;
 import com.xgen.mongot.index.definition.FieldTypeDefinition;
 import com.xgen.mongot.index.lucene.explain.explainers.FacetFeatureExplainer;
 import com.xgen.mongot.index.lucene.explain.timing.ExplainTimings;
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
+import com.xgen.mongot.index.lucene.facet.QueryTimeStringFacetCounts;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.collectors.FacetDefinition;
 import com.xgen.mongot.index.query.counts.Count;
@@ -16,6 +16,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 import org.apache.lucene.facet.FacetResult;
+import org.apache.lucene.facet.Facets;
 import org.apache.lucene.facet.FacetsCollector;
 import org.apache.lucene.facet.range.LongRangeFacetCounts;
 
@@ -62,33 +63,43 @@ public class LuceneFacetResultUtil {
     return facetCounts.getAllChildren(path);
   }
 
-  static Map<FieldTypeDefinition.Type, Map<String, FacetDefinition.StringFacetDefinition>>
-      groupFacetableStringDefinitions(
-          LuceneFacetContext facetContext,
-          Map<String, FacetDefinition> stringFacetDefinitions,
-          Optional<FieldPath> returnScope)
-          throws InvalidQueryException {
+  record StringFacetGroups(
+      Map<String, FacetDefinition.StringFacetDefinition> legacy,
+      Map<String, FacetDefinition.StringFacetDefinition> token,
+      Map<String, FacetDefinition.StringFacetDefinition> aliases) {}
 
-    Map<FieldTypeDefinition.Type, Map<String, FacetDefinition.StringFacetDefinition>> result =
-        new HashMap<>();
-
-    FacetableStringFieldDefinition.TYPES.forEach(type -> result.put(type, new HashMap<>()));
-
-    for (Map.Entry<String, FacetDefinition> entry : stringFacetDefinitions.entrySet()) {
-      String facetName = entry.getKey();
-      FacetDefinition facetDefinition = entry.getValue();
-
-      if (facetDefinition.getType() != FacetDefinition.Type.STRING) {
+  static StringFacetGroups groupFacetableStringDefinitions(
+      LuceneFacetContext facetContext,
+      Map<String, FacetDefinition> stringFacetDefinitions,
+      Optional<FieldPath> returnScope,
+      boolean tokenFacetsEnabled)
+      throws InvalidQueryException {
+    var groups = new StringFacetGroups(new HashMap<>(), new HashMap<>(), new HashMap<>());
+    for (var entry : stringFacetDefinitions.entrySet()) {
+      if (!(entry.getValue() instanceof FacetDefinition.StringFacetDefinition definition)) {
         continue;
       }
-      FacetDefinition.StringFacetDefinition stringFacetDefinition =
-          (FacetDefinition.StringFacetDefinition) facetDefinition;
-      FieldTypeDefinition.Type type =
-          facetContext.getStringFacetFieldDefinition(stringFacetDefinition, returnScope).getType();
-
-      result.get(type).put(facetName, stringFacetDefinition);
+      if (tokenFacetsEnabled
+          && facetContext.tokenColumnForStringFacetAliases(definition, returnScope).isPresent()) {
+        groups.aliases().put(entry.getKey(), definition);
+      } else {
+        var type = facetContext.getStringFacetFieldDefinition(definition, returnScope).getType();
+        var destination = type == FieldTypeDefinition.Type.TOKEN ? groups.token() : groups.legacy();
+        destination.put(entry.getKey(), definition);
+      }
     }
-    return result;
+    return groups;
+  }
+
+  static Facets countStringFacetAliases(
+      LuceneFacetContext context,
+      FacetDefinition.StringFacetDefinition definition,
+      Optional<FieldPath> returnScope,
+      FacetsCollector collector)
+      throws IOException, InvalidQueryException {
+    var tokenColumn =
+        context.tokenColumnForStringFacetAliases(definition, returnScope).orElseThrow();
+    return QueryTimeStringFacetCounts.forBsonAliases(definition.path(), tokenColumn, collector);
   }
 
   static CountResult getCount(long count, Count.Type countType) {

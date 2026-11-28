@@ -105,7 +105,18 @@ public class MongotDrillSideways extends DrillSideways {
 
             String path = stringFacetDefinition.path();
 
-            if (fieldDefinition.getType() == FieldTypeDefinition.Type.TOKEN) {
+            if (this.maybeTokenFacetsStateCache.isPresent()
+                && this.facetContext
+                    .tokenColumnForStringFacetAliases(stringFacetDefinition, this.returnScope)
+                    .isPresent()) {
+              dimToDrillSidewaysFacets.put(
+                  path,
+                  LuceneFacetResultUtil.countStringFacetAliases(
+                      this.facetContext,
+                      stringFacetDefinition,
+                      this.returnScope,
+                      drillSideways[i]));
+            } else if (fieldDefinition.getType() == FieldTypeDefinition.Type.TOKEN) {
               addFacetOrTagEmptyNameToken(
                   path, dimToDrillSidewaysFacets, emptyStateLuceneFieldNames, drillSideways[i]);
             } else if (fieldDefinition.getType() == FieldTypeDefinition.Type.STRING_FACET) {

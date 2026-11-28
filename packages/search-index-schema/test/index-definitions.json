@@ -1,5 +1,165 @@
 [
   {
+    "name": "sparse highlight replay accepts the complete standalone export",
+    "indexType": "search",
+    "definition": {
+      "analyzer": "lucene.standard",
+      "mappings": {
+        "dynamic": false,
+        "fields": {
+          "_id": {
+            "type": "document",
+            "dynamic": false,
+            "fields": {}
+          },
+          "a": {
+            "type": "document",
+            "dynamic": false,
+            "fields": {}
+          },
+          "a.b": {
+            "type": "string",
+            "indexOptions": "offsets",
+            "store": false,
+            "norms": "include",
+            "emptyHighlightStorage": true
+          }
+        }
+      },
+      "searchAnalyzer": "lucene.standard",
+      "typeSets": [
+        {
+          "name": "literal",
+          "types": [
+            {
+              "indexOptions": "offsets",
+              "norms": "include",
+              "store": false,
+              "type": "string"
+            }
+          ]
+        },
+        {
+          "name": "nested",
+          "types": [
+            {
+              "indexOptions": "offsets",
+              "norms": "include",
+              "store": true,
+              "type": "string"
+            }
+          ]
+        }
+      ]
+    },
+    "valid": true
+  },
+  {
+    "name": "empty highlight storage on a static named multi",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "fields": {
+          "name": {
+            "type": "string",
+            "multi": {
+              "exact": {
+                "type": "string",
+                "store": false,
+                "emptyHighlightStorage": true
+              }
+            }
+          }
+        }
+      }
+    },
+    "valid": true
+  },
+  {
+    "name": "empty highlight storage requires explicit store false",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "fields": {
+          "name": {
+            "type": "string",
+            "emptyHighlightStorage": true
+          }
+        }
+      }
+    },
+    "valid": false
+  },
+  {
+    "name": "empty highlight storage must be boolean",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "fields": {
+          "name": {
+            "type": "string",
+            "store": false,
+            "emptyHighlightStorage": "true"
+          }
+        }
+      }
+    },
+    "valid": false
+  },
+  {
+    "name": "type sets cannot carry active empty highlight storage",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "dynamic": {
+          "typeSet": "d"
+        }
+      },
+      "typeSets": [
+        {
+          "name": "d",
+          "types": [
+            {
+              "type": "string",
+              "store": false,
+              "emptyHighlightStorage": true
+            }
+          ]
+        }
+      ]
+    },
+    "valid": false
+  },
+  {
+    "name": "type-set multis cannot carry active empty highlight storage",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "dynamic": {
+          "typeSet": "d"
+        }
+      },
+      "typeSets": [
+        {
+          "name": "d",
+          "types": [
+            {
+              "type": "string",
+              "multi": {
+                "exact": {
+                  "type": "string",
+                  "store": false,
+                  "emptyHighlightStorage": true
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "valid": false
+  },
+  {
     "name": "static sparse string replay preserves empty phrase positions for a base and multi",
     "indexType": "search",
     "valid": true,

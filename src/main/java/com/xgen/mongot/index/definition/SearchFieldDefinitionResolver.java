@@ -1,7 +1,9 @@
 package com.xgen.mongot.index.definition;
 
+import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableMap;
 import com.google.errorprone.annotations.Var;
+import com.xgen.mongot.index.definition.NumericFieldOptions.Representation;
 import com.xgen.mongot.index.path.string.StringMultiFieldPath;
 import com.xgen.mongot.index.path.string.StringPath;
 import com.xgen.mongot.index.version.IndexCapabilities;
@@ -9,9 +11,13 @@ import com.xgen.mongot.index.version.IndexFormatVersion;
 import com.xgen.mongot.util.FieldPath;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 /**
  * FieldDefinitionResolver retrieves the correct FieldDefinition for a combination of path +
@@ -24,6 +30,112 @@ public class SearchFieldDefinitionResolver implements FieldDefinitionResolver {
   public final SearchIndexCapabilities indexCapabilities;
 
   private final VectorDimensions vectorDimensions;
+
+  private final Supplier<Set<FieldPath>> legacyFacetPaths =
+      Suppliers.memoize(this::findLegacyFacetPaths);
+
+  private Set<FieldPath> findLegacyFacetPaths() {
+    return this.indexDefinition
+        .getStaticFieldDefinitionsOfType(
+            field ->
+                field
+                    .numberFacetFieldDefinition()
+                    .map(FieldTypeDefinition::getType)
+                    .or(() -> field.stringFacetFieldDefinition().map(FieldTypeDefinition::getType))
+                    .or(() -> field.dateFacetFieldDefinition().map(FieldTypeDefinition::getType)))
+        .stream()
+        .map(Map.Entry::getKey)
+        .filter(path -> path.contains("."))
+        .map(FieldPath::parse)
+        .collect(Collectors.toUnmodifiableSet());
+  }
+
+  public boolean needsFacetAliasColumns() {
+    return this.legacyFacetPaths.get().stream()
+        .anyMatch(
+            path ->
+                needsTokenFacetAliasColumn(path)
+                    || needsNumberFacetAliasColumn(path, Representation.INT64)
+                    || needsNumberFacetAliasColumn(path, Representation.DOUBLE)
+                    || needsLegacyNumberFacetAliasColumn(path, Representation.INT64)
+                    || needsLegacyNumberFacetAliasColumn(path, Representation.DOUBLE)
+                    || needsLegacyDateFacetAliasColumn(path));
+  }
+
+  public boolean hasFacetAliasColumns() {
+    return this.indexDefinition.getMappingVersion()
+        == SearchIndexDefinition.MappingVersion.FACET_ALIASES;
+  }
+
+  public boolean needsNumberFacetAliasColumn(FieldPath path, Representation representation) {
+    var logical = canonicalQueryPath(path);
+    if (!this.legacyFacetPaths.get().contains(logical)) {
+      return false;
+    }
+    var contributors =
+        getQueryFieldDefinitions(logical, Optional.empty()).stream()
+            .filter(
+                field ->
+                    field
+                        .numberFieldDefinition()
+                        .filter(number -> number.options().representation() == representation)
+                        .isPresent())
+            .toList();
+    return contributors.stream().anyMatch(SearchFieldDefinitionResolver::usesLegacyNumberFacet)
+        && contributors.stream().anyMatch(field -> !usesLegacyNumberFacet(field));
+  }
+
+  public boolean needsLegacyNumberFacetAliasColumn(FieldPath path, Representation representation) {
+    var logical = canonicalQueryPath(path);
+    return this.legacyFacetPaths.get().contains(logical)
+        && getQueryFieldDefinitions(logical, Optional.empty()).stream()
+                .filter(SearchFieldDefinitionResolver::usesLegacyNumberFacet)
+                .filter(
+                    field ->
+                        field.numberFacetFieldDefinition().orElseThrow().options().representation()
+                            == representation)
+                .limit(2)
+                .count()
+            == 2;
+  }
+
+  public boolean needsLegacyDateFacetAliasColumn(FieldPath path) {
+    var logical = canonicalQueryPath(path);
+    return this.legacyFacetPaths.get().contains(logical)
+        && getQueryFieldDefinitions(logical, Optional.empty()).stream()
+                .filter(
+                    field ->
+                        field.dateFacetFieldDefinition().isPresent()
+                            && field.dateFieldDefinition().isEmpty())
+                .limit(2)
+                .count()
+            == 2;
+  }
+
+  public boolean needsTokenFacetAliasColumn(FieldPath path) {
+    var logical = canonicalQueryPath(path);
+    if (!this.legacyFacetPaths.get().contains(logical)) {
+      return false;
+    }
+    var contributors =
+        getQueryFieldDefinitions(logical, Optional.empty()).stream()
+            .filter(field -> field.tokenFieldDefinition().isPresent())
+            .toList();
+    return contributors.stream().anyMatch(field -> field.stringFacetFieldDefinition().isPresent())
+        && contributors.stream().anyMatch(field -> field.stringFacetFieldDefinition().isEmpty());
+  }
+
+  public static boolean usesLegacyNumberFacet(FieldDefinition field) {
+    return field
+        .numberFacetFieldDefinition()
+        .filter(
+            legacy ->
+                field
+                    .numberFieldDefinition()
+                    .filter(number -> number.hasSameOptionsAs(legacy))
+                    .isEmpty())
+        .isPresent();
+  }
 
   public boolean hasTypeSetVectorFields() {
     return this.indexDefinition.hasTypeSetVectorFields();
@@ -107,8 +219,7 @@ public class SearchFieldDefinitionResolver implements FieldDefinitionResolver {
   }
 
   public boolean usesBsonPathLayout() {
-    return this.indexDefinition.getMappingVersion()
-        == SearchIndexDefinition.MappingVersion.BSON_PATHS;
+    return this.indexDefinition.getMappingVersion().usesBsonPathLayout();
   }
 
   public boolean hasAmbiguousLegacyMultiStorage(

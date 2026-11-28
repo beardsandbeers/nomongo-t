@@ -497,6 +497,11 @@ public class FieldName {
   private static final String HIGHLIGHT_PREFIX = "$meta/storedHighlight/";
   private static final String HIGHLIGHT_STORAGE_PREFIX = "$meta/highlightStorage/";
 
+  /** A facet-eligible subset of an ordinary DocValues column shared by BSON spellings. */
+  public static String facetAliasColumn(String ordinary) {
+    return "$meta/facetAlias/" + ordinary;
+  }
+
   public static String storedHighlightField(String physical) {
     return HIGHLIGHT_PREFIX + physical;
   }

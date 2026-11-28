@@ -135,7 +135,8 @@ class VectorSearchQueryFactory {
             ? Optional.of(
                 this.vectorSearchFilterQueryFactory.createLuceneFilter(
                     criteria.parentFilter().get(),
-                    SingleQueryContext.createQueryRoot(queryContext.getIndexReader())))
+                    SingleQueryContext.createQueryRoot(queryContext.getIndexReader())
+                        .withTermSelection(queryContext.getTermSelection())))
             : Optional.empty();
 
     VectorSimilarity indexedVectorSimilarity = mappedField.similarity();

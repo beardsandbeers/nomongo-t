@@ -27,9 +27,13 @@ public final class NumericBucketOrdinals extends MultiLongValuesSource {
     /** Encodes BSON boundaries for a V2 numeric column without losing integer precision. */
     public static Column exactNumeric(
         FieldPath path, Optional<FieldPath> root, TypeField type, List<BsonNumber> boundaries) {
+      return exactNumeric(type.getLuceneFieldName(path, root), type, boundaries);
+    }
+
+    public static Column exactNumeric(String name, TypeField type, List<BsonNumber> boundaries) {
       var edges = ImmutableLongArray.builder(boundaries.size());
       for (var boundary : boundaries) {
-        if (type == TypeField.NUMBER_DOUBLE_V2) {
+        if (type == TypeField.NUMBER_DOUBLE_V2 || type == TypeField.NUMBER_DOUBLE_FACET) {
           // Encode the first representable double at or above the BSON boundary. A cast
           // alone can round large int64 boundaries down into the preceding bucket.
           double rounded = boundary.doubleValue();
@@ -37,7 +41,10 @@ public final class NumericBucketOrdinals extends MultiLongValuesSource {
               !boundary.isDouble() && MqlComparator.compare(new BsonDouble(rounded), boundary) < 0
                   ? Math.nextUp(rounded)
                   : rounded;
-          edges.add(LuceneDoubleConversionUtils.toMqlSortableLong(ceiling));
+          edges.add(
+              type == TypeField.NUMBER_DOUBLE_V2
+                  ? LuceneDoubleConversionUtils.toMqlSortableLong(ceiling)
+                  : LuceneDoubleConversionUtils.toLong(ceiling));
         } else if (!boundary.isDouble()) {
           edges.add(boundary.longValue());
         } else {
@@ -51,7 +58,7 @@ public final class NumericBucketOrdinals extends MultiLongValuesSource {
           }
         }
       }
-      return new Column(type.getLuceneFieldName(path, root), edges.build());
+      return new Column(name, edges.build());
     }
 
     long bucket(long value) {

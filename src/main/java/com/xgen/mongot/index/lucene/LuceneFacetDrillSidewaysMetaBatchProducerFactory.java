@@ -2,7 +2,6 @@ package com.xgen.mongot.index.lucene;
 
 import static com.xgen.mongot.util.Check.checkState;
 
-import com.xgen.mongot.index.definition.FieldTypeDefinition;
 import com.xgen.mongot.index.lucene.explain.explainers.FacetFeatureExplainer;
 import com.xgen.mongot.index.lucene.facet.TokenFacetsCardinalityLimitExceededException;
 import com.xgen.mongot.index.lucene.facet.TokenFacetsStateCache;
@@ -140,20 +139,19 @@ public class LuceneFacetDrillSidewaysMetaBatchProducerFactory {
       return List.of();
     }
 
-    Map<FieldTypeDefinition.Type, Map<String, FacetDefinition.StringFacetDefinition>>
-        facetableStringTypeToNameToDefinition =
-            LuceneFacetResultUtil.groupFacetableStringDefinitions(
-                facetContext, stringFacetToDefinition, returnScope);
+    var stringFacetGroups =
+        LuceneFacetResultUtil.groupFacetableStringDefinitions(
+            facetContext,
+            stringFacetToDefinition,
+            returnScope,
+            searcher.getTokenFacetsStateCache().isPresent());
 
     List<LuceneMetaBucketProducer> stringFacetFieldProducers =
         getStringFacetFieldProducers(
-            facetableStringTypeToNameToDefinition.get(FieldTypeDefinition.Type.STRING_FACET),
-            facetToDrillSidewaysResultsConverter,
-            searcher,
-            explainer);
+            stringFacetGroups.legacy(), facetToDrillSidewaysResultsConverter, searcher, explainer);
     List<LuceneMetaBucketProducer> tokenFieldProducers =
         getTokenFieldProducers(
-            facetableStringTypeToNameToDefinition.get(FieldTypeDefinition.Type.TOKEN),
+            stringFacetGroups.token(),
             facetToDrillSidewaysResultsConverter,
             returnScope,
             searcher,
@@ -161,6 +159,14 @@ public class LuceneFacetDrillSidewaysMetaBatchProducerFactory {
 
     List<LuceneMetaBucketProducer> producers = new ArrayList<>(stringFacetFieldProducers);
     producers.addAll(tokenFieldProducers);
+    for (var entry : stringFacetGroups.aliases().entrySet()) {
+      var result = facetToDrillSidewaysResultsConverter.apply(entry.getKey());
+      if (result.isPresent()) {
+        producers.add(
+            LuceneStringFacetMetaBucketProducer.create(
+                result.get().facets.getAllChildren(entry.getValue().path()), entry.getKey()));
+      }
+    }
     return producers;
   }
 

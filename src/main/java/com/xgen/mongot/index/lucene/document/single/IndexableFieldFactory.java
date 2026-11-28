@@ -369,7 +369,19 @@ public class IndexableFieldFactory {
 
     String luceneFieldPath =
         FieldName.TypeField.TOKEN.getLuceneFieldName(path, document.getEmbeddedRoot());
-    addTokenFieldWithAnalyzer(document, luceneFieldPath, truncatedValue);
+    Analyzer indexAnalyzer = document.getIndexAnalyzer().orElseThrow();
+    var token =
+        new BytesRef(
+            AnalyzedText.applyTokenFieldTypeNormalizer(
+                luceneFieldPath, indexAnalyzer, truncatedValue));
+    addSortableStringField(document, luceneFieldPath, token);
+    if (document instanceof DocumentWrapper search
+        && search.getResolver().hasFacetAliasColumns()
+        && document.getEmbeddedRoot().isEmpty()
+        && fieldDefinition.stringFacetFieldDefinition().isEmpty()
+        && search.getResolver().needsTokenFacetAliasColumn(path)) {
+      document.put(new SortedSetDocValuesField(FieldName.facetAliasColumn(luceneFieldPath), token));
+    }
   }
 
   private static void addSortableStringField(
@@ -378,15 +390,6 @@ public class IndexableFieldFactory {
 
     // Add to the postings list to take advantage of pruning (LUCENE-10633).
     document.put(new StringField(luceneFieldName, value, Field.Store.NO));
-  }
-
-  private static void addTokenFieldWithAnalyzer(
-      AbstractDocumentWrapper document, String luceneFieldName, String value) throws IOException {
-    Analyzer indexAnalyzer = document.getIndexAnalyzer().orElseThrow();
-    BytesRef analyzedValue =
-        new BytesRef(
-            AnalyzedText.applyTokenFieldTypeNormalizer(luceneFieldName, indexAnalyzer, value));
-    addSortableStringField(document, luceneFieldName, analyzedValue);
   }
 
   static void addTokenField(
@@ -421,8 +424,13 @@ public class IndexableFieldFactory {
   }
 
   static void addDateFacetField(AbstractDocumentWrapper document, FieldPath path, long value) {
-    addDateSingleField(
-        document, FieldName.TypeField.DATE_FACET.getLuceneFieldName(path, Optional.empty()), value);
+    String name = FieldName.TypeField.DATE_FACET.getLuceneFieldName(path, Optional.empty());
+    addDateSingleField(document, name, value);
+    if (document instanceof DocumentWrapper search
+        && search.getResolver().hasFacetAliasColumns()
+        && search.getResolver().needsLegacyDateFacetAliasColumn(path)) {
+      document.put(new SortedNumericDocValuesField(FieldName.facetAliasColumn(name), value));
+    }
   }
 
   private static void addDateSingleField(
@@ -782,10 +790,8 @@ public class IndexableFieldFactory {
       FieldPath path,
       long value,
       NumericFieldOptions.Representation representation) {
-    addNumericFacetField(
-        document,
-        numberFacetFieldName(representation, path, Optional.empty()),
-        numericIndexedValue(representation, value));
+    addLegacyNumericFacetValue(
+        document, path, representation, numericIndexedValue(representation, value));
   }
 
   static void addFloatingPointNumericFacetField(
@@ -793,10 +799,22 @@ public class IndexableFieldFactory {
       FieldPath path,
       double value,
       NumericFieldOptions.Representation representation) {
-    addNumericFacetField(
-        document,
-        numberFacetFieldName(representation, path, Optional.empty()),
-        numericIndexedValue(representation, value));
+    addLegacyNumericFacetValue(
+        document, path, representation, numericIndexedValue(representation, value));
+  }
+
+  private static void addLegacyNumericFacetValue(
+      AbstractDocumentWrapper document,
+      FieldPath path,
+      NumericFieldOptions.Representation representation,
+      long value) {
+    var name = numberFacetFieldName(representation, path, Optional.empty());
+    addNumericFacetField(document, name, value);
+    if (document instanceof DocumentWrapper search
+        && search.getResolver().hasFacetAliasColumns()
+        && search.getResolver().needsLegacyNumberFacetAliasColumn(path, representation)) {
+      document.put(new SortedNumericDocValuesField(FieldName.facetAliasColumn(name), value));
+    }
   }
 
   static void addIntegralValueToSortBetaNumericField(
@@ -817,22 +835,28 @@ public class IndexableFieldFactory {
       AbstractDocumentWrapper document,
       FieldPath path,
       long value,
-      NumericFieldOptions.Representation representation) {
+      NumericFieldOptions.Representation representation,
+      boolean facetAlias) {
     String fieldName = sortableNumberFieldName(representation, path, document.getEmbeddedRoot());
-    document.put(
-        new LongField(
-            fieldName, sortableNumericIndexedValue(representation, value), Field.Store.NO));
+    long encoded = sortableNumericIndexedValue(representation, value);
+    document.put(new LongField(fieldName, encoded, Field.Store.NO));
+    if (facetAlias) {
+      document.put(new SortedNumericDocValuesField(FieldName.facetAliasColumn(fieldName), encoded));
+    }
   }
 
   static void addFloatingPointValueToSortableNumericField(
       AbstractDocumentWrapper document,
       FieldPath path,
       double value,
-      NumericFieldOptions.Representation representation) {
+      NumericFieldOptions.Representation representation,
+      boolean facetAlias) {
     String fieldName = sortableNumberFieldName(representation, path, document.getEmbeddedRoot());
-    document.put(
-        new LongField(
-            fieldName, sortableNumericIndexedValue(representation, value), Field.Store.NO));
+    long encoded = sortableNumericIndexedValue(representation, value);
+    document.put(new LongField(fieldName, encoded, Field.Store.NO));
+    if (facetAlias) {
+      document.put(new SortedNumericDocValuesField(FieldName.facetAliasColumn(fieldName), encoded));
+    }
   }
 
   private static void addNumericSingleField(

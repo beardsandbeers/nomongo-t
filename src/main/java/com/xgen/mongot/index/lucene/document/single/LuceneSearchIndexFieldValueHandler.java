@@ -8,7 +8,7 @@ import com.xgen.mongot.index.definition.GeoFieldDefinition;
 import com.xgen.mongot.index.definition.NumberFacetFieldDefinition;
 import com.xgen.mongot.index.definition.NumberFieldDefinition;
 import com.xgen.mongot.index.definition.NumericFieldOptions;
-import com.xgen.mongot.index.definition.SearchIndexDefinition;
+import com.xgen.mongot.index.definition.SearchFieldDefinitionResolver;
 import com.xgen.mongot.index.definition.SearchIndexVectorFieldDefinition;
 import com.xgen.mongot.index.definition.SortableNumberBetaV1FieldDefinition;
 import com.xgen.mongot.index.definition.StringFieldDefinition;
@@ -151,6 +151,14 @@ public class LuceneSearchIndexFieldValueHandler implements FieldValueHandler {
     this.documentWrapper.observeFields(start, this.path);
   }
 
+  private boolean needsNumberFacetAliasColumn(NumberFieldDefinition number) {
+    var resolver = this.documentWrapper.getResolver();
+    return resolver.hasFacetAliasColumns()
+        && this.documentWrapper.getEmbeddedRoot().isEmpty()
+        && !SearchFieldDefinitionResolver.usesLegacyNumberFacet(this.fieldDefinition)
+        && resolver.needsNumberFacetAliasColumn(this.path, number.options().representation());
+  }
+
   private void handleDoubleField(
       Supplier<Double> supplier, NumberFieldDefinition numberFieldDefinition) {
     if (numberFieldDefinition.options().indexDoubles()) {
@@ -205,7 +213,8 @@ public class LuceneSearchIndexFieldValueHandler implements FieldValueHandler {
           this.documentWrapper,
           this.path,
           supplier.get(),
-          numberFieldDefinition.options().representation());
+          numberFieldDefinition.options().representation(),
+          needsNumberFacetAliasColumn(numberFieldDefinition));
       addNullnessFieldIfNeeded(Optional.of(numberFieldDefinition.options().representation()));
     }
   }
@@ -322,11 +331,11 @@ public class LuceneSearchIndexFieldValueHandler implements FieldValueHandler {
           this.documentWrapper,
           this.path,
           supplier.get(),
-          numberFieldDefinition.options().representation());
+          numberFieldDefinition.options().representation(),
+          needsNumberFacetAliasColumn(numberFieldDefinition));
       var resolver = this.documentWrapper.getResolver();
       if (this.documentWrapper.getEmbeddedRoot().isEmpty()
-          && resolver.indexDefinition.getMappingVersion()
-              == SearchIndexDefinition.MappingVersion.BSON_PATHS
+          && resolver.usesBsonPathLayout()
           && numberFieldDefinition.indexesIntegerJoinKeys()
           && resolver.hasLossyIntegerContributor(this.path)) {
         this.documentWrapper.put(

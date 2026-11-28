@@ -12,14 +12,13 @@ import com.xgen.mongot.util.QueryCancellation;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.PriorityQueue;
 import java.util.stream.Collectors;
 import org.apache.lucene.analysis.tokenattributes.CharTermAttribute;
+import org.apache.lucene.analysis.tokenattributes.TermFrequencyAttribute;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.queries.mlt.MoreLikeThis;
@@ -28,7 +27,9 @@ import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermQuery;
+import org.apache.lucene.search.TermRangeQuery;
 import org.apache.lucene.search.similarities.ClassicSimilarity;
+import org.apache.lucene.util.PriorityQueue;
 import org.bson.BsonDocument;
 import org.bson.BsonString;
 import org.bson.BsonType;
@@ -144,11 +145,19 @@ public class MoreLikeThisQueryFactory {
       Map<String, Collection<Object>> input)
       throws IOException {
     var searchers = readers.stream().map(MoreLikeThisQueryFactory::termSelectionSearcher).toList();
-    long numDocs = readers.stream().mapToLong(IndexReader::numDocs).sum();
-    var best = new PriorityQueue<Candidate>(Comparator.comparingDouble(Candidate::weight));
-    for (var field : input.entrySet()) {
-      var physicalFields = layouts.get(field.getKey());
-      for (var term : exampleTermFrequencies(field.getKey(), field.getValue()).entrySet()) {
+    // Match Lucene MoreLikeThis's heap and replace-top behavior at the term limit.
+    var best =
+        new PriorityQueue<Candidate>(MoreLikeThis.DEFAULT_MAX_QUERY_TERMS) {
+          @Override
+          protected boolean lessThan(Candidate first, Candidate second) {
+            return first.weight() < second.weight();
+          }
+        };
+    for (var field : layouts.entrySet()) {
+      var physicalFields = field.getValue();
+      @Var long numDocs = -1;
+      for (var term :
+          exampleTermFrequencies(field.getKey(), input.get(field.getKey())).entrySet()) {
         QueryCancellation.check();
         var clauses = new BooleanQuery.Builder();
         var queries = new ArrayList<Query>();
@@ -177,19 +186,52 @@ public class MoreLikeThisQueryFactory {
         if (docFreq < MIN_DOCUMENT_FREQUENCY) {
           continue;
         }
+        if (numDocs < 0) {
+          numDocs = fieldDocumentCount(readers, searchers, physicalFields);
+        }
         float weight = term.getValue() * TERM_SELECTION_SIMILARITY.idf(docFreq, numDocs);
-        if (best.size() < MoreLikeThis.DEFAULT_MAX_QUERY_TERMS
-            || weight > best.element().weight()) {
+        if (best.size() < MoreLikeThis.DEFAULT_MAX_QUERY_TERMS) {
           best.add(new Candidate(StringPathQuery.combineFields(queries), weight));
-          if (best.size() > MoreLikeThis.DEFAULT_MAX_QUERY_TERMS) {
-            best.remove();
-          }
+        } else if (weight > best.top().weight()) {
+          best.updateTop(new Candidate(StringPathQuery.combineFields(queries), weight));
         }
       }
     }
     var result = new BooleanQuery.Builder();
-    best.forEach(candidate -> result.add(candidate.query(), BooleanClause.Occur.SHOULD));
+    while (best.size() > 0) {
+      result.add(best.pop().query(), BooleanClause.Occur.SHOULD);
+    }
     return result.build();
+  }
+
+  private static long fieldDocumentCount(
+      List<IndexReader> readers, List<IndexSearcher> searchers, List<String> physicalFields)
+      throws IOException {
+    @Var long count = 0;
+    for (int i = 0; i < readers.size(); i++) {
+      QueryCancellation.check();
+      var reader = readers.get(i);
+      @Var long physicalCount = 0;
+      var present = new ArrayList<String>();
+      for (var field : physicalFields) {
+        int documents = reader.getDocCount(field);
+        if (documents > 0) {
+          present.add(field);
+          physicalCount += documents;
+        }
+      }
+      if (present.size() < 2) {
+        count += physicalCount;
+      } else {
+        // A document can have indexed terms in both layouts. Use their union as the denominator.
+        var union = new BooleanQuery.Builder();
+        for (var field : present) {
+          union.add(new TermRangeQuery(field, null, null, true, true), BooleanClause.Occur.SHOULD);
+        }
+        count += searchers.get(i).count(union.build());
+      }
+    }
+    return count;
   }
 
   private static IndexSearcher termSelectionSearcher(IndexReader reader) {
@@ -218,11 +260,14 @@ public class MoreLikeThisQueryFactory {
     for (Object value : values) {
       try (var stream = this.perFieldAnalyzer.tokenStream(field, value.toString())) {
         var term = stream.addAttribute(CharTermAttribute.class);
+        var frequency = stream.addAttribute(TermFrequencyAttribute.class);
         stream.reset();
         for (int count = 0;
             count < MoreLikeThis.DEFAULT_MAX_NUM_TOKENS_PARSED && stream.incrementToken();
             count++) {
-          frequencies.merge(term.toString(), 1, Integer::sum);
+          String word = term.toString();
+          // Keep the same insertion order within hash collisions as Lucene MoreLikeThis.
+          frequencies.put(word, frequencies.getOrDefault(word, 0) + frequency.getTermFrequency());
         }
         stream.end();
       }

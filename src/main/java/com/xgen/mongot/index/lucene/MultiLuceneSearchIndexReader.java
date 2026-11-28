@@ -32,6 +32,8 @@ import com.xgen.mongot.index.query.operators.JoinField;
 import com.xgen.mongot.index.query.operators.KnnBetaOperator;
 import com.xgen.mongot.index.query.operators.MoreLikeThisOperator;
 import com.xgen.mongot.index.query.operators.Operator;
+import com.xgen.mongot.index.query.operators.VectorSearchFilter.OperatorFilter;
+import com.xgen.mongot.index.query.operators.VectorSearchOperator;
 import com.xgen.mongot.util.Bytes;
 import com.xgen.mongot.util.Check;
 import com.xgen.mongot.util.FieldPath;
@@ -52,6 +54,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.function.Consumer;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 import org.apache.lucene.index.FieldInfos;
 import org.apache.lucene.search.TaskExecutor;
 import org.apache.lucene.util.BytesRef;
@@ -374,6 +377,13 @@ public class MultiLuceneSearchIndexReader implements SearchIndexReader {
       case EmbeddedDocumentOperator embedded -> containsMoreLikeThis(embedded.operator());
       case KnnBetaOperator knn ->
           knn.filter().stream().anyMatch(MultiLuceneSearchIndexReader::containsMoreLikeThis);
+      case VectorSearchOperator vector ->
+          Stream.concat(
+                  vector.criteria().filter().stream(), vector.criteria().parentFilter().stream())
+              .filter(OperatorFilter.class::isInstance)
+              .map(OperatorFilter.class::cast)
+              .map(OperatorFilter::operator)
+              .anyMatch(MultiLuceneSearchIndexReader::containsMoreLikeThis);
       default -> false;
     };
   }

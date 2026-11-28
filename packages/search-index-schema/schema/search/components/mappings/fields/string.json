@@ -20,7 +20,8 @@
         "multi": true,
         "norms": true,
         "similarity": true,
-        "emptyPhrasePositions": true
+        "emptyPhrasePositions": true,
+        "emptyHighlightStorage": true
       },
       "additionalProperties": false
     }

@@ -129,9 +129,17 @@ public record DocumentFieldDefinition(
               .map(p -> p.newChild(entry.getKey()))
               .orElseGet(() -> FieldPath.newRoot(entry.getKey()));
       var field = entry.getValue();
-      var vector = field.searchIndexVectorFieldDefinition();
+      var vector =
+          field
+              .searchIndexVectorFieldDefinition()
+              .map(SearchIndexVectorFieldDefinition::specification)
+              .or(
+                  () ->
+                      field
+                          .knnVectorFieldDefinition()
+                          .map(KnnVectorFieldDefinition::specification));
       if (vector.isPresent()) {
-        var spec = vector.get().specification();
+        var spec = vector.get();
         var previous = vectors.putIfAbsent(path.toString(), new ExplicitVector(path, spec));
         if (previous != null && !previous.specification().equals(spec)) {
           parser
