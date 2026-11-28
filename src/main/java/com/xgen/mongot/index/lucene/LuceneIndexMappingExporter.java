@@ -21,6 +21,9 @@ import com.xgen.mongot.index.definition.VectorDimensions.SourcePaths;
 import com.xgen.mongot.index.lucene.config.LuceneConfig;
 import com.xgen.mongot.index.lucene.field.FieldName;
 import com.xgen.mongot.index.lucene.field.MappingObservations;
+import com.xgen.mongot.index.path.string.StringFieldPath;
+import com.xgen.mongot.index.path.string.StringMultiFieldPath;
+import com.xgen.mongot.index.path.string.StringPath;
 import com.xgen.mongot.index.version.IndexFormatVersion;
 import com.xgen.mongot.util.FieldPath;
 import java.io.IOException;
@@ -149,8 +152,13 @@ public final class LuceneIndexMappingExporter {
         }
       }
     }
-    // All partitions must contribute exact evidence before checking an older segment.
-    for (var leaf : olderLeaves) exporter.verifyOlderSegment(leaf);
+    // A presence-only leaf can precede the leaf that establishes the live type.
+    for (var leaf : olderLeaves) {
+      exporter.recoverFlatOlderTypes(leaf);
+    }
+    for (var leaf : olderLeaves) {
+      exporter.verifyOlderSegment(leaf);
+    }
     return exporter.mappings();
   }
 
@@ -181,6 +189,40 @@ public final class LuceneIndexMappingExporter {
     return true;
   }
 
+  private void recoverFlatOlderTypes(LeafReader leaf) throws IOException {
+    var definition = this.resolver.indexDefinition;
+    for (var field : leaf.getFieldInfos()) {
+      var physical = FieldName.TypeField.getTypeOf(field.name);
+      if (physical.isEmpty() || FieldName.EmbeddedField.isTypeOf(field.name)) {
+        continue;
+      }
+      var type = publicType(physical.get());
+      if (type.isEmpty() && physical.get() != FieldName.TypeField.NULL) {
+        continue;
+      }
+      String path = physical.get().stripPrefix(field.name);
+      if (path.contains(".")
+          || isCovered(
+              definition.getMappings(),
+              this.scopes.get(List.of()),
+              path,
+              type,
+              physical.get().logicalVectorDimensions(field.getVectorDimension()))
+          || !hasProvenLiveOlderValue(leaf, field)) {
+        continue;
+      }
+      if (type.isPresent()) {
+        observeLegacyRoot(field, FieldPath.newRoot(path), physical.get(), type.get());
+      } else {
+        descend(
+                    this.scopes.computeIfAbsent(List.of(), unused -> new ObservedField()),
+                    List.of(path))
+                .present =
+            true;
+      }
+    }
+  }
+
   // FieldInfos bound the possible types. FIELD_NAMES contains paths, even for an empty
   // array or a skipped vector. Neither lookup requires stored documents or a value dictionary.
   private void verifyOlderSegment(LeafReader leaf) throws IOException {
@@ -206,22 +248,7 @@ public final class LuceneIndexMappingExporter {
               : isCovered(
                   definition.getMappings(), this.scopes.get(List.of()), path, type, dimensions);
       if (!covered && couldHaveLiveOlderValue(leaf, field, path, nameLookup)) {
-        // A flat root key has one possible spelling. A typed column must still prove that an
-        // older live document populated it. Dotted and embedded names need exact path evidence.
-        if (path.contains(".")
-            || FieldName.EmbeddedField.isTypeOf(field.name)
-            || !hasProvenLiveOlderValue(leaf, field)) {
-          throw uncovered(path);
-        }
-        if (type.isPresent()) {
-          observeLegacyRoot(field, FieldPath.newRoot(path), physical.get(), type.get());
-        } else {
-          descend(
-                      this.scopes.computeIfAbsent(List.of(), unused -> new ObservedField()),
-                      List.of(path))
-                  .present =
-              true;
-        }
+        throw uncovered(path);
       }
     }
     if (names == null) return;
@@ -828,10 +855,16 @@ public final class LuceneIndexMappingExporter {
         case StringFieldDefinition string -> {
           fixStringAnalysis(
               mapping, FieldName.TypeField.STRING.getLuceneFieldName(path, embeddedRoot));
+          preserveEmptyPhrasePositions(mapping, string, new StringFieldPath(path), embeddedRoot);
           for (String name : string.multi().keySet()) {
+            var multi = mapping.getDocument("multi").getDocument(name);
             fixStringAnalysis(
-                mapping.getDocument("multi").getDocument(name),
-                FieldName.MultiField.getLuceneFieldName(path, name, embeddedRoot));
+                multi, FieldName.MultiField.getLuceneFieldName(path, name, embeddedRoot));
+            preserveEmptyPhrasePositions(
+                multi,
+                string.multi().get(name),
+                new StringMultiFieldPath(path, name),
+                embeddedRoot);
           }
         }
         case TokenFieldDefinition token -> {
@@ -880,6 +913,18 @@ public final class LuceneIndexMappingExporter {
   private boolean usesDefaultAnalyzer(FieldInfo field, Type type) {
     return (type == Type.TOKEN || type == Type.AUTOCOMPLETE)
         && this.analyzers.resolve(field.name).isEmpty();
+  }
+
+  private void preserveEmptyPhrasePositions(
+      BsonDocument output,
+      StringFieldDefinition string,
+      StringPath path,
+      Optional<FieldPath> root) {
+    if (!string.indexOptions().containsPositionInfo()
+        && this.resolver.stringLayouts(path, root).stream()
+            .anyMatch(layout -> layout.options().containsPositionInfo())) {
+      output.put("emptyPhrasePositions", BsonBoolean.TRUE);
+    }
   }
 
   private static MappingExportException unsupportedAnalysis(FieldInfo field, Type type) {

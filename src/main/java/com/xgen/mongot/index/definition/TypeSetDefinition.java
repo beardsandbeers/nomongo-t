@@ -45,6 +45,13 @@ public record TypeSetDefinition(String name, List<FieldTypeDefinition> types)
               "numericComparison describes a static number mapping and cannot be used in a type"
                   + " set");
     }
+    if (field instanceof StringFieldDefinition string && string.hasEmptyPhrasePositions()) {
+      return parser
+          .getContext()
+          .handleSemanticError(
+              "emptyPhrasePositions describes a static string mapping and cannot be used in a type"
+                  + " set");
+    }
     return field;
   }
 

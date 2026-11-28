@@ -1,5 +1,62 @@
 [
   {
+    "name": "static sparse string replay preserves empty phrase positions for a base and multi",
+    "indexType": "search",
+    "valid": true,
+    "definition": {
+      "mappings": {
+        "dynamic": false,
+        "fields": {
+          "a.b": {
+            "type": "string",
+            "indexOptions": "docs",
+            "emptyPhrasePositions": true,
+            "multi": {
+              "exact": { "type": "string", "indexOptions": "freqs", "emptyPhrasePositions": true }
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "empty phrase positions require a layout without positions",
+    "indexType": "search",
+    "valid": false,
+    "definition": {
+      "mappings": {
+        "fields": {
+          "v": { "type": "string", "indexOptions": "offsets", "emptyPhrasePositions": true }
+        }
+      }
+    }
+  },
+  {
+    "name": "a dynamic type-set multi cannot declare empty phrase positions",
+    "indexType": "search",
+    "valid": false,
+    "definition": {
+      "typeSets": [
+        {
+          "name": "words",
+          "types": [
+            {
+              "type": "string",
+              "multi": {
+                "literal": {
+                  "type": "string",
+                  "indexOptions": "docs",
+                  "emptyPhrasePositions": true
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "mappings": { "dynamic": { "typeSet": "words" } }
+    }
+  },
+  {
     "name": "static exported alias with numeric read semantics",
     "indexType": "search",
     "valid": true,

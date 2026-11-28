@@ -43,6 +43,7 @@ import com.xgen.mongot.standalone.grpc.IndexDescription;
 import com.xgen.mongot.standalone.grpc.IndexFieldStatsResponse;
 import com.xgen.mongot.standalone.grpc.IndexStats;
 import com.xgen.mongot.standalone.grpc.IndexType;
+import com.xgen.mongot.standalone.grpc.IndexUpdateMode;
 import com.xgen.mongot.standalone.grpc.KillCursorRequest;
 import com.xgen.mongot.standalone.grpc.ListIndexesRequest;
 import com.xgen.mongot.standalone.grpc.QueryRequest;
@@ -3877,6 +3878,222 @@ public class StandaloneGrpcServerTest {
        typeSets:[{name:'d',types:[{type:'vector',similarity:'euclidean'},%s]},
                 {name:'s',types:[%s]}]}
       """;
+
+  @Test
+  public void updateIndex_additiveNestedMulti_preservesGenerationAndExistingHits()
+      throws Exception {
+    assertNestedMultiUpdate(IndexUpdateMode.INDEX_UPDATE_MODE_AUTO);
+  }
+
+  @Test
+  public void updateIndex_additiveNestedMultiWithRequirePreserve_keepsGeneration()
+      throws Exception {
+    assertNestedMultiUpdate(IndexUpdateMode.INDEX_UPDATE_MODE_REQUIRE_PRESERVE);
+  }
+
+  private void assertNestedMultiUpdate(IndexUpdateMode mode) throws Exception {
+    Path directory = data();
+    String id;
+    String generation;
+    String baseQuery = "{text:{path:'doc.x',query:'oldword'}}";
+    String unrelated = "{text:{path:'tag',query:'barrier'}}";
+    String exact = "{text:{path:{value:'doc.x',multi:'exact'},query:'oldword'}}";
+    try (var f = new Fixture(directory)) {
+      String base =
+          """
+          {mappings:{dynamic:true,fields:{doc:{type:'document',dynamic:false,fields:{x:%s}}}}}
+          """;
+      id = f.create("additive-nested-multi", base.formatted("{type:'string'}"));
+      generation = f.ready(id, 1).getGenerationId();
+      String nested = "{_id:1,doc:{x:'oldword'},tag:'barrier'}";
+      String literal = "{_id:2,'doc.x':'oldword',tag:'barrier'}";
+      f.upsert(id, nested);
+      f.upsert(id, literal);
+      assertThat(hitIds(f.query(id, baseQuery))).containsExactly(1, 2);
+
+      f.catalog.updateIndex(
+          UpdateIndexRequest.newBuilder()
+              .setIndexId(id)
+              .setExpectedRevision(1)
+              .setUpdateMode(mode)
+              .setDefinitionBson(
+                  bson(
+                      base.formatted(
+                          "{type:'string',multi:{exact:"
+                              + "{type:'string',analyzer:'lucene.keyword'}}}")))
+              .build());
+      var after = f.ready(id, 2);
+
+      assertThat(after.getGenerationId()).isEqualTo(generation);
+      assertThat(hitIds(f.query(id, baseQuery))).containsExactly(1, 2);
+      assertThat(hitIds(f.query(id, unrelated))).containsExactly(1, 2);
+      assertThat(hitIds(f.query(id, exact))).isEmpty();
+      f.upsert(id, nested);
+      f.upsert(id, literal);
+      assertThat(hitIds(f.query(id, exact))).containsExactly(1);
+    }
+    try (var f = new Fixture(directory)) {
+      assertThat(f.ready(id, 2).getGenerationId()).isEqualTo(generation);
+      assertThat(hitIds(f.query(id, baseQuery))).containsExactly(1, 2);
+      assertThat(hitIds(f.query(id, unrelated))).containsExactly(1, 2);
+      assertThat(hitIds(f.query(id, exact))).containsExactly(1);
+    }
+  }
+
+  @Test
+  public void search_moreLikeThisAcrossLayouts_countsDistinctDocuments() throws Exception {
+    try (var f = new Fixture(data())) {
+      String id =
+          f.create(
+              "split-mlt",
+              ALIAS_TYPE_SETS.formatted("{type:'string',norms:'omit'}", "{type:'string'}"));
+      String query = "{moreLikeThis:{like:{a:{b:'shared polar'}}}}";
+      f.upsert(id, "{_id:4,'a.b':'unique','a':{b:'unique'}}");
+      assertThat(hitIds(f.query(id, "{moreLikeThis:{like:{'a.b':'unique'}}}"))).isEmpty();
+      f.upsert(id, "{_id:1,'a.b':'shared polar'}");
+      f.upsert(id, "{_id:2,a:{b:'shared polar'}}");
+      assertThat(hitIds(f.query(id, query))).containsExactly(1, 2);
+      f.upsert(id, "{_id:3,'a.b':'shared polar'}");
+      assertThat(hitIds(f.query(id, query))).containsExactly(1, 2, 3);
+      String replay = f.create("split-mlt-replay", exportMappings(f, id).getDefinitionJson());
+      f.upsert(replay, "{_id:1,'a.b':'shared polar'}");
+      f.upsert(replay, "{_id:2,a:{b:'shared polar'}}");
+      assertThat(hitIds(f.query(replay, query))).containsExactly(1, 2);
+    }
+  }
+
+  @Test
+  public void getIndexMappings_sparsePhraseLayout_preservesSuccessfulEmptyResult()
+      throws Exception {
+    Path directory = data();
+    String replay;
+    String phrase = "{phrase:{path:'a.b',query:'red hat'}}";
+    String quoted =
+        """
+        {queryString:{defaultPath:'a.b',query:'"red hat"'}}
+        """;
+    try (var f = new Fixture(directory)) {
+      String id =
+          f.create(
+              "sparse-phrase",
+              ALIAS_TYPE_SETS.formatted(
+                  "{type:'string',indexOptions:'docs'}", "{type:'string',indexOptions:'offsets'}"));
+      String doc = "{_id:1,'a.b':'red hat'}";
+      f.upsert(id, doc);
+      assertThat(hitIds(f.query(id, phrase))).isEmpty();
+      assertThat(hitIds(f.query(id, quoted))).isEmpty();
+
+      replay = f.create("sparse-phrase-replay", exportMappings(f, id).getDefinitionJson());
+      f.upsert(replay, doc);
+
+      assertThat(hitIds(f.query(replay, phrase))).isEmpty();
+      assertThat(hitIds(f.query(replay, quoted))).isEmpty();
+      assertThat(hitIds(f.query(replay, "{phrase:{path:'a.b',query:'red'}}"))).containsExactly(1);
+      assertThat(exportMappings(f, replay).getDefinitionJson()).contains("emptyPhrasePositions");
+      f.upsert(id, "{_id:2,a:{b:'red hat'}}");
+      assertThat(hitIds(f.query(id, phrase))).containsExactly(2);
+      assertThat(hitIds(f.query(id, quoted))).containsExactly(2);
+      String ordinary =
+          f.create(
+              "ordinary-docs-only",
+              "{mappings:{fields:{'a.b':{type:'string',indexOptions:'docs'}}}}");
+      f.upsert(ordinary, doc);
+      assertThat(
+              assertThrows(StatusRuntimeException.class, () -> f.query(ordinary, phrase))
+                  .getStatus()
+                  .getCode())
+          .isEqualTo(Status.Code.INVALID_ARGUMENT);
+      assertThat(
+              assertThrows(StatusRuntimeException.class, () -> f.query(ordinary, quoted))
+                  .getStatus()
+                  .getCode())
+          .isEqualTo(Status.Code.INVALID_ARGUMENT);
+    }
+    try (var f = new Fixture(directory)) {
+      f.ready(replay, 1);
+      assertThat(hitIds(f.query(replay, phrase))).isEmpty();
+      assertThat(hitIds(f.query(replay, quoted))).isEmpty();
+      assertThat(hitIds(f.query(replay, "{phrase:{path:'a.b',query:'red'}}"))).containsExactly(1);
+      assertThat(exportMappings(f, replay).getDefinitionJson()).contains("emptyPhrasePositions");
+    }
+  }
+
+  @Test
+  public void search_splitHighlightLayout_usesOneBudgetInBsonOrder() throws Exception {
+    try (var f = new Fixture(data())) {
+      String id =
+          f.create(
+              "split-highlight-budget",
+              ALIAS_TYPE_SETS.formatted("{type:'string',norms:'omit'}", "{type:'string'}"));
+      String literalFirst = "{_id:1,'a.b':'qqqqq left',a:{b:'pppp right'}}";
+      String nestedFirst = "{_id:2,a:{b:'pppp right'},'a.b':'qqqqq left'}";
+      f.upsert(id, literalFirst);
+      f.upsert(id, nestedFirst);
+      String replay =
+          f.create("split-highlight-budget-replay", exportMappings(f, id).getDefinitionJson());
+      f.upsert(replay, literalFirst);
+      f.upsert(replay, nestedFirst);
+      String query =
+          "{text:{path:'a.b',query:'left right'},highlight:" + "{path:'a.b',maxCharsToExamine:10}}";
+      var expected = Map.of(1, List.of("left"), 2, List.of("right"));
+
+      assertThat(highlightedTerms(f.query(id, query))).isEqualTo(expected);
+      assertThat(highlightedTerms(f.query(replay, query))).isEqualTo(expected);
+      assertThat(highlightedTerms(f.query(id, query.replace("10", "5"))))
+          .isEqualTo(Map.of(1, List.of(), 2, List.of()));
+      String onePassage =
+          query.replace("maxCharsToExamine:10", "maxCharsToExamine:21,maxNumPassages:1");
+      var capped = highlightedTerms(f.query(id, onePassage));
+      assertThat(capped.get(1)).hasSize(1);
+      assertThat(capped.get(2)).hasSize(1);
+    }
+  }
+
+  @Test
+  public void search_splitMultiHighlight_budgetOnlyExaminesStoredText() throws Exception {
+    try (var f = new Fixture(data())) {
+      String id =
+          f.create(
+              "split-multi-budget",
+              ALIAS_TYPE_SETS.formatted(
+                  "{type:'string',multi:{exact:{type:'string',norms:'omit',store:false}}}",
+                  "{type:'string',multi:{exact:{type:'string'}}}"));
+      f.upsert(id, "{_id:1,'a.b':'qqqqq left',a:{b:'pppp right'}}");
+      f.upsert(id, "{_id:2,a:{b:'pppp right'},'a.b':'qqqqq left'}");
+      String query =
+          """
+          {text:{path:{value:'a.b',multi:'exact'},query:'left right'},
+           highlight:{path:{value:'a.b',multi:'exact'},maxCharsToExamine:10}}
+          """;
+
+      assertThat(highlightedTerms(f.query(id, query)))
+          .isEqualTo(Map.of(1, List.of("right"), 2, List.of("right")));
+    }
+  }
+
+  private static List<Integer> hitIds(BsonDocument result) {
+    return result.getArray("results").stream()
+        .map(hit -> hit.asDocument().getNumber("_id").intValue())
+        .toList();
+  }
+
+  private static Map<Integer, List<String>> highlightedTerms(BsonDocument result) {
+    return result.getArray("results").stream()
+        .map(BsonValue::asDocument)
+        .collect(
+            java.util.stream.Collectors.toMap(
+                hit -> hit.getNumber("_id").intValue(),
+                hit ->
+                    hit.getArray("$searchHighlights").stream()
+                        .flatMap(passage -> passage.asDocument().getArray("texts").stream())
+                        .map(BsonValue::asDocument)
+                        .filter(text -> text.getString("type").getValue().equals("hit"))
+                        .map(text -> text.getString("value").getValue())
+                        .toList(),
+                (first, duplicate) -> {
+                  throw new AssertionError("Duplicate document in highlight results");
+                }));
+  }
 
   @Test
   public void getIndexMappings_literalVectorUnderClosedAncestor_preservesOnlyLiteralHit()

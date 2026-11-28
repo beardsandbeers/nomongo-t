@@ -211,7 +211,13 @@ For a numeric function score or path boost, a scalar in either numeric column su
 If both columns have scalars in the same document, the integer column has priority. Missing fields
 and array-only inputs use the operator's `undefined` value. Incompatible string postings and norms
 use distinct Lucene fields on the shared logical path. A phrase must match within a field with
-positions. A named multi highlights values stored for that multi.
+positions. When an export retains only docs or freqs postings for a phrase-capable path, it can
+carry `"emptyPhrasePositions":true`. This preserves successful empty phrase results on replay
+without indexing additional values. MoreLikeThis counts documents across the layouts of the same
+logical field or multi. Highlighting uses one character budget for each requested path or multi
+and visits its eligible stored values in BSON order.
+Opening a catalog with `emptyPhrasePositions` requires an executable that understands the
+option. Keep a stopped backup if you need to roll back across that mapping change.
 
 Numeric facets on a shared dotted path read both `int64` and `double` representations. For example,
 if one document has `{"a.b":2,"a":{"b":3}}`, it counts once in the range `[0,5)`. Values in
@@ -401,9 +407,10 @@ and generation records can still be written as version 4 and reopened by a versi
 Catalog version 6 identifies generations with the new BSON path layout. Both source and target
 generations of pending updates count toward the catalog version. To roll back a version-5 or
 version-6 catalog, restore a compatible stopped backup on a separate volume. For a replicated index
-that already skipped updates to a literal key such as `"a.0.b"`, rebuild the affected index from
-MongoDB using native synchronization. Restarting from the previous checkpoint cannot recover the
-skipped update. A standalone index requires its own source corpus for a rebuild.
+that already skipped updates to a literal key such as `"a.0.b"` or a GeoJSON component such as
+`loc.coordinates`, rebuild the affected index from MongoDB using native synchronization.
+Restarting from the previous checkpoint cannot recover the skipped update. A standalone index
+requires its own source corpus for a rebuild.
 
 If `indexes.json` is missing and the journal still contains a live or staged locally owned
 generation, startup stops before altering the journal or deleting index files. Restore the

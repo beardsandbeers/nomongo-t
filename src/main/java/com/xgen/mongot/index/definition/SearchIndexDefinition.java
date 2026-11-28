@@ -177,7 +177,7 @@ public final class SearchIndexDefinition implements IndexDefinition {
       Suppliers.memoize(
           () ->
               !getMappings().emptyIntegerJoinPaths().isEmpty()
-                  || hasNumericComparison(getMappings())
+                  || hasReplayFieldOptions(getMappings())
                   || getTypeSetsMap().values().stream()
                       .flatMap(set -> set.types().stream())
                       .anyMatch(
@@ -189,18 +189,22 @@ public final class SearchIndexDefinition implements IndexDefinition {
     return this.carriesBsonPathSyntax.get();
   }
 
-  private static boolean hasNumericComparison(HierarchicalFieldDefinition scope) {
+  private static boolean hasReplayFieldOptions(HierarchicalFieldDefinition scope) {
     return scope.fields().values().stream()
         .anyMatch(
             field ->
                 field.numberFieldDefinition().flatMap(NumberFieldDefinition::comparison).isPresent()
                     || field
+                        .stringFieldDefinition()
+                        .filter(StringFieldDefinition::hasEmptyPhrasePositions)
+                        .isPresent()
+                    || field
                         .documentFieldDefinition()
-                        .filter(SearchIndexDefinition::hasNumericComparison)
+                        .filter(SearchIndexDefinition::hasReplayFieldOptions)
                         .isPresent()
                     || field
                         .embeddedDocumentsFieldDefinition()
-                        .filter(SearchIndexDefinition::hasNumericComparison)
+                        .filter(SearchIndexDefinition::hasReplayFieldOptions)
                         .isPresent());
   }
 

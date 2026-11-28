@@ -100,6 +100,12 @@ public class SearchFieldDefinitionResolver implements FieldDefinitionResolver {
         .toList();
   }
 
+  /** Static replay can retain phrase validation even when all surviving layouts lack positions. */
+  public boolean allowsEmptyPhrase(StringPath path, Optional<FieldPath> root) {
+    return getStringFieldDefinition(path, root, StringFieldDefinition::emptyPhrasePositions)
+        .isPresent();
+  }
+
   public boolean usesBsonPathLayout() {
     return this.indexDefinition.getMappingVersion()
         == SearchIndexDefinition.MappingVersion.BSON_PATHS;
@@ -363,6 +369,20 @@ public class SearchFieldDefinitionResolver implements FieldDefinitionResolver {
     Function<FieldDefinition, Optional<GeoFieldDefinition>> select =
         field -> field.geoFieldDefinition().filter(geo -> !shapes || geo.indexShapes());
     return getQueryFieldDefinition(path, embeddedRoot, select).isPresent();
+  }
+
+  /** A change below a GeoJSON field can change the value indexed for the whole field. */
+  public boolean hasGeoAncestor(FieldPath path) {
+    return path.ancestorPaths()
+        .anyMatch(
+            ancestor ->
+                hasGeoField(ancestor, Optional.empty(), false)
+                    || this.indexDefinition
+                        .getMappings()
+                        .fieldHierarchyContext()
+                        .getEmbeddedDocumentsRelativeRoots()
+                        .stream()
+                        .anyMatch(root -> hasGeoField(ancestor, Optional.of(root), false)));
   }
 
   /** Enumerates the declarations that can receive this public dotted path during BSON traversal. */

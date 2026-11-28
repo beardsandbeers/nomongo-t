@@ -64,6 +64,36 @@ public class ChangeStreamsTest {
     }
 
     @Test
+    public void updateDescription_geoDescendantWithoutDisambiguation_appliesToIndex()
+        throws Exception {
+      var raw = DYNAMIC_DEFINITION.toBson();
+      raw.put(
+          "mappings",
+          BsonDocument.parse(
+              """
+              {dynamic:false,fields:{loc:{type:'geo'},a:{type:'document',fields:{b:{type:'geo'}}},
+                                     'a.b':{type:'string'}}}
+              """));
+      var definition = SearchIndexDefinition.fromBson(raw);
+      var changed = BsonDocument.parse("{'loc.coordinates':[30,30]}");
+
+      assertAppliesToDefinition(new UpdateDescription(List.of(), changed), definition);
+      assertAppliesToDefinition(
+          new UpdateDescription(List.of(), changed, List.of(), new BsonDocument()), definition);
+      assertAppliesToDefinition(
+          new UpdateDescription(
+              List.of(),
+              changed,
+              List.of(),
+              BsonDocument.parse("{'loc.coordinates':['loc','coordinates']}")),
+          definition);
+      assertAppliesToDefinition(
+          new UpdateDescription(List.of("a.b.coordinates"), new BsonDocument()), definition);
+      assertDoesNotApplyToDefinition(
+          new UpdateDescription(List.of("a.c.coordinates"), new BsonDocument()), definition);
+    }
+
+    @Test
     public void updateDescription_numericComponentInLiteralKey_appliesToIndex() throws Exception {
       var raw = DYNAMIC_DEFINITION.toBson();
       raw.put("mappings", BsonDocument.parse("{dynamic:false,fields:{'a.0.b':{type:'string'}}}"));

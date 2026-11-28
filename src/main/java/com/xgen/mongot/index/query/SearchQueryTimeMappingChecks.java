@@ -156,6 +156,7 @@ public class SearchQueryTimeMappingChecks implements QueryTimeMappingChecks {
     Optional<StringFieldDefinition> stringFieldDefinition =
         this.fieldDefinitionResolver.getStringFieldDefinition(path, embeddedRoot);
     if (stringFieldDefinition.isPresent()
+        && !this.fieldDefinitionResolver.allowsEmptyPhrase(path, embeddedRoot)
         && !isStringFieldIndexedWithPositionInfo(path, embeddedRoot)) {
       throw new InvalidQueryException(errorMessage);
     }

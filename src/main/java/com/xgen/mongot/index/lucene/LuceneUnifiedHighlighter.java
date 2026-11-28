@@ -349,17 +349,34 @@ class LuceneUnifiedHighlighter {
      */
     @Override
     protected LimitedStoredFieldVisitor newLimitedStoredFieldsVisitor(String[] fields) {
-      if (Arrays.stream(fields)
-          .allMatch(field -> field.equals(this.storedLuceneFieldNameMap.get(field)))) {
+      var logicalFields =
+          Arrays.stream(fields)
+              .map(FieldName::highlightSource)
+              .map(FieldName::withoutStringLayout)
+              .toList();
+      var splitFields = new HashMap<String, Integer>();
+      logicalFields.forEach(field -> splitFields.merge(field, 1, Integer::sum));
+      if (splitFields.size() == fields.length
+          && Arrays.stream(fields)
+              .allMatch(field -> field.equals(this.storedLuceneFieldNameMap.get(field)))) {
         return super.newLimitedStoredFieldsVisitor(fields);
       }
       var targets = storedFieldTargets(fields, this.storedLuceneFieldNameMap);
       return new LimitedStoredFieldVisitor(fields, '\0', getMaxLength()) {
+        private CharSequence[] documentValues = new CharSequence[0];
+        private final Map<String, Integer> examined = new HashMap<>();
+
         @Override
         public Status needsField(FieldInfo info) {
+          // Lucene initializes a fresh value array before visiting each document.
+          if (this.values != this.documentValues) {
+            this.documentValues = this.values;
+            this.examined.clear();
+          }
           for (int index : targets.get(info.name)) {
             var value = this.values[index];
-            if (value == null || value.length() < this.maxLength) {
+            if ((value == null || value.length() < this.maxLength)
+                && this.examined.getOrDefault(logicalFields.get(index), 0) < this.maxLength) {
               return Status.YES;
             }
           }
@@ -369,10 +386,29 @@ class LuceneUnifiedHighlighter {
         @Override
         public void stringField(FieldInfo info, String value) throws IOException {
           for (int index : targets.get(info.name)) {
-            if (this.values[index] == null || this.values[index].length() < this.maxLength) {
-              this.currentField = index;
-              super.stringField(info, value);
+            String logical = logicalFields.get(index);
+            if (this.values[index] != null && this.values[index].length() >= this.maxLength) {
+              continue;
             }
+            this.currentField = index;
+            if (splitFields.get(logical) == 1) {
+              super.stringField(info, value);
+              continue;
+            }
+            int used = this.examined.getOrDefault(logical, 0);
+            if (used >= this.maxLength) {
+              continue;
+            }
+            // The projection leaves empty slots for unstored text so its offsets stay aligned.
+            if (value.isEmpty()
+                && !FieldName.highlightSource(fields[index]).equals(fields[index])) {
+              super.stringField(info, value);
+              continue;
+            }
+            int separator = this.examined.containsKey(logical) ? 1 : 0;
+            int length = Math.min(value.length(), this.maxLength - used - separator);
+            super.stringField(info, value.substring(0, length));
+            this.examined.put(logical, used + separator + length);
           }
         }
       };

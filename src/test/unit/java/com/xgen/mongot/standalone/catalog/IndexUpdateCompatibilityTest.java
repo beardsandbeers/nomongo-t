@@ -68,6 +68,16 @@ public class IndexUpdateCompatibilityTest {
         "PRESERVE_CONTENT"
       },
       {
+        "adding a multi must preserve storage for an existing aliased multi",
+        "{mappings:{dynamic:{typeSet:'outer'},fields:{a:{type:'document',fields:{b:"
+            + "{type:'string',multi:{exact:{type:'string'}}}}}}},"
+            + "typeSets:[{name:'outer',types:[{type:'string',multi:{exact:{type:'string'}}}]}]}",
+        "{mappings:{dynamic:{typeSet:'outer'},fields:{a:{type:'document',fields:{b:"
+            + "{type:'string',multi:{exact:{type:'string'},extra:{type:'string'}}}}}}},"
+            + "typeSets:[{name:'outer',types:[{type:'string',multi:{exact:{type:'string'}}}]}]}",
+        "REBUILD_REQUIRED"
+      },
+      {
         "static subtree under dynamic root",
         "{mappings:{dynamic:true,fields:{doc:{type:'document',dynamic:false}}}}",
         "{mappings:{dynamic:true,fields:{doc:{type:'document',dynamic:false,"

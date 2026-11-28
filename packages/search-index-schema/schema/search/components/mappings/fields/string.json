@@ -19,7 +19,8 @@
         "ignoreAbove": true,
         "multi": true,
         "norms": true,
-        "similarity": true
+        "similarity": true,
+        "emptyPhrasePositions": true
       },
       "additionalProperties": false
     }

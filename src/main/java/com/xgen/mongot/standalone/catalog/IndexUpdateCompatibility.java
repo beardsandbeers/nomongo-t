@@ -195,17 +195,23 @@ public final class IndexUpdateCompatibility {
     if (existing.size() < 2) {
       return false;
     }
-    if (!oldMulti.keySet().containsAll(newMulti.keySet())) {
-      return true;
-    }
     return existing.stream()
         .flatMap(string -> string.multi().keySet().stream())
         .distinct()
-        .map(name -> new StringMultiFieldPath(path, name))
         .anyMatch(
-            multi ->
-                this.oldResolver.storesMultiInBase(multi, Optional.empty())
-                    != this.newResolver.storesMultiInBase(multi, Optional.empty()));
+            name -> {
+              // Adding a name that another spelling already indexes can change its effective
+              // analyzer or similarity even if the stored field name would stay the same.
+              if (!oldMulti.containsKey(name) && newMulti.containsKey(name)) {
+                return true;
+              }
+              var multi = new StringMultiFieldPath(path, name);
+              return !this.oldResolver
+                      .stringLayouts(multi, Optional.empty())
+                      .equals(this.newResolver.stringLayouts(multi, Optional.empty()))
+                  || this.oldResolver.storesMultiInBase(multi, Optional.empty())
+                      != this.newResolver.storesMultiInBase(multi, Optional.empty());
+            });
   }
 
   private static FieldPath childPath(Optional<FieldPath> parent, String name) {

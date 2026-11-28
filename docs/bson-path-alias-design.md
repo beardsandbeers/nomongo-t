@@ -656,6 +656,53 @@ asserts IDs and BSON types independently of the Search responses being compared.
 
 ## Verification of the implementation
 
+### Follow-up review at d961e65e
+
+[Issues #13–#18](https://github.com/beardsandbeers/nomongo-t/issues/19) record six
+additional failures. The table traces each decision through its caller and consumer and
+identifies the observations needed to verify the follow-up.
+
+| Issue | Caller, assumption and consumer | Correction and preservation evidence |
+| --- | --- | --- |
+| #13 | The gRPC update service asks the catalog to classify the revision. It assumes a compatible change leaves all old encodings and stored-value routes usable. The catalog consumes the answer to retain or replace the generation. | A new multi can use a new field with no backfill. Assert the generation, base hits and unrelated hits through both update modes. Preserve rejection if an existing multi's field name, analyzer or stored-value route would change. |
+| #14 | Catch-up and steady-state replication call the same update filter. Without exact BSON components, the path can refer to an indexed GeoJSON ancestor. The decision controls whether the writer receives the source document. | Admit geo descendants in the fallback. Observe the actual update and its searchable barrier. Retain exact literal paths, array indices, stored source, unrelated closed siblings and concurrent standalone writes. |
+| #15 | Mapping export pins the readers and combines current evidence with older Lucene fields. A presence term can only validate an already established spelling. The exported definition supplies the static writer. | Recover admissible flat typed evidence across all leaves before checking unresolved terms. Reverse commit and partition order. Preserve deleted-witness and ambiguous dotted-key rejection. |
+| #16 | The MLT builder selects terms and Lucene scores the resulting clauses. The frequency threshold applies to distinct documents for one public base or named multi. | Count the union across that target's layouts and search every layout once a term qualifies. Check 1+1, 2+1 and one document containing both spellings. Retain the native Lucene implementation for ordinary targets. |
+| #17 | Export freezes observed types, while phrase validation also needs to know whether the source had an eligible positions layout. The parser passes the resulting query to Lucene. | Preserve empty position capability separately from postings and ingestion. Check ordinary docs-only validation, sparse and dense phrase results, quoted query strings, restart and re-export. |
+| #18 | The highlight resolver supplies physical field names. Lucene loads stored text and evaluates offsets before merging passages for one public path. | Debit one ordered character budget per requested path or multi, including across layouts. Verify both BSON orders, partial storage, separate passage limits and the single-layout control. |
+
+The regression fixtures assert document IDs after running the public operations. The
+standalone fixture checks both catalog modes before and after restart, an MLT term in
+two layouts versus two occurrences in a single document, sparse and dense phrases,
+and exact highlight text under the character and passage limits.
+[gRPC regression suite](../src/test/unit/java/com/xgen/mongot/standalone/server/StandaloneGrpcServerTest.java)
+
+The native fixture witnesses MongoDB 8.3.17's coordinate update events, waits for an
+independent write on the same index and queries both coordinates. It also checks split
+MLT, frozen phrase capability and highlights through MongoDB, alongside concurrent
+standalone writes. The two-binary upgrade fixture takes the actual 0.9.0 launcher and
+the candidate, varies commit order and partition placement, and checks exact
+`exists` and `text` results after replay. [Native fixture](../scripts/tests/community/integer_join_e2e_test.py) ·
+[Two-binary fixture](../scripts/tests/community/bson_path_upgrade_test.py)
+
+The 57 selected Bazel targets passed, including 1,227 reported test cases and one
+pre-existing ignored case. The source and bundled schema target runs included the
+static base and multi replay definitions. The suite also verified that the
+marker is rejected on postings that already carry positions and in dynamic type
+sets.
+
+The rebuilt package passed 29 checks against MongoDB 8.3.17, including the two
+coordinate events and the shared string query checks. It also passed standalone
+0.9.0 upgrade and static replay for both commit orders and partition placements,
+and the eight official-image replacement checks with MongoDB 9.0.8 and MongoDB
+Search Community 1.78.0. Both Java deploy archives in the replacement image
+matched the rebuilt package by SHA-256. The sparse phrase marker survived candidate
+restart. Opening a stopped copy with `d961e65e` failed before changing any file.
+The coexistence fixture passed its restart, outage, source isolation and ownership
+recovery checks. All seven focused targets passed again after the final build.
+
+### d961e65e verification
+
 All 57 selected Bazel targets passed. Their XML reports contain 1,218 executed cases and one
 pre-existing ignored minimum-format field-limit test. The run covers the writer, query operators,
 partition merging, export, statistics, change streams, catalog, standalone server, and source and

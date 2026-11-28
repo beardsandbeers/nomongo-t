@@ -154,15 +154,77 @@ def verify(predecessor, candidate, directory):
     assert hashes(copied) == before, "The predecessor changed the stopped catalog or index files"
 
 
+def verify_legacy_commit_order(predecessor, candidate, directory, partitions):
+    data = directory / "data"
+    definition = {
+        "numPartitions": partitions,
+        "mappings": {"dynamic": True, "fields": {"_id": {"type": "number"}}},
+    }
+    documents = [{"_id": 1, "p": "present"}, {"_id": 3, "p": {}}]
+    other = (
+        documents[::-1] if partitions == 1 else [{"_id": 1, "p": {}}, {"_id": 3, "p": "present"}]
+    )
+    indexes = []
+    with serve(predecessor, directory, data, "seed-legacy") as client:
+        for name, order in (("legacy-a", documents), ("legacy-b", other)):
+            index_id = client.create_index(
+                api.CreateIndexRequest(
+                    name=name, type=api.INDEX_TYPE_SEARCH, definition_bson=encode_bson(definition)
+                )
+            ).index_id
+            # Standalone 0.9.0 predates the queryable field in IndexDescription.
+            wait_for(
+                "legacy index ready",
+                lambda index_id=index_id: (
+                    client.get_index(api.GetIndexRequest(index_id=index_id)).lifecycle_state
+                    == "READY"
+                ),
+            )
+            for doc in order:
+                client.upsert(index_id, doc, concern="committed")
+            indexes.append(index_id)
+
+    def ids(client, index_id, query):
+        result = client.search(
+            api.QueryRequest(index_id=index_id, query_bson=encode_bson(query), batch_size=10)
+        )
+        return {row["_id"] for row in decode_bson(result.batch_bson)["results"]}
+
+    with serve(candidate, directory, data, "reopen-legacy") as client:
+        for index_id in indexes:
+            ready(client, index_id)
+        definitions = [exported(client, index_id) for index_id in indexes]
+        assert definitions[0] == definitions[1], definitions
+        assert definitions[0]["mappings"]["fields"]["p"]["type"] == "string"
+        replay = create(client, "legacy-replay", definitions[0])
+        client.upsert_many(replay, documents, concern="visible")
+        for index_id, corpus in zip((*indexes, replay), (documents, other, documents), strict=True):
+            assert ids(client, index_id, {"exists": {"path": "p"}}) == {1, 3}
+            assert ids(client, index_id, {"text": {"path": "p", "query": "present"}}) == {
+                doc["_id"] for doc in corpus if doc["p"] == "present"
+            }
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--predecessor", type=Path, required=True, help="Standalone launcher from c22e261a"
-    )
+    parser.add_argument("--predecessor", type=Path, help="Standalone launcher from c22e261a")
     parser.add_argument(
         "--candidate", type=Path, required=True, help="Standalone launcher under test"
     )
+    parser.add_argument(
+        "--legacy-0.9.0", dest="legacy_0_9_0", type=Path, help="Standalone 0.9.0 launcher"
+    )
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="mongot-bson-path-upgrade-") as tmp:
-        verify(args.predecessor.resolve(), args.candidate.resolve(), Path(tmp))
-    print("BSON path upgrade, replay, new-generation scores and downgrade refusal passed")
+    if args.predecessor is None and args.legacy_0_9_0 is None:
+        parser.error("provide --predecessor or --legacy-0.9.0")
+    if args.predecessor is not None:
+        with tempfile.TemporaryDirectory(prefix="mongot-bson-path-upgrade-") as tmp:
+            verify(args.predecessor.resolve(), args.candidate.resolve(), Path(tmp))
+        print("BSON path upgrade, replay, new-generation scores and downgrade refusal passed")
+    if args.legacy_0_9_0 is not None:
+        for partitions in (1, 2):
+            with tempfile.TemporaryDirectory(prefix="mongot-legacy-commit-order-") as tmp:
+                verify_legacy_commit_order(
+                    args.legacy_0_9_0.resolve(), args.candidate.resolve(), Path(tmp), partitions
+                )
+        print("Flat legacy export survives both commit orders, partition placements, and replay")

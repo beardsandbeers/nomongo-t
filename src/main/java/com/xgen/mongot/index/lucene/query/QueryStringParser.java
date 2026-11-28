@@ -1,5 +1,6 @@
 package com.xgen.mongot.index.lucene.query;
 
+import com.google.errorprone.annotations.Var;
 import com.xgen.mongot.index.lucene.field.FieldName;
 import com.xgen.mongot.index.lucene.query.context.SearchQueryFactoryContext;
 import com.xgen.mongot.index.lucene.query.util.SafeQueryBuilder;
@@ -13,6 +14,7 @@ import java.util.Optional;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.queryparser.classic.ParseException;
 import org.apache.lucene.queryparser.classic.QueryParser;
+import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
 
 public class QueryStringParser extends QueryParser {
@@ -187,21 +189,35 @@ public class QueryStringParser extends QueryParser {
     if (this.context.isEmpty()) {
       return build.apply(ordinary);
     }
+    var factory = this.context.get();
     var path = new StringFieldPath(FieldPath.parse(field));
-    var fields = this.context.get().stringFields(path, this.embeddedRoot, false);
-    if (fields.size() == 1) {
+    var fields = factory.stringFields(path, this.embeddedRoot, false);
+    if (!quoted && fields.size() == 1) {
       return build.apply(fields.getFirst());
     }
-    var positions = this.context.get().stringFields(path, this.embeddedRoot, true);
+    var positions = quoted ? factory.stringFields(path, this.embeddedRoot, true) : fields;
     var queries = new ArrayList<Query>();
+    @Var boolean removedPhrase = false;
     for (String physical : fields) {
       Query query = build.apply(physical);
-      if (query != null
-          && (!quoted
-              || positions.contains(physical)
-              || !SafeQueryBuilder.containsPhraseQuery(Optional.of(query)))) {
-        queries.add(query);
+      if (query == null) {
+        continue;
       }
+      if (quoted
+          && !positions.contains(physical)
+          && SafeQueryBuilder.containsPhraseQuery(Optional.of(query))) {
+        removedPhrase = true;
+        continue;
+      }
+      queries.add(query);
+    }
+    if (queries.isEmpty() && removedPhrase) {
+      if (positions.isEmpty()
+          && !factory.getFieldDefinitionResolver().allowsEmptyPhrase(path, this.embeddedRoot)) {
+        throw new ParseException(
+            "field " + path + " requires positions for quoted queryString phrases");
+      }
+      return new MatchNoDocsQuery("no eligible positions for quoted queryString phrase");
     }
     // Classic QueryParser omits stop-word-only clauses. Build the ordinary analyzer result
     // in that case so surrounding MUST/SHOULD composition keeps its existing behavior.

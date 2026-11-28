@@ -66,7 +66,19 @@
               "$ref": "mappings/fields/objectId.json"
             },
             {
-              "$ref": "mappings/fields/string.json"
+              "allOf": [
+                { "$ref": "mappings/fields/string.json" },
+                {
+                  "properties": {
+                    "emptyPhrasePositions": { "const": false },
+                    "multi": {
+                      "additionalProperties": {
+                        "properties": { "emptyPhrasePositions": { "const": false } }
+                      }
+                    }
+                  }
+                }
+              ]
             },
             {
               "$ref": "mappings/fields/token.json"

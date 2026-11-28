@@ -118,6 +118,35 @@ public class LuceneIndexMappingExporterTest {
   }
 
   @Test
+  public void exportSnapshot_flatLegacyPresenceBeforeTypedLeaf_recoversBothOrders()
+      throws Exception {
+    var presence = new Document();
+    presence.add(new StringField("$meta/fieldNames", "p", Field.Store.NO));
+    var typed = new Document();
+    typed.add(new StringField("$meta/fieldNames", "p", Field.Store.NO));
+    typed.add(new TextField("$type:string/p", "present", Field.Store.YES));
+    try (var presenceDir = new ByteBuffersDirectory();
+        var typedDir = new ByteBuffersDirectory();
+        var presenceWriter = new IndexWriter(presenceDir, new IndexWriterConfig());
+        var typedWriter = new IndexWriter(typedDir, new IndexWriterConfig())) {
+      presenceWriter.addDocument(presence);
+      typedWriter.addDocument(typed);
+      try (var presenceReader = guardDocumentReads(DirectoryReader.open(presenceWriter));
+          var typedReader = guardDocumentReads(DirectoryReader.open(typedWriter))) {
+        var expected = snapshot(List.of(typedReader)).getDocument("fields");
+        assertThat(expected.getDocument("p").getString("type").getValue()).isEqualTo("string");
+        assertThat(snapshot(List.of(presenceReader, typedReader)).getDocument("fields"))
+            .isEqualTo(expected);
+        assertThat(snapshot(List.of(typedReader, presenceReader)).getDocument("fields"))
+            .isEqualTo(expected);
+        assertThrows(
+            LuceneIndexMappingExporter.MappingExportException.class,
+            () -> snapshot(List.of(presenceReader)));
+      }
+    }
+  }
+
+  @Test
   public void exportSnapshot_mixedSegment_doesNotReadStoredFieldsOrTermValuesAfterDeletes()
       throws Exception {
     var old = new Document();

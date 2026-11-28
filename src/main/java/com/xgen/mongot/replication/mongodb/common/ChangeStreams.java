@@ -108,7 +108,9 @@ public class ChangeStreams {
       } else {
         // A numeric component can be an array index, a string key, or part of a literal
         // dotted key. Each possible array parent is sufficient to admit its subtree.
-        if (possibleUpdatePaths(field).anyMatch(isUsed)) {
+        if (possibleUpdatePaths(field).anyMatch(isUsed)
+            || (fieldDefinitionResolver instanceof SearchFieldDefinitionResolver search
+                && search.hasGeoAncestor(FieldPath.parse(field)))) {
           return true;
         }
       }

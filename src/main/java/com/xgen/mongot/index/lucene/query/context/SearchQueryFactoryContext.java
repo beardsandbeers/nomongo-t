@@ -251,6 +251,13 @@ public class SearchQueryFactoryContext implements QueryFactoryContext {
     var ordinary = FieldName.getLuceneFieldNameForStringPath(path, root);
     var layouts = this.fieldDefinitionResolver.stringLayouts(path, root);
     if (layouts.size() < 2) {
+      if (positionsOnly
+          && this.fieldDefinitionResolver
+              .getStringFieldDefinition(path, root)
+              .filter(string -> !string.indexOptions().containsPositionInfo())
+              .isPresent()) {
+        return List.of();
+      }
       return List.of(ordinary);
     }
     return layouts.stream()

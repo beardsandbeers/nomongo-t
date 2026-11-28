@@ -230,6 +230,153 @@ def check_alias_join_and_highlight(db, passed):
     passed("native multi highlight marks the eligible text on the correct BSON spelling")
 
 
+def check_split_string_queries(db, passed):
+    collection = db.split_string_layouts
+    collection.insert_many(
+        [
+            {"_id": 1, "a.b": "qqqqq left shared polar", "a": {"b": "pppp right"}},
+            {"_id": 2, "a": {"b": "pppp right shared polar"}, "a.b": "qqqqq left"},
+        ]
+    )
+    definition = {
+        "mappings": {
+            "dynamic": {"typeSet": "literal"},
+            "fields": {"a": {"type": "document", "dynamic": {"typeSet": "nested"}}},
+        },
+        "typeSets": [
+            {
+                "name": "literal",
+                "types": [{"type": "string", "norms": "omit", "indexOptions": "docs"}],
+            },
+            {"name": "nested", "types": [{"type": "string", "indexOptions": "offsets"}]},
+        ],
+    }
+    frozen = {
+        "mappings": {
+            "fields": {
+                "a.b": {
+                    "type": "string",
+                    "indexOptions": "docs",
+                    "emptyPhrasePositions": True,
+                }
+            }
+        }
+    }
+    db.command(
+        {
+            "createSearchIndexes": collection.name,
+            "indexes": [
+                {"name": "split", "definition": definition},
+                {"name": "sparse", "definition": frozen},
+            ],
+        }
+    )
+
+    def search(query, index="split"):
+        return list(
+            collection.aggregate(
+                [
+                    {"$search": {"index": index, **query}},
+                    {"$project": {"highlight": {"$meta": "searchHighlights"}}},
+                ]
+            )
+        )
+
+    text = {"text": {"path": "a.b", "query": "left right"}}
+    for index in ("split", "sparse"):
+        wait_for(
+            "both string documents",
+            lambda index=index: search(text, index),
+            lambda rows: {row["_id"] for row in rows} == {1, 2},
+        )
+    assert {
+        row["_id"] for row in search({"moreLikeThis": {"like": {"a": {"b": "shared polar"}}}})
+    } == {1, 2}
+    assert search({"phrase": {"path": "a.b", "query": "qqqqq left"}}, "sparse") == []
+    assert search({"queryString": {"defaultPath": "a.b", "query": '"qqqqq left"'}}, "sparse") == []
+    rows = search({**text, "highlight": {"path": "a.b", "maxCharsToExamine": 10}})
+    marks = {
+        row["_id"]: [t["value"] for h in row["highlight"] for t in h["texts"] if t["type"] == "hit"]
+        for row in rows
+    }
+    assert marks == {1: ["left"], 2: ["right"]}, marks
+    passed("native MLT unions layouts, sparse phrases are empty, and highlights share their budget")
+
+
+def check_geo_coordinate_update(db, passed):
+    for path, fields in (
+        ("loc", {"loc": {"type": "geo"}}),
+        (
+            "a.b",
+            {
+                "a": {"type": "document", "fields": {"b": {"type": "geo"}}},
+                "a.b": {"type": "string"},
+            },
+        ),
+    ):
+        point = {"type": "Point", "coordinates": [0, 0]}
+        source = {"loc": point} if path == "loc" else {"a": {"b": point}}
+        collection = db["geo_" + path.replace(".", "_")]
+        collection.insert_one({"_id": 1, **source, "padding": "x" * 1800})
+        db.command(
+            {
+                "createSearchIndexes": collection.name,
+                "indexes": [
+                    {
+                        "name": "geo",
+                        "definition": {
+                            "mappings": {
+                                "dynamic": False,
+                                "fields": {**fields, "title": {"type": "string"}},
+                            }
+                        },
+                    }
+                ],
+            }
+        )
+
+        def ids(query, collection=collection):
+            return [
+                row["_id"]
+                for row in collection.aggregate(
+                    [{"$search": {"index": "geo", **query}}, {"$project": {"_id": 1}}]
+                )
+            ]
+
+        def near(degrees, path=path):
+            return ids(
+                {
+                    "geoWithin": {
+                        "path": path,
+                        "circle": {
+                            "center": {"type": "Point", "coordinates": [degrees, degrees]},
+                            "radius": 1000,
+                        },
+                    }
+                }
+            )
+
+        wait_for("original geo point", lambda: near(0), lambda hits: hits == [1])
+        coordinates = path + ".coordinates"
+        with collection.watch(show_expanded_events=True, max_await_time_ms=500) as changes:
+            collection.update_one({"_id": 1}, {"$set": {coordinates: [30, 30]}})
+            event = wait_for("GeoJSON update event", changes.try_next)
+            assert event["operationType"] == "update", event
+            assert coordinates in event["updateDescription"]["updatedFields"], event
+            assert coordinates not in event["updateDescription"].get("disambiguatedPaths", {}), (
+                event
+            )
+        collection.insert_one({"_id": 2, "title": "witness"})
+        wait_for(
+            "later indexed write",
+            lambda: ids({"text": {"path": "title", "query": "witness"}}),
+            lambda hits: hits == [2],
+        )
+        old_hits, new_hits = near(0), near(30)
+        assert (old_hits, new_hits) == ([], [1]), (path, old_hits, new_hits)
+        passed("replicated GeoJSON coordinates replace the prior point for " + path)
+
+
 def check_literal_path_update(db, passed):
     collection = db.literal_path_updates
     collection.insert_one({"_id": "changed", "a.0.b": "beforetoken", "padding": "x" * 1500})
@@ -681,6 +828,8 @@ def run(args):
         )
         db = mongo.integer_join_e2e
         check_literal_path_update(db, passed)
+        check_geo_coordinate_update(db, passed)
+        check_split_string_queries(db, passed)
         check_alias_join_and_highlight(db, passed)
         check_mixed_numeric_paging(db, passed)
         oid = ObjectId("507f1f77bcf86cd799439011")
