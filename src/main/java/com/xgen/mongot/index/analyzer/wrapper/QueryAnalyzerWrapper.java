@@ -68,7 +68,8 @@ public class QueryAnalyzerWrapper extends DelegatingAnalyzerWrapper {
    * a {@link org.apache.lucene.search.Query}.
    */
   @Override
-  protected Analyzer getWrappedAnalyzer(String luceneFieldName) {
+  protected Analyzer getWrappedAnalyzer(String physical) {
+    String luceneFieldName = FieldName.withoutStringLayout(physical);
     Optional<AnalyzerMeta> maybeAnalyzerMeta =
         Optional.ofNullable(this.fieldAnalyzers.get(luceneFieldName))
             .or(

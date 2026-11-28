@@ -3,7 +3,6 @@ package com.xgen.mongot.index.lucene;
 import static com.google.common.truth.Truth.assertThat;
 
 import com.xgen.mongot.index.CountResult;
-import com.xgen.mongot.index.definition.FieldTypeDefinition;
 import com.xgen.mongot.index.definition.NumericFieldOptions;
 import com.xgen.mongot.index.definition.SearchIndexCapabilities;
 import com.xgen.mongot.index.definition.SearchIndexDefinition;
@@ -74,14 +73,13 @@ public class LuceneFacetResultUtilTest {
     LuceneFacetContext facetContext = createFacetContextWithTokenField("color");
     Map<String, FacetDefinition> emptyDefinitions = new HashMap<>();
 
-    Map<FieldTypeDefinition.Type, Map<String, FacetDefinition.StringFacetDefinition>> result =
+    var result =
         LuceneFacetResultUtil.groupFacetableStringDefinitions(
-            facetContext, emptyDefinitions, Optional.empty());
+            facetContext, emptyDefinitions, Optional.empty(), true);
 
-    assertThat(result).containsKey(FieldTypeDefinition.Type.TOKEN);
-    assertThat(result).containsKey(FieldTypeDefinition.Type.STRING_FACET);
-    assertThat(result.get(FieldTypeDefinition.Type.TOKEN)).isEmpty();
-    assertThat(result.get(FieldTypeDefinition.Type.STRING_FACET)).isEmpty();
+    assertThat(result.aliases()).isEmpty();
+    assertThat(result.token()).isEmpty();
+    assertThat(result.legacy()).isEmpty();
   }
 
   @Test
@@ -93,13 +91,13 @@ public class LuceneFacetResultUtilTest {
         new FacetDefinition.StringFacetDefinition("color", 10);
     definitions.put("colorFacet", colorFacet);
 
-    Map<FieldTypeDefinition.Type, Map<String, FacetDefinition.StringFacetDefinition>> result =
+    var result =
         LuceneFacetResultUtil.groupFacetableStringDefinitions(
-            facetContext, definitions, Optional.empty());
+            facetContext, definitions, Optional.empty(), true);
 
-    assertThat(result.get(FieldTypeDefinition.Type.TOKEN)).hasSize(1);
-    assertThat(result.get(FieldTypeDefinition.Type.TOKEN)).containsEntry("colorFacet", colorFacet);
-    assertThat(result.get(FieldTypeDefinition.Type.STRING_FACET)).isEmpty();
+    assertThat(result.token()).hasSize(1);
+    assertThat(result.token()).containsEntry("colorFacet", colorFacet);
+    assertThat(result.legacy()).isEmpty();
   }
 
   @Test
@@ -111,14 +109,13 @@ public class LuceneFacetResultUtilTest {
         new FacetDefinition.StringFacetDefinition("category", 5);
     definitions.put("categoryFacet", categoryFacet);
 
-    Map<FieldTypeDefinition.Type, Map<String, FacetDefinition.StringFacetDefinition>> result =
+    var result =
         LuceneFacetResultUtil.groupFacetableStringDefinitions(
-            facetContext, definitions, Optional.empty());
+            facetContext, definitions, Optional.empty(), true);
 
-    assertThat(result.get(FieldTypeDefinition.Type.TOKEN)).isEmpty();
-    assertThat(result.get(FieldTypeDefinition.Type.STRING_FACET)).hasSize(1);
-    assertThat(result.get(FieldTypeDefinition.Type.STRING_FACET))
-        .containsEntry("categoryFacet", categoryFacet);
+    assertThat(result.token()).isEmpty();
+    assertThat(result.legacy()).hasSize(1);
+    assertThat(result.legacy()).containsEntry("categoryFacet", categoryFacet);
   }
 
   @Test
@@ -133,15 +130,14 @@ public class LuceneFacetResultUtilTest {
     definitions.put("colorFacet", colorFacet);
     definitions.put("categoryFacet", categoryFacet);
 
-    Map<FieldTypeDefinition.Type, Map<String, FacetDefinition.StringFacetDefinition>> result =
+    var result =
         LuceneFacetResultUtil.groupFacetableStringDefinitions(
-            facetContext, definitions, Optional.empty());
+            facetContext, definitions, Optional.empty(), true);
 
-    assertThat(result.get(FieldTypeDefinition.Type.TOKEN)).hasSize(1);
-    assertThat(result.get(FieldTypeDefinition.Type.TOKEN)).containsEntry("colorFacet", colorFacet);
-    assertThat(result.get(FieldTypeDefinition.Type.STRING_FACET)).hasSize(1);
-    assertThat(result.get(FieldTypeDefinition.Type.STRING_FACET))
-        .containsEntry("categoryFacet", categoryFacet);
+    assertThat(result.token()).hasSize(1);
+    assertThat(result.token()).containsEntry("colorFacet", colorFacet);
+    assertThat(result.legacy()).hasSize(1);
+    assertThat(result.legacy()).containsEntry("categoryFacet", categoryFacet);
   }
 
   @Test
@@ -157,12 +153,12 @@ public class LuceneFacetResultUtilTest {
             "price", Optional.empty(), List.of(new BsonInt64(0)));
     definitions.put("priceFacet", numericFacet);
 
-    Map<FieldTypeDefinition.Type, Map<String, FacetDefinition.StringFacetDefinition>> result =
+    var result =
         LuceneFacetResultUtil.groupFacetableStringDefinitions(
-            facetContext, definitions, Optional.empty());
+            facetContext, definitions, Optional.empty(), true);
 
-    assertThat(result.get(FieldTypeDefinition.Type.TOKEN)).hasSize(1);
-    assertThat(result.get(FieldTypeDefinition.Type.TOKEN)).containsEntry("colorFacet", colorFacet);
+    assertThat(result.token()).hasSize(1);
+    assertThat(result.token()).containsEntry("colorFacet", colorFacet);
   }
 
   @Test

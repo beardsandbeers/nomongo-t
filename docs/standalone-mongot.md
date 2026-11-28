@@ -161,6 +161,134 @@ A write targets exactly one index. For multiple text/vector indexes, the caller 
 to each index. There is no fan-out, cross-index transaction, collection, document read API,
 strict INSERT, request-ID deduplication, or replay endpoint.
 
+### Vector fields in Search type sets
+
+A Search index can discover single-valued BSON binary subtype 9 vectors at the root or inside
+ordinary documents. This example uses scalar quantization and learns dimensions per path.
+
+```json
+{
+  "mappings": { "dynamic": { "typeSet": "embeddings" } },
+  "typeSets": [{
+    "name": "embeddings",
+    "types": [{ "type": "vector", "similarity": "cosine", "quantization": "scalar" }]
+  }]
+}
+```
+
+Set `numDimensions` on the vector entry to require that length at every matching path.
+When omitted, the first successfully indexed vector at each path sets its length for the
+local index generation, across partitions and restarts. Subsequent vectors of a different
+length at that path are skipped. When literal and nested BSON keys in one document share a dotted
+path, the first valid vector of the accepted length is indexed. An explicit Search vector
+mapping at that dotted path supplies the encoding for compatible BSON vectors discovered through
+the type set. Independently built indexes can learn different lengths if their input mixes
+dimensions. A vector query on a shard that has yet to observe the path returns an empty local
+result. Numeric arrays require an explicit static vector mapping.
+
+For dynamic Search mappings, Lucene records each distinct combination of field type and BSON key
+segments with the IDs of the documents that contain it. Mapping export reads these combinations
+once per segment. On segments with deletions, it checks matching IDs for a surviving document
+when the document frequency alone cannot establish that one survives. The literal key `"a.b"`
+and the nested path in `{"a":{"b":1}}` have separate entries. Each spelling can hold both a string
+and a vector. Replacing or deleting its last occurrence removes that spelling from the next
+refreshed export. Embedded document mappings that use a vector type set also record the BSON
+spellings of their scalar fields.
+
+Exported vector fields use `bsonVectorOnly: true`. Numeric arrays require an ordinary static
+vector mapping. A wrong-length vector at an explicitly mapped spelling leaves the other spelling
+eligible in the same document.
+
+When creating or updating a Search index, explicit `vector` and legacy `knnVector` declarations for
+two spellings of the same path must use the same effective specification. For example, match
+`numDimensions` on a `vector` declaration with `dimensions` on a `knnVector` declaration and use
+the same `similarity` on both.
+
+### BSON path aliases
+
+A query for `a.b` can select both `{"a.b":7}` and `{"a":{"b":9.0}}`. The same declarations
+govern gRPC ingestion and MongoDB replication. On current generations, an integer equality join
+includes BSON int32/int64 values written by an integer-only declaration. If another declaration
+rounds doubles into int64 on that path, the writer maintains a separate lossless join column.
+A generation written before this layout requires a source rebuild to use such an ambiguous join.
+
+A range facet on `a.b` can count values from both spellings even if one uses `numberFacet` or
+`dateFacet` and the other uses `number` or `date`. A string facet can combine `stringFacet`
+and `token` values from different spellings when token faceting is enabled. Each document counts
+once per occupied bucket. When a spelling defines both a legacy facet and a modern type, that
+spelling retains the ordinary precedence for a co-declared field. For example, a legacy
+`numberFacet` with `indexDoubles:false` still excludes doubles from that spelling while the
+other spelling can facet on doubles.
+
+Some co-declared mappings need separate facet DocValues to preserve which values are eligible.
+Two legacy range-facet declarations can also need separate storage when one document supplies
+values under both spellings.
+If a query reports that an older generation needs a rebuild for a mixed facet, rebuild from
+the source documents. Standalone catalogs using these new columns require this version of
+mongot or later.
+
+`moreLikeThis` selects eligible terms across all local partitions of a Search index, including in
+a Search `vectorSearch.filter`. Term selection uses the population of each searched field when
+ranking candidates.
+
+For a numeric function score or path boost, a scalar in either numeric column supplies the value.
+If both columns have scalars in the same document, the integer column has priority. Missing fields
+and array-only inputs use the operator's `undefined` value. Incompatible string postings and norms
+use distinct Lucene fields on the shared logical path. A phrase must match within a field with
+positions. When an export retains only docs or freqs postings for a phrase-capable path, it can
+carry `"emptyPhrasePositions":true`. This preserves successful empty phrase results on replay
+without indexing additional values. MoreLikeThis counts documents across the layouts of the same
+logical field or multi. Highlighting uses one character budget for each requested path or multi
+and visits its eligible stored values in BSON order. Separators between eligible stored strings
+count toward the budget, including separators next to a stored empty string. Unstored values do
+not consume the budget. An export with only `store:false` data can carry
+`"emptyHighlightStorage":true` when the source mapping allowed explicit highlighting. The replay
+then returns matching documents with empty highlights without storing additional values.
+Opening a catalog with either replay option requires an executable that understands it. Keep
+a stopped backup if you need to roll back across that mapping change.
+Previously indexed highlight projections may lack the evidence to tell an unstored occurrence
+from a stored empty string. Reingest those documents to apply the corrected budget to them.
+
+Numeric facets on a shared dotted path read both `int64` and `double` representations. For example,
+if one document has `{"a.b":2,"a":{"b":3}}`, it counts once in the range `[0,5)`. Values in
+different ranges count once in each range. Bucket boundaries retain their BSON precision even when
+only one representation was observed before export. Exported number mappings carry
+`"numericComparison":"bson"` when the source uses mixed numeric comparisons. This preserves bucket
+boundaries, sort order and extrema on a static replay. Ordinary single-representation fields keep
+their existing boundary arithmetic at every depth. Exports from earlier generations can specify
+`"numericComparison":"legacyInt64"` or `"legacyDouble"` to preserve their sort policy and
+single-column score lookup. If the source accepts an integer equality join but no eligible integers
+were observed at an exported path, `mappings.emptyIntegerJoinPaths` records that empty domain.
+Forward and backward pagination tokens retain the numeric order of the issuing query. Restart
+pagination when the server reports a token from an incompatible ordering.
+
+A `sum` or `avg` metric skips a document with multiple
+numeric values at the metric path. Highlighting reads the stored string values for the requested
+path or multi-field. These rules also apply after replaying an exported static mapping.
+
+An empty BSON key is a valid field path. `GetIndexFieldStats` includes observed fields at that key,
+and a request with `paths: [""]` selects it.
+
+An exact-path export also preserves fields that matched `exists` or contained null even
+when no typed value was indexed. For example, two valid vectors in one document can share a
+dotted name while only one vector is searchable. A path observed solely through its presence
+is exported as an empty static `document` mapping. This lets the reindexed document match
+`exists` and null queries. Embedded-document roots with the same dotted name keep their own children.
+
+Dynamic Search indexes and indexes with aliased embedded-document roots need exact BSON paths for
+export. For segments written before those paths and field presence were recorded together,
+export checks field metadata against explicit mappings and live observations from all partitions.
+If those already cover every possible spelling, export succeeds. Otherwise it returns
+`FAILED_PRECONDITION`. Rebuild the affected index from its source documents before retrying export.
+Queries remain available during this compatibility check. Plain static Search indexes use the ordinary
+field-metadata export. Export also returns `FAILED_PRECONDITION` if an older generation indexed
+a token or autocomplete field with the index-wide analyzer because another mapping masked its
+field-specific analyzer. Rebuild the affected index to export a static mapping with matching analysis.
+
+The supported quantization settings are `none` (default), `scalar`, and `binary`.
+The ordinary vector encoding and similarity rules apply. Dimensions range from 1 to 8192.
+Binary quantization requires a multiple of eight in both dimension modes.
+
 ### Delete by query
 
 `DocumentService.DeleteByQuery` streams matching IDs into bounded delete batches from one index. Its
@@ -252,6 +380,11 @@ must remain unchanged. Adding an explicit field under a dynamic mapping is curre
 because it replaces the implicit mapping. Vector mapping changes and additions of embedded,
 autocomplete, geo, or legacy facet representations also use the rebuild path in this release.
 
+A closed document under a dynamic ancestor can still share a public path with a literal dotted key.
+For example, with `dynamic:true` at the root and `dynamic:false` on `doc`, adding `doc.x` as an
+ordinary string preserves content. Adding `doc.x` as `number` with `representation:"int64"` requires
+a rebuild because the literal `"doc.x"` already accepts numbers as doubles.
+
 A compatible change keeps the same physical Lucene index, writer, files, and `generation_id`.
 It increments the schema revision and publishes new ingestion and query configuration in place.
 Existing cursors and foreign-join readers remain usable with their captured query configuration.
@@ -294,6 +427,21 @@ durable commit before the index is ready. After readiness, missing commits fail 
 Legacy indexes without initialization records reopen only when all commits are valid; incomplete
 legacy data requires restoration or an explicit rebuild. Older binaries cannot open a version-4
 catalog. A catalog mutation can upgrade older metadata, so retain a stopped backup before upgrade.
+Catalog version 5 identifies generations using scoped analyzers and type-set scoring, and
+definitions that declare a vector type set or a static `bsonVectorOnly` field. New Search
+generations use scoped analysis when they reference a named type set or multiple BSON paths map
+to the same dotted field in a scope.
+Reopening a generation or applying a content-preserving update retains its original analyzers
+and scoring. A rebuild selects the current rules. Catalogs containing only ordinary definitions
+and generation records can still be written as version 4 and reopened by a version-4 binary.
+Catalog version 6 identifies generations with the new BSON path layout. Both source and target
+generations of pending updates count toward the catalog version. To roll back a version-5 or
+version-6 catalog, restore a compatible stopped backup on a separate volume. For a replicated index
+that already skipped updates to a literal key such as `"a.0.b"` or a GeoJSON component such as
+`loc.coordinates`, rebuild the affected index from MongoDB using native synchronization.
+Restarting from the previous checkpoint cannot recover the skipped update. A standalone index
+requires its own source corpus for a rebuild.
+
 If `indexes.json` is missing and the journal still contains a live or staged locally owned
 generation, startup stops before altering the journal or deleting index files. Restore the
 matching stopped backup before restarting. A fresh directory and a journal containing only

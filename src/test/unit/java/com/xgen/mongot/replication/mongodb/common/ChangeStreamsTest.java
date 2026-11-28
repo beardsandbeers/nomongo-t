@@ -64,6 +64,93 @@ public class ChangeStreamsTest {
     }
 
     @Test
+    public void updateDescription_geoDescendantWithoutDisambiguation_appliesToIndex()
+        throws Exception {
+      var raw = DYNAMIC_DEFINITION.toBson();
+      raw.put(
+          "mappings",
+          BsonDocument.parse(
+              """
+              {dynamic:false,fields:{loc:{type:'geo'},a:{type:'document',fields:{b:{type:'geo'}}},
+                                     'a.b':{type:'string'}}}
+              """));
+      var definition = SearchIndexDefinition.fromBson(raw);
+      var changed = BsonDocument.parse("{'loc.coordinates':[30,30]}");
+
+      assertAppliesToDefinition(new UpdateDescription(List.of(), changed), definition);
+      assertAppliesToDefinition(
+          new UpdateDescription(List.of(), changed, List.of(), new BsonDocument()), definition);
+      assertAppliesToDefinition(
+          new UpdateDescription(
+              List.of(),
+              changed,
+              List.of(),
+              BsonDocument.parse("{'loc.coordinates':['loc','coordinates']}")),
+          definition);
+      assertAppliesToDefinition(
+          new UpdateDescription(List.of("a.b.coordinates"), new BsonDocument()), definition);
+      assertDoesNotApplyToDefinition(
+          new UpdateDescription(List.of("a.c.coordinates"), new BsonDocument()), definition);
+    }
+
+    @Test
+    public void updateDescription_numericComponentInLiteralKey_appliesToIndex() throws Exception {
+      var raw = DYNAMIC_DEFINITION.toBson();
+      raw.put("mappings", BsonDocument.parse("{dynamic:false,fields:{'a.0.b':{type:'string'}}}"));
+      var definition = SearchIndexDefinition.fromBson(raw);
+      var description =
+          new UpdateDescription(List.of(), BsonDocument.parse("{'a.0.b':'aftertoken'}"));
+      assertAppliesToDefinition(description, definition);
+      var literal = BsonDocument.parse("{'a.0.b':['a.0.b']}");
+      assertAppliesToDefinition(
+          new UpdateDescription(List.of("a.0.b"), null, List.of(), literal), definition);
+      assertAppliesToDefinition(
+          new UpdateDescription(List.of(), null, List.of(new TruncatedArray("a.0.b", 0)), literal),
+          definition);
+      assertAppliesToDefinition(
+          new UpdateDescription(List.of(), BsonDocument.parse("{'a.0.b':1}"), List.of(), literal),
+          definition);
+      assertDoesNotApplyToDefinition(
+          new UpdateDescription(
+              List.of(),
+              BsonDocument.parse("{'a.0.b':1}"),
+              List.of(),
+              BsonDocument.parse("{'a.0.b':['a','0','b']}")),
+          definition);
+      // The server can also prove that 0 was an array index, so this update is unrelated.
+      assertDoesNotApplyToDefinition(
+          new UpdateDescription(
+              List.of(),
+              BsonDocument.parse("{'a.0.b':1}"),
+              List.of(),
+              BsonDocument.parse("{'a.0.b':['a',0,'b']}")),
+          definition);
+    }
+
+    @Test
+    public void updateDescription_literalVectorWithClosedAncestor_appliesToIndex()
+        throws Exception {
+      for (String ancestor : List.of("{type:'string'}", "{type:'document',dynamic:false}")) {
+        var raw = DYNAMIC_DEFINITION.toBson();
+        raw.put(
+            "mappings", BsonDocument.parse("{dynamic:{typeSet:'v'},fields:{a:" + ancestor + "}}"));
+        raw.put(
+            "typeSets",
+            BsonDocument.parse(
+                    "{sets:[{name:'v',types:[{type:'vector',"
+                        + "similarity:'euclidean',numDimensions:2}]}]}")
+                .getArray("sets"));
+        var definition = SearchIndexDefinition.fromBson(raw);
+        assertAppliesToDefinition(
+            new UpdateDescription(
+                List.of(), BsonDocument.parse("{'a.b':BinData(9,'JwAAAIA/AAAAAA==')}")),
+            definition);
+        assertAppliesToDefinition(
+            new UpdateDescription(List.of("a.b"), new BsonDocument()), definition);
+      }
+    }
+
+    @Test
     public void testDynamicMatchingRemovedField() {
       var description = new UpdateDescription(List.of("a.bb"), new BsonDocument());
       assertAppliesToDefinition(description, DYNAMIC_DEFINITION);

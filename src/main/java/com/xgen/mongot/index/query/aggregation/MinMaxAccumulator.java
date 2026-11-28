@@ -55,8 +55,9 @@ final class MinMaxAccumulator extends Accumulator {
      * test, not closed here. Nulls sort below numbers, matching BSON total order rather than a
      * user-facing sort option.
      */
-    final boolean replaces(BsonValue candidate, BsonValue current) {
-      int comparison = SortUtil.mqlMixedCompare(candidate, current, NullEmptySortPosition.LOWEST);
+    final boolean replaces(BsonValue candidate, BsonValue current, boolean exactNumbers) {
+      int comparison =
+          SortUtil.mqlMixedCompare(candidate, current, NullEmptySortPosition.LOWEST, exactNumbers);
       return this == MIN ? comparison < 0 : comparison > 0;
     }
 
@@ -69,6 +70,7 @@ final class MinMaxAccumulator extends Accumulator {
 
   private final FieldPath path;
   private final Extremum extremum;
+  private final boolean exactNumbers;
   // Running extremum per bucket ord. An unset slot reads as empty, which is what distinguishes a
   // bucket that has seen no value from one whose extremum happens to be a falsy value.
   private final ObjectArray<BsonValue> extrema;
@@ -76,6 +78,8 @@ final class MinMaxAccumulator extends Accumulator {
   MinMaxAccumulator(String name, FieldPath path, Extremum extremum, AggregationContext context) {
     super(name, List.of(), context);
     this.path = path;
+    this.exactNumbers =
+        context.getFieldResolver().map(r -> r.usesExactNumericOrder(path)).orElse(false);
     this.extremum = extremum;
     this.extrema = new ObjectArray<>(8, context.getHeapAccountant()::add);
     declareMetric(Optional.of(path.toString()));
@@ -158,7 +162,7 @@ final class MinMaxAccumulator extends Accumulator {
 
   private void update(int bucketOrd, BsonValue candidate) {
     Optional<BsonValue> current = this.extrema.get(bucketOrd);
-    if (current.isEmpty() || this.extremum.replaces(candidate, current.get())) {
+    if (current.isEmpty() || this.extremum.replaces(candidate, current.get(), this.exactNumbers)) {
       this.extrema.set(bucketOrd, candidate);
     }
   }

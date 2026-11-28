@@ -392,6 +392,14 @@ public class ViewFieldDependenciesTest {
                         List.of(), new BsonDocument(), List.of(new TruncatedArray("tags", 1))))
                 .fullProcessingReason())
         .isEqualTo(ViewFullProcessingReason.REMOVED_OR_TRUNCATED_FIELDS);
+    var literal =
+        new UpdateDescription(
+            List.of(),
+            BsonDocument.parse("{'a.0.b':1}"),
+            List.of(),
+            BsonDocument.parse("{'a.0.b':['a.0.b']}"));
+    assertThat(deps.classifyViewUpdate(literal).fullProcessingReason())
+        .isEqualTo(ViewFullProcessingReason.AMBIGUOUS_UPDATE_PATH);
     assertThat(deps.classifyViewUpdate(updated("isPublished")).fullProcessingReason())
         .isEqualTo(ViewFullProcessingReason.TRIGGER_HIT);
     assertThat(deps.classifyViewUpdate(updated("tags")).fullProcessingReason())

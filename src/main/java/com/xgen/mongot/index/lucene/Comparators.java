@@ -3,6 +3,7 @@ package com.xgen.mongot.index.lucene;
 import static com.xgen.mongot.util.Check.checkState;
 
 import com.xgen.mongot.index.lucene.LuceneSearchBatchProducer.IterValue;
+import com.xgen.mongot.index.lucene.query.sort.LuceneSortFactory;
 import com.xgen.mongot.index.lucene.query.sort.mixed.SortUtil;
 import com.xgen.mongot.index.query.sort.NullEmptySortPosition;
 import java.util.Comparator;
@@ -42,11 +43,14 @@ public class Comparators {
 
     // Whether we should reverse the mqlMixedCompare() on the values for comparison.
     private final boolean[] reverseSort;
+    private final boolean[] exactNumbers;
 
     public CustomSortComparator(SortField[] sortFields) {
       this.reverseSort = new boolean[sortFields.length];
+      this.exactNumbers = new boolean[sortFields.length];
       for (int comparatorIndex = 0; comparatorIndex < sortFields.length; comparatorIndex++) {
         SortField sortField = sortFields[comparatorIndex];
+        this.exactNumbers[comparatorIndex] = LuceneSortFactory.usesExactNumericOrder(sortField);
         // Note: Lucene uses reverse=True for ascending sort on score, which is the opposite of
         // how Lucene treats every other sort field.
         this.reverseSort[comparatorIndex] =
@@ -73,9 +77,12 @@ public class Comparators {
         int result =
             this.reverseSort[i]
                 ? SortUtil.mqlMixedCompare(
-                    second.get(i), first.get(i), NullEmptySortPosition.LOWEST)
+                    second.get(i), first.get(i), NullEmptySortPosition.LOWEST, this.exactNumbers[i])
                 : SortUtil.mqlMixedCompare(
-                    first.get(i), second.get(i), NullEmptySortPosition.LOWEST);
+                    first.get(i),
+                    second.get(i),
+                    NullEmptySortPosition.LOWEST,
+                    this.exactNumbers[i]);
         if (result != 0) {
           return result;
         }

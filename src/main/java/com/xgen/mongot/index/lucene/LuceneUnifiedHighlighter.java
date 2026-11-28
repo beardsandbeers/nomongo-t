@@ -1,6 +1,7 @@
 package com.xgen.mongot.index.lucene;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableListMultimap;
 import com.xgen.mongot.index.SearchHighlight;
 import com.xgen.mongot.index.lucene.explain.explainers.HighlightFeatureExplainer;
 import com.xgen.mongot.index.lucene.explain.timing.ExplainTimings;
@@ -10,22 +11,22 @@ import com.xgen.mongot.index.path.string.StringFieldPath;
 import com.xgen.mongot.index.path.string.StringPath;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.highlights.Highlight;
-import com.xgen.mongot.util.CollectionUtils;
 import com.xgen.mongot.util.FieldPath;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.stream.Collectors;
-import java.util.stream.IntStream;
 import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.Term;
-import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TopDocs;
@@ -83,7 +84,7 @@ class LuceneUnifiedHighlighter {
             // keep weightMatches off to preserve default behavior we had before upgrade to Lucene 9
             .withWeightMatches(false);
     PublicUnifiedHighlighter luceneHighlighter =
-        new PublicUnifiedHighlighter(highlighterBuilder, highlight.storedLuceneFieldNameMap());
+        new PublicUnifiedHighlighter(highlighterBuilder, highlight);
 
     return new LuceneUnifiedHighlighter(luceneHighlighter, highlight, searchQuery, explainer);
   }
@@ -102,7 +103,11 @@ class LuceneUnifiedHighlighter {
   public void assertHighlightedTermsValid() throws InvalidQueryException {
     Set<Term> potentialHighlightTerms =
         PublicUnifiedHighlighter.extractTerms(this.searchQuery).stream()
-            .filter(term -> this.highlight.resolvedLuceneFieldNames().contains(term.field()))
+            .filter(
+                term ->
+                    this.highlight.resolvedLuceneFieldNames().stream()
+                        .map(FieldName::highlightSource)
+                        .anyMatch(term.field()::equals))
             .collect(Collectors.toUnmodifiableSet());
 
     for (Term term : potentialHighlightTerms) {
@@ -156,14 +161,37 @@ class LuceneUnifiedHighlighter {
       docSearchHighlights.add(new ArrayList<>());
     }
 
-    mergeSearchHighlightsArray(searchHighlightsArrayByFieldMap, docSearchHighlights);
+    // Several physical posting layouts may contribute passages to one public path.
+    var splitPaths =
+        searchHighlightsArrayByFieldMap.keySet().stream()
+            .filter(
+                name ->
+                    !FieldName.withoutStringLayout(FieldName.highlightSource(name))
+                        .equals(FieldName.highlightSource(name)))
+            .map(LuceneUnifiedHighlighter::fromLuceneStringOrAutocompleteFieldName)
+            .collect(Collectors.toSet());
+    mergeSearchHighlightsArray(
+        splitPaths.isEmpty()
+            ? searchHighlightsArrayByFieldMap
+            : new TreeMap<>(searchHighlightsArrayByFieldMap),
+        docSearchHighlights);
 
     // Lucene's UnifiedHighlighter returns a HashMap whose iteration order depends on field-name
     // hashes and the map's internal capacity (sized to the resolved field count). That order is
     // not a contract we want to expose, and it can shift between shard topologies and Lucene/JDK
     // versions. Sort each doc's highlights by path so callers (and tests) see a stable order.
     for (List<SearchHighlight> doc : docSearchHighlights) {
-      doc.sort(BY_PATH);
+      if (!splitPaths.isEmpty()) {
+        var counts = new HashMap<StringPath, Integer>();
+        doc.sort(
+            BY_PATH.thenComparingDouble(hit -> splitPaths.contains(hit.path()) ? -hit.score() : 0));
+        doc.removeIf(
+            hit ->
+                splitPaths.contains(hit.path())
+                    && counts.merge(hit.path(), 1, Integer::sum) > this.highlight.maxNumPassages());
+      } else {
+        doc.sort(BY_PATH);
+      }
     }
 
     return docSearchHighlights;
@@ -184,7 +212,8 @@ class LuceneUnifiedHighlighter {
   }
 
   @VisibleForTesting
-  static StringPath fromLuceneStringOrAutocompleteFieldName(String luceneFieldName) {
+  static StringPath fromLuceneStringOrAutocompleteFieldName(String name) {
+    String luceneFieldName = FieldName.highlightSource(name);
     if (FieldName.TypeField.STRING.isTypeOf(luceneFieldName)) {
       return new StringFieldPath(
           FieldPath.parse(FieldName.TypeField.STRING.stripPrefix(luceneFieldName)));
@@ -280,11 +309,12 @@ class LuceneUnifiedHighlighter {
     // Maps resolved user-specified Lucene field names to their corresponding stored field names.
     // Used during {@link #loadFieldValues} to determine which fields to load from disk.
     private final Map<String, String> storedLuceneFieldNameMap;
+    private final Set<String> fieldsWithPartialStorage;
 
-    private PublicUnifiedHighlighter(
-        UnifiedHighlighter.Builder builder, Map<String, String> storedLuceneFieldNameMap) {
+    private PublicUnifiedHighlighter(UnifiedHighlighter.Builder builder, Highlight highlight) {
       super(builder);
-      this.storedLuceneFieldNameMap = storedLuceneFieldNameMap;
+      this.storedLuceneFieldNameMap = highlight.storedLuceneFieldNameMap();
+      this.fieldsWithPartialStorage = highlight.fieldsWithPartialStorage();
     }
 
     @Override
@@ -299,7 +329,14 @@ class LuceneUnifiedHighlighter {
 
     @Override
     protected OffsetSource getOptimizedOffsetSource(UHComponents components) {
-      OffsetSource result = super.getOptimizedOffsetSource(components);
+      // Postings offsets include every indexed value. When a BSON alias opted out of storage,
+      // those offsets cannot address the shorter stored text of a document containing both.
+      OffsetSource optimized = super.getOptimizedOffsetSource(components);
+      OffsetSource result =
+          optimized != OffsetSource.NONE_NEEDED
+                  && this.fieldsWithPartialStorage.contains(components.field())
+              ? OffsetSource.ANALYSIS
+              : optimized;
       Explain.getQueryInfo()
           .flatMap(e -> e.getFeatureExplainer(HighlightFeatureExplainer.class))
           .ifPresent(h -> h.addOffsetSource(components.field(), result));
@@ -307,59 +344,130 @@ class LuceneUnifiedHighlighter {
     }
 
     /**
-     * Overrides the default Lucene behavior to load stored fields, which are mapped from the
-     * provided fields using {@code storedLuceneFieldNameMap}.
+     * A stored value can back several requested multi-fields. Deliver it to each in document order,
+     * including when another BSON spelling stores its value directly on the multi-field.
      */
     @Override
-    protected List<CharSequence[]> loadFieldValues(
-        String[] fields, DocIdSetIterator docIter, int cacheCharsThreshold) throws IOException {
-      // Allocate output arrays
-      int[] remap = new int[fields.length];
-      String[] storedFields =
-          computeStoredFieldsAndRemap(fields, this.storedLuceneFieldNameMap, remap);
+    protected LimitedStoredFieldVisitor newLimitedStoredFieldsVisitor(String[] fields) {
+      var logicalFields =
+          Arrays.stream(fields)
+              .map(FieldName::highlightSource)
+              .map(FieldName::withoutStringLayout)
+              .toList();
+      var splitFields = new HashMap<String, Integer>();
+      logicalFields.forEach(field -> splitFields.merge(field, 1, Integer::sum));
+      boolean[] projected = new boolean[fields.length];
+      for (int i = 0; i < fields.length; i++) {
+        projected[i] = !FieldName.highlightSource(fields[i]).equals(fields[i]);
+      }
+      if (splitFields.size() == fields.length
+          && Arrays.stream(fields)
+              .allMatch(
+                  field ->
+                      field.equals(this.storedLuceneFieldNameMap.get(field))
+                          && field.equals(FieldName.highlightSource(field)))) {
+        return super.newLimitedStoredFieldsVisitor(fields);
+      }
+      var targets = storedFieldTargets(fields, this.storedLuceneFieldNameMap);
+      var markers = ImmutableListMultimap.<String, Integer>builder();
+      for (int i = 0; i < fields.length; i++) {
+        if (projected[i]) {
+          markers.put(FieldName.highlightStorageMarker(fields[i]), i);
+        }
+      }
+      var markerTargets = markers.build();
+      return new LimitedStoredFieldVisitor(fields, '\0', getMaxLength()) {
+        private CharSequence[] documentValues = new CharSequence[0];
+        private final Map<String, Integer> examined = new HashMap<>();
+        private final boolean[] hasMarker = new boolean[fields.length];
+        private final boolean[] omittedMarker = new boolean[fields.length];
 
-      List<CharSequence[]> storedFieldValues =
-          super.loadFieldValues(storedFields, docIter, cacheCharsThreshold);
+        @Override
+        public Status needsField(FieldInfo info) {
+          // Lucene initializes a fresh value array before visiting each document.
+          if (this.values != this.documentValues) {
+            this.documentValues = this.values;
+            this.examined.clear();
+            Arrays.fill(this.hasMarker, false);
+          }
+          if (markerTargets.containsKey(info.name)) {
+            return Status.YES;
+          }
+          for (int index : targets.get(info.name)) {
+            var value = this.values[index];
+            if ((projected[index] || value == null || value.length() < this.maxLength)
+                && this.examined.getOrDefault(logicalFields.get(index), 0) < this.maxLength) {
+              return Status.YES;
+            }
+          }
+          return Status.NO;
+        }
 
-      return storedFieldValues.stream()
-          .map(
-              storedRow -> {
-                CharSequence[] aligned = new CharSequence[remap.length];
-                for (int i = 0; i < remap.length; i++) {
-                  aligned[i] = storedRow[remap[i]];
-                }
-                return aligned;
-              })
-          .collect(Collectors.toList());
+        @Override
+        public void stringField(FieldInfo info, String value) throws IOException {
+          for (int index : targets.get(info.name)) {
+            String logical = logicalFields.get(index);
+            this.currentField = index;
+            if (!projected[index] && splitFields.get(logical) == 1) {
+              super.stringField(info, value);
+            } else {
+              // Unmarked slots written before the fix retain their previous interpretation.
+              boolean omitted =
+                  this.hasMarker[index]
+                      ? this.omittedMarker[index]
+                      : projected[index] && value.isEmpty() && splitFields.get(logical) > 1;
+              this.hasMarker[index] = false;
+              append(index, value, omitted);
+            }
+          }
+        }
+
+        @Override
+        public void intField(FieldInfo info, int value) {
+          for (int index : markerTargets.get(info.name)) {
+            this.hasMarker[index] = true;
+            this.omittedMarker[index] = value == 0;
+          }
+        }
+
+        private void append(int index, String value, boolean omitted) {
+          String logical = logicalFields.get(index);
+          int used = this.examined.getOrDefault(logical, 0);
+          if (used >= this.maxLength) {
+            return;
+          }
+          int separator = !omitted && this.examined.containsKey(logical) ? 1 : 0;
+          int length = Math.min(value.length(), this.maxLength - used - separator);
+          // Keep physical separators for offsets. Only separators between eligible values
+          // consume the public character budget, even across different physical fields.
+          var previous = this.values[index];
+          this.values[index] =
+              previous == null
+                  ? value.substring(0, length)
+                  : (previous instanceof StringBuilder builder
+                          ? builder
+                          : new StringBuilder(previous))
+                      .append(this.valueSeparator)
+                      .append(value, 0, length);
+          if (!omitted) {
+            this.examined.put(logical, used + separator + length);
+          }
+        }
+      };
     }
 
-    /**
-     * Returns the sorted and deduplicated stored field names from a list of Lucene field names and
-     * fills remapOut[i] with the index into the storedFields array that corresponds to fields[i].
-     *
-     * @param fields the Lucene field names (may include multi-fields)
-     * @param remapOut an output array that will be filled with remap indices
-     * @return a sorted, deduplicated array of stored field names
-     */
-    @VisibleForTesting
-    static String[] computeStoredFieldsAndRemap(
-        String[] fields, Map<String, String> storedLuceneFieldNameMap, int[] remapOut) {
-      // Deduplicate and sort the base fields. This is needed because Lucene performs binary search
-      // on the field names to determine if the field values need to be fetched.
-      String[] storedFields =
-          storedLuceneFieldNameMap.values().stream().distinct().sorted().toArray(String[]::new);
-
-      // Map from stored field name to index in array.
-      Map<String, Integer> baseFieldIndex =
-          IntStream.range(0, storedFields.length)
-              .boxed()
-              .collect(CollectionUtils.toMapUnsafe(i -> storedFields[i], i -> i));
-
+    static ImmutableListMultimap<String, Integer> storedFieldTargets(
+        String[] fields, Map<String, String> storedNames) {
+      var targets = ImmutableListMultimap.<String, Integer>builder();
       for (int i = 0; i < fields.length; i++) {
-        remapOut[i] = baseFieldIndex.get(storedLuceneFieldNameMap.get(fields[i]));
+        String field = fields[i];
+        String stored = storedNames.get(field);
+        targets.put(stored, i);
+        if (!field.equals(stored)) {
+          targets.put(field, i);
+        }
       }
-
-      return storedFields;
+      return targets.build();
     }
   }
 }

@@ -35,6 +35,7 @@ class CompositeComparator extends FieldComparator<BsonValue> {
   final BsonValue[] values;
 
   final UserFieldSortOptions options;
+  final boolean exactNumbers;
 
   /** Value is 1 if selector is MIN, -1 if selector is MAX. */
   final int selectMultiplier;
@@ -62,6 +63,14 @@ class CompositeComparator extends FieldComparator<BsonValue> {
    */
   public static CompositeComparator create(
       MixedFieldComparator[] comparators, UserFieldSortOptions options, int numHits) {
+    return create(comparators, options, numHits, false);
+  }
+
+  static CompositeComparator create(
+      MixedFieldComparator[] comparators,
+      UserFieldSortOptions options,
+      int numHits,
+      boolean exactNumbers) {
     BsonValue[] values = new BsonValue[numHits];
     int selectMultiplier = options.selector() == SortSelector.MIN ? 1 : -1;
 
@@ -73,14 +82,16 @@ class CompositeComparator extends FieldComparator<BsonValue> {
                     * SortUtil.getBracketPriority(
                         c.getBsonType(), options.nullEmptySortPosition())));
 
-    return new CompositeComparator(options, values, selectMultiplier, comparators);
+    return new CompositeComparator(options, values, selectMultiplier, comparators, exactNumbers);
   }
 
   public CompositeComparator(
       UserFieldSortOptions options,
       BsonValue[] values,
       int selectMultiplier,
-      MixedFieldComparator[] comparators) {
+      MixedFieldComparator[] comparators,
+      boolean exactNumbers) {
+    this.exactNumbers = exactNumbers;
     this.options = options;
     this.sortOrder = options.order();
     this.values = values;
@@ -92,7 +103,7 @@ class CompositeComparator extends FieldComparator<BsonValue> {
   public int compare(int slot1, int slot2) {
     BsonValue left = this.values[slot1];
     BsonValue right = this.values[slot2];
-    return SortUtil.mqlMixedCompare(left, right, this.options.nullEmptySortPosition());
+    return compareValues(left, right);
   }
 
   @Override
@@ -111,7 +122,8 @@ class CompositeComparator extends FieldComparator<BsonValue> {
   @Override
   public int compareValues(BsonValue first, BsonValue second) {
     // Used for concurrent segment search
-    return SortUtil.mqlMixedCompare(first, second, this.options.nullEmptySortPosition());
+    return SortUtil.mqlMixedCompare(
+        first, second, this.options.nullEmptySortPosition(), this.exactNumbers);
   }
 
   @Override

@@ -22,7 +22,9 @@ import com.xgen.mongot.index.lucene.field.FieldValue;
 import com.xgen.mongot.index.lucene.util.AnalyzedText;
 import com.xgen.mongot.index.lucene.util.FieldTypeBuilder;
 import com.xgen.mongot.index.lucene.util.LuceneDoubleConversionUtils;
+import com.xgen.mongot.index.path.string.StringFieldPath;
 import com.xgen.mongot.index.path.string.StringMultiFieldPath;
+import com.xgen.mongot.index.path.string.StringPath;
 import com.xgen.mongot.util.FieldPath;
 import com.xgen.mongot.util.LoggableIdUtils;
 import com.xgen.mongot.util.bson.ByteUtils;
@@ -192,9 +194,9 @@ public class IndexableFieldFactory {
   }
 
   // Add path to metadata keeping track of the field names we have indexed for this lucene document.
-  static void addFieldNamesField(AbstractDocumentWrapper document, FieldPath path) {
+  static boolean addFieldNamesField(AbstractDocumentWrapper document, FieldPath path) {
     if (!document.getIndexCapabilities().supportsFieldExistsQuery()) {
-      return;
+      return false;
     }
 
     String pathString = path.toString();
@@ -207,7 +209,7 @@ public class IndexableFieldFactory {
           LuceneConfig.MAX_TERM_CHAR_LENGTH,
           pathString.substring(0, 20),
           lazy(() -> getLoggingId(document)));
-      return;
+      return false;
     }
 
     IndexableField indexableField =
@@ -217,6 +219,7 @@ public class IndexableFieldFactory {
             FIELD_NAME_FIELD_TYPE_NOT_STORED);
 
     document.put(indexableField);
+    return true;
   }
 
   static void addStringField(
@@ -224,51 +227,59 @@ public class IndexableFieldFactory {
       FieldPath fieldPath,
       String value,
       StringFieldDefinition fieldDefinition) {
-    String luceneFieldName =
-        FieldName.TypeField.STRING.getLuceneFieldName(fieldPath, document.getEmbeddedRoot());
-    addSingleStringField(
-        document,
-        luceneFieldName,
-        value,
-        fieldDefinition.indexOptions(),
-        fieldDefinition.storeFlag(),
-        fieldDefinition.norms());
+    var basePath = new StringFieldPath(fieldPath);
+    addSingleStringField(document, basePath, value, fieldDefinition, fieldDefinition.storeFlag());
 
     // handle multi fields
     for (Map.Entry<String, StringFieldDefinition> entry : fieldDefinition.multi().entrySet()) {
       String multiName = entry.getKey();
       StringFieldDefinition multiDefinition = entry.getValue();
 
-      // Don't store the multi field if the base field is already stored.
+      var multiPath = new StringMultiFieldPath(fieldPath, multiName);
+      boolean separateStorage =
+          document instanceof DocumentWrapper search
+              && search
+                  .getResolver()
+                  .needsSeparateMultiStorage(multiPath, document.getEmbeddedRoot());
       addSingleStringField(
           document,
-          FieldName.MultiField.getLuceneFieldName(
-              new StringMultiFieldPath(fieldPath, multiName), document.getEmbeddedRoot()),
+          multiPath,
           value,
-          multiDefinition.indexOptions(),
-          multiDefinition.storeFlag() && !fieldDefinition.storeFlag(),
-          multiDefinition.norms());
+          multiDefinition,
+          multiDefinition.storeFlag() && (separateStorage || !fieldDefinition.storeFlag()));
     }
+  }
+
+  private static String stringFieldName(
+      AbstractDocumentWrapper document, StringPath path, StringFieldDefinition definition) {
+    var ordinary = FieldName.getLuceneFieldNameForStringPath(path, document.getEmbeddedRoot());
+    if (document instanceof DocumentWrapper search
+        && search.getResolver().stringLayouts(path, document.getEmbeddedRoot()).size() > 1) {
+      return FieldName.stringLayoutField(ordinary, definition.layout().key());
+    }
+    return ordinary;
   }
 
   private static void addSingleStringField(
       AbstractDocumentWrapper document,
-      String luceneFieldName,
+      StringPath path,
       String value,
-      StringFieldDefinition.IndexOptions indexOptions,
-      boolean store,
-      StringFieldDefinition.NormsOptions norms) {
-
+      StringFieldDefinition definition,
+      boolean store) {
+    String physical = stringFieldName(document, path, definition);
     FieldType fieldType =
         new FieldTypeBuilder()
-            .withIndexOptions(indexOptions)
+            .withIndexOptions(definition.indexOptions())
             .tokenized(true)
             .stored(store)
-            .omitNorms(norms == StringFieldDefinition.NormsOptions.OMIT)
+            .omitNorms(definition.norms() == StringFieldDefinition.NormsOptions.OMIT)
             .build();
-
-    IndexableField indexableField = new Field(luceneFieldName, value, fieldType);
-    document.put(indexableField);
+    if (document instanceof DocumentWrapper search
+        && search.getResolver().needsHighlightProjection(path, document.getEmbeddedRoot())) {
+      StoredHighlightField.add(document, physical, value, fieldType, definition.storeFlag());
+    } else {
+      document.put(new Field(physical, value, fieldType));
+    }
   }
 
   static void addStringFacetField(AbstractDocumentWrapper document, FieldPath path, String value) {
@@ -358,7 +369,19 @@ public class IndexableFieldFactory {
 
     String luceneFieldPath =
         FieldName.TypeField.TOKEN.getLuceneFieldName(path, document.getEmbeddedRoot());
-    addTokenFieldWithAnalyzer(document, luceneFieldPath, truncatedValue);
+    Analyzer indexAnalyzer = document.getIndexAnalyzer().orElseThrow();
+    var token =
+        new BytesRef(
+            AnalyzedText.applyTokenFieldTypeNormalizer(
+                luceneFieldPath, indexAnalyzer, truncatedValue));
+    addSortableStringField(document, luceneFieldPath, token);
+    if (document instanceof DocumentWrapper search
+        && search.getResolver().hasFacetAliasColumns()
+        && document.getEmbeddedRoot().isEmpty()
+        && fieldDefinition.stringFacetFieldDefinition().isEmpty()
+        && search.getResolver().needsTokenFacetAliasColumn(path)) {
+      document.put(new SortedSetDocValuesField(FieldName.facetAliasColumn(luceneFieldPath), token));
+    }
   }
 
   private static void addSortableStringField(
@@ -367,15 +390,6 @@ public class IndexableFieldFactory {
 
     // Add to the postings list to take advantage of pruning (LUCENE-10633).
     document.put(new StringField(luceneFieldName, value, Field.Store.NO));
-  }
-
-  private static void addTokenFieldWithAnalyzer(
-      AbstractDocumentWrapper document, String luceneFieldName, String value) throws IOException {
-    Analyzer indexAnalyzer = document.getIndexAnalyzer().orElseThrow();
-    BytesRef analyzedValue =
-        new BytesRef(
-            AnalyzedText.applyTokenFieldTypeNormalizer(luceneFieldName, indexAnalyzer, value));
-    addSortableStringField(document, luceneFieldName, analyzedValue);
   }
 
   static void addTokenField(
@@ -410,8 +424,13 @@ public class IndexableFieldFactory {
   }
 
   static void addDateFacetField(AbstractDocumentWrapper document, FieldPath path, long value) {
-    addDateSingleField(
-        document, FieldName.TypeField.DATE_FACET.getLuceneFieldName(path, Optional.empty()), value);
+    String name = FieldName.TypeField.DATE_FACET.getLuceneFieldName(path, Optional.empty());
+    addDateSingleField(document, name, value);
+    if (document instanceof DocumentWrapper search
+        && search.getResolver().hasFacetAliasColumns()
+        && search.getResolver().needsLegacyDateFacetAliasColumn(path)) {
+      document.put(new SortedNumericDocValuesField(FieldName.facetAliasColumn(name), value));
+    }
   }
 
   private static void addDateSingleField(
@@ -506,16 +525,63 @@ public class IndexableFieldFactory {
       FieldPath field,
       Vector vector,
       VectorFieldSpecification specification) {
+    addKnnVectorField(document, field, vector, specification, false, Optional.empty());
+  }
+
+  static void addBsonVectorField(
+      AbstractDocumentWrapper document,
+      FieldPath field,
+      Vector vector,
+      VectorFieldSpecification specification,
+      boolean dimensionInFieldName) {
+    // Intrinsically invalid input cannot reserve a dotted path shared with another BSON key.
+    int dimensions = vector.numDimensions();
+    if (dimensions != specification.numDimensions()
+        || vector.getVectorType() == Vector.VectorType.FLOAT16
+        || (specification.similarity() == VectorSimilarity.COSINE && vector.isZeroVector())
+        || dimensions < 1
+        || dimensions > VectorFieldSpecification.MAX_DIMENSIONS
+        || !VectorFieldSpecification.validQuantizationDimensions(
+            dimensions, specification.quantization())) {
+      return;
+    }
+    Optional<String> sourcePath =
+        field.toString().contains(".")
+            ? Optional.of(String.join("\0", field.getSegments()))
+            : Optional.empty();
+    addKnnVectorField(document, field, vector, specification, dimensionInFieldName, sourcePath);
+  }
+
+  private static void addKnnVectorField(
+      AbstractDocumentWrapper document,
+      FieldPath field,
+      Vector vector,
+      VectorFieldSpecification specification,
+      boolean dimensionInFieldName,
+      Optional<String> sourcePath) {
     // This is the field name we use to check for duplicate vectors and invalid vectors. The
     // embeddedRoot is set to be empty when we are retrieving the field name for this purpose.
+    // An inferred path can receive different lengths from distinct BSON spellings in the same
+    // document. Keep the first valid candidate of each length until the partition writer selects
+    // the committed length under the discovery lock.
     String checkFieldName =
-        FieldName.TypeField.KNN_VECTOR.getLuceneFieldName(field, Optional.empty());
+        dimensionInFieldName
+            ? FieldName.TypeField.KNN_VECTOR.getInferredVectorFieldName(
+                field, specification.numDimensions())
+            : FieldName.TypeField.KNN_VECTOR.getLuceneFieldName(field, Optional.empty());
 
-    // Skip vectors of invalid size to not fail indexing.
-    // Note: we need to do duplicate and validity check before the dimension check and similarity
-    // method check since we do not want to index any following vectors if any of the previous
-    // vectors were either already indexed or shown as invalid for indexing.
-    if (!document.canIndexVectorField(checkFieldName)) {
+    // Distinct BSON spellings can share one Lucene field. A successful vector claims that
+    // field, but an invalid value suppresses further candidates only from its own spelling.
+    String rejectionKey =
+        field.toString().contains(".")
+                && document instanceof DocumentWrapper search
+                && (search.resolver.hasTypeSetVectorFields()
+                    || search.resolver.indexDefinition.hasStaticBsonVectorOnlyFields())
+            ? checkFieldName
+                + "\0"
+                + sourcePath.orElseGet(() -> String.join("\0", field.getSegments()))
+            : checkFieldName;
+    if (!document.canIndexVectorField(checkFieldName, rejectionKey)) {
       FLOGGER.atWarning().atMostEvery(1, TimeUnit.HOURS).log(
           "nested embeddings are already indexed or invalid: "
               + "only first valid vector field with lucene field name %s is indexed. _id=%s",
@@ -531,7 +597,7 @@ public class IndexableFieldFactory {
       FLOGGER.atWarning().atMostEvery(1, TimeUnit.HOURS).log(
           "Vector dimension mismatch: expected %d, got %d. Skipping. _id=%s",
           dimensions, vector.numDimensions(), lazy(() -> getLoggingId(document)));
-      document.markVectorFieldInvalid(checkFieldName);
+      document.markVectorFieldInvalid(rejectionKey);
       return;
     }
 
@@ -539,7 +605,7 @@ public class IndexableFieldFactory {
       FLOGGER.atWarning().atMostEvery(1, TimeUnit.HOURS).log(
           "Cosine similarity does not support zero vectors. Skipping. _id=%s",
           lazy(() -> getLoggingId(document)));
-      document.markVectorFieldInvalid(checkFieldName);
+      document.markVectorFieldInvalid(rejectionKey);
       return;
     }
 
@@ -548,20 +614,25 @@ public class IndexableFieldFactory {
       FLOGGER.atWarning().atMostEvery(1, TimeUnit.HOURS).log(
           "float16 vectors are not supported by the Lucene engine, skipping. _id=%s",
           lazy(() -> getLoggingId(document)));
-      document.markVectorFieldInvalid(checkFieldName);
+      document.markVectorFieldInvalid(rejectionKey);
       return;
     }
 
     VectorSimilarityFunction similarityFunction = similarity.getLuceneSimilarityFunction();
+    var type = VectorTypeFieldResolver.resolveTypeField(quantization, vector.getVectorType());
     String vectorFieldName =
-        VectorTypeFieldResolver.resolveTypeField(quantization, vector.getVectorType())
-            .getLuceneFieldName(field, document.getEmbeddedRoot());
+        dimensionInFieldName
+            ? type.getInferredVectorFieldName(field, dimensions)
+            : type.getLuceneFieldName(field, document.getEmbeddedRoot());
     try {
       switch (vector.getVectorType()) {
         case FLOAT -> {
           document.addVectorField(
               new KnnFloatVectorField(
-                  vectorFieldName, vector.asFloatVector().getFloatVector(), similarityFunction),
+                  vectorFieldName,
+                  vector.asFloatVector().getFloatVector(),
+                  similarityFunction,
+                  sourcePath),
               checkFieldName);
         }
         // float16 is guarded out above (vectorlite-only); unreachable here.
@@ -586,7 +657,10 @@ public class IndexableFieldFactory {
           }
           document.addVectorField(
               new KnnByteVectorField(
-                  vectorFieldName, vector.asByteVector().getByteVector(), similarityFunction),
+                  vectorFieldName,
+                  vector.asByteVector().getByteVector(),
+                  similarityFunction,
+                  sourcePath),
               checkFieldName);
         }
         case BIT -> {
@@ -605,7 +679,10 @@ public class IndexableFieldFactory {
           }
           document.addVectorField(
               new KnnByteVectorField(
-                  vectorFieldName, vector.asBitVector().getBitVector(), similarityFunction),
+                  vectorFieldName,
+                  vector.asBitVector().getBitVector(),
+                  similarityFunction,
+                  sourcePath),
               checkFieldName);
         }
       }
@@ -713,10 +790,8 @@ public class IndexableFieldFactory {
       FieldPath path,
       long value,
       NumericFieldOptions.Representation representation) {
-    addNumericFacetField(
-        document,
-        numberFacetFieldName(representation, path, Optional.empty()),
-        numericIndexedValue(representation, value));
+    addLegacyNumericFacetValue(
+        document, path, representation, numericIndexedValue(representation, value));
   }
 
   static void addFloatingPointNumericFacetField(
@@ -724,10 +799,22 @@ public class IndexableFieldFactory {
       FieldPath path,
       double value,
       NumericFieldOptions.Representation representation) {
-    addNumericFacetField(
-        document,
-        numberFacetFieldName(representation, path, Optional.empty()),
-        numericIndexedValue(representation, value));
+    addLegacyNumericFacetValue(
+        document, path, representation, numericIndexedValue(representation, value));
+  }
+
+  private static void addLegacyNumericFacetValue(
+      AbstractDocumentWrapper document,
+      FieldPath path,
+      NumericFieldOptions.Representation representation,
+      long value) {
+    var name = numberFacetFieldName(representation, path, Optional.empty());
+    addNumericFacetField(document, name, value);
+    if (document instanceof DocumentWrapper search
+        && search.getResolver().hasFacetAliasColumns()
+        && search.getResolver().needsLegacyNumberFacetAliasColumn(path, representation)) {
+      document.put(new SortedNumericDocValuesField(FieldName.facetAliasColumn(name), value));
+    }
   }
 
   static void addIntegralValueToSortBetaNumericField(
@@ -748,22 +835,28 @@ public class IndexableFieldFactory {
       AbstractDocumentWrapper document,
       FieldPath path,
       long value,
-      NumericFieldOptions.Representation representation) {
+      NumericFieldOptions.Representation representation,
+      boolean facetAlias) {
     String fieldName = sortableNumberFieldName(representation, path, document.getEmbeddedRoot());
-    document.put(
-        new LongField(
-            fieldName, sortableNumericIndexedValue(representation, value), Field.Store.NO));
+    long encoded = sortableNumericIndexedValue(representation, value);
+    document.put(new LongField(fieldName, encoded, Field.Store.NO));
+    if (facetAlias) {
+      document.put(new SortedNumericDocValuesField(FieldName.facetAliasColumn(fieldName), encoded));
+    }
   }
 
   static void addFloatingPointValueToSortableNumericField(
       AbstractDocumentWrapper document,
       FieldPath path,
       double value,
-      NumericFieldOptions.Representation representation) {
+      NumericFieldOptions.Representation representation,
+      boolean facetAlias) {
     String fieldName = sortableNumberFieldName(representation, path, document.getEmbeddedRoot());
-    document.put(
-        new LongField(
-            fieldName, sortableNumericIndexedValue(representation, value), Field.Store.NO));
+    long encoded = sortableNumericIndexedValue(representation, value);
+    document.put(new LongField(fieldName, encoded, Field.Store.NO));
+    if (facetAlias) {
+      document.put(new SortedNumericDocValuesField(FieldName.facetAliasColumn(fieldName), encoded));
+    }
   }
 
   private static void addNumericSingleField(

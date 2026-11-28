@@ -1,7 +1,7 @@
 package com.xgen.mongot.index.lucene.query.sort.mixed;
 
+import com.xgen.mongot.index.lucene.query.pushdown.MqlComparator;
 import com.xgen.mongot.index.query.sort.NullEmptySortPosition;
-import java.util.Arrays;
 import java.util.Comparator;
 import org.bson.BsonBinary;
 import org.bson.BsonType;
@@ -32,6 +32,14 @@ public final class SortUtil {
    */
   public static int mqlMixedCompare(
       BsonValue first, BsonValue second, NullEmptySortPosition nullEmptySortPosition) {
+    return mqlMixedCompare(first, second, nullEmptySortPosition, false);
+  }
+
+  public static int mqlMixedCompare(
+      BsonValue first,
+      BsonValue second,
+      NullEmptySortPosition nullEmptySortPosition,
+      boolean exactNumbers) {
     // Check if values fall into different type brackets
     BsonType firstType = first.getBsonType();
     BsonType secondType = second.getBsonType();
@@ -44,7 +52,7 @@ public final class SortUtil {
     }
 
     // From here on, everything has same bracket but possibly different types
-    return compareWithinBracketUnsafe(first, second);
+    return compareWithinBracketUnsafe(first, second, exactNumbers);
   }
 
   /**
@@ -88,6 +96,13 @@ public final class SortUtil {
    * <p>For example, this method can compare BsonInt64 to BsonDouble but not to BsonString.
    */
   public static int compareWithinBracketUnsafe(BsonValue left, BsonValue right) {
+    return compareWithinBracketUnsafe(left, right, false);
+  }
+
+  static int compareWithinBracketUnsafe(BsonValue left, BsonValue right, boolean exactNumbers) {
+    if (exactNumbers && left.isNumber()) {
+      return MqlComparator.compare(left.asNumber(), right.asNumber());
+    }
     return switch (left.getBsonType()) {
       case NULL, UNDEFINED, MIN_KEY, MAX_KEY, END_OF_DOCUMENT ->
           // If values have same bracket and one is a singleton type, they must be equal
@@ -132,23 +147,7 @@ public final class SortUtil {
    * https://tinyurl.com/mr2zmtkv.
    */
   public static int compare(BsonBinary left, BsonBinary right) {
-    byte[] leftData = left.getData();
-    byte[] rightData = right.getData();
-
-    // Compare by length of data
-    int lengthCompare = Integer.compare(leftData.length, rightData.length);
-    if (lengthCompare != 0) {
-      return lengthCompare;
-    }
-
-    // Compare by binary subtype
-    int subTypeCompare = Byte.compareUnsigned(left.getType(), right.getType());
-    if (subTypeCompare != 0) {
-      return subTypeCompare;
-    }
-
-    // Compare the data byte by byte
-    return Arrays.compareUnsigned(leftData, rightData);
+    return MqlComparator.compare(left, right);
   }
 
   /** Similar to {@link Double#compare(double, double)} but orders NaNs first rather than last. */

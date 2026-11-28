@@ -86,7 +86,11 @@ public class LuceneVectorIndexFieldValueHandler implements FieldValueHandler {
         NumericFieldOptions.Representation.DOUBLE,
         true);
     IndexableFieldFactory.addFloatingPointValueToSortableNumericField(
-        this.documentWrapper, this.path, supplier.get(), NumericFieldOptions.Representation.INT64);
+        this.documentWrapper,
+        this.path,
+        supplier.get(),
+        NumericFieldOptions.Representation.INT64,
+        false);
   }
 
   @Override
@@ -110,7 +114,11 @@ public class LuceneVectorIndexFieldValueHandler implements FieldValueHandler {
         NumericFieldOptions.Representation.INT64,
         true);
     IndexableFieldFactory.addIntegralValueToSortableNumericField(
-        this.documentWrapper, this.path, supplier.get(), NumericFieldOptions.Representation.INT64);
+        this.documentWrapper,
+        this.path,
+        supplier.get(),
+        NumericFieldOptions.Representation.INT64,
+        false);
   }
 
   @Override

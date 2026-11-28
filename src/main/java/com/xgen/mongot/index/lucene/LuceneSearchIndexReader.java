@@ -35,6 +35,7 @@ import com.xgen.mongot.index.lucene.field.FieldName;
 import com.xgen.mongot.index.lucene.field.FieldValue;
 import com.xgen.mongot.index.lucene.quantization.BinaryQuantizedVectorRescorer;
 import com.xgen.mongot.index.lucene.query.LuceneSearchQueryFactoryDistributor;
+import com.xgen.mongot.index.lucene.query.MoreLikeThisQueryFactory.TermSelection;
 import com.xgen.mongot.index.lucene.query.pushdown.project.ProjectFactory;
 import com.xgen.mongot.index.lucene.query.pushdown.project.ProjectSpec;
 import com.xgen.mongot.index.lucene.query.sort.IndexSortUtils;
@@ -67,7 +68,6 @@ import com.xgen.mongot.index.query.sort.SequenceToken;
 import com.xgen.mongot.index.query.sort.SortSpec;
 import com.xgen.mongot.index.query.sort.UserFieldSortOptions;
 import com.xgen.mongot.index.synonym.SynonymRegistry;
-import com.xgen.mongot.index.version.IndexFormatVersion;
 import com.xgen.mongot.util.Check;
 import com.xgen.mongot.util.CheckedStream;
 import com.xgen.mongot.util.FieldPath;
@@ -239,8 +239,7 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
 
   static LuceneSearchIndexReader create(
       LuceneSearcherManager searcherManager,
-      SearchIndexDefinition indexDefinition,
-      IndexFormatVersion indexFormatVersion,
+      SearchFieldDefinitionResolver fieldDefinitionResolver,
       AnalyzerRegistry analyzerRegistry,
       SynonymRegistry synonymRegistry,
       Analyzer indexAnalyzer,
@@ -252,24 +251,21 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
       int indexPartitionId,
       FeatureFlags featureFlags,
       DynamicFeatureFlagRegistry dynamicFeatureFlagRegistry) {
+    var indexDefinition = fieldDefinitionResolver.indexDefinition;
     LuceneSearchQueryFactoryDistributor queryFactory =
         LuceneSearchQueryFactoryDistributor.create(
-            indexDefinition,
-            indexFormatVersion,
+            fieldDefinitionResolver,
             analyzerRegistry,
             synonymRegistry,
             queryingMetricsUpdater,
             enableTextOperatorNewSynonymsSyntax,
             featureFlags,
             dynamicFeatureFlagRegistry);
-    SearchFieldDefinitionResolver fieldDefinitionResolver =
-        indexDefinition.createFieldDefinitionResolver(indexFormatVersion);
 
     LuceneHighlighterContext highlighterContext =
         new LuceneHighlighterContext(fieldDefinitionResolver, indexAnalyzer);
     LuceneFacetContext facetContext =
-        new LuceneFacetContext(
-            fieldDefinitionResolver, indexDefinition.getIndexCapabilities(indexFormatVersion));
+        new LuceneFacetContext(fieldDefinitionResolver, fieldDefinitionResolver.indexCapabilities);
     return create(
         queryFactory,
         searcherManager,
@@ -377,7 +373,7 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
     }
   }
 
-  private final class PinnedQuerySnapshot implements QuerySnapshot {
+  final class PinnedQuerySnapshot implements QuerySnapshot {
     private final LuceneIndexSearcherReference reference;
     private boolean transferred;
     private boolean closed;
@@ -392,6 +388,15 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
                 this.cancellationCheck.run();
                 return false;
               });
+    }
+
+    org.apache.lucene.index.IndexReader indexReader() {
+      checkState(!this.closed && !this.transferred, "Query snapshot is no longer available");
+      return this.reference.getIndexSearcher().getIndexReader();
+    }
+
+    void setTermSelection(Optional<TermSelection> selection) {
+      this.reference.setTermSelection(selection);
     }
 
     @Override
@@ -450,7 +455,8 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
               operator,
               searcher.getIndexReader(),
               Optional.empty(),
-              QueryOptimizationFlags.DEFAULT_OPTIONS);
+              QueryOptimizationFlags.DEFAULT_OPTIONS,
+              this.reference.getTermSelection());
       var rootFilter =
           factory.createQuery(
               AllDocumentsOperator.INSTANCE,
@@ -490,13 +496,7 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
       }
       var searcher = joinSearcher(checkWork);
       var query = foreignJoinPredicate(operator, searcher);
-      FieldName.TypeField typeField =
-          switch (type) {
-            case TOKEN -> FieldName.TypeField.TOKEN;
-            case OBJECT_ID -> FieldName.TypeField.OBJECT_ID;
-            case INT64 -> FieldName.TypeField.NUMBER_INT64_V2;
-          };
-      String field = typeField.getLuceneFieldName(path, Optional.empty());
+      String field = LuceneSearchIndexReader.this.queryFactory.joinColumn(path, type);
       // Collect sequentially: DocValues iterators and the bounded key collector are
       // execution-local.
       if (type == JoinField.Type.INT64) {
@@ -697,12 +697,14 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
                     operator,
                     indexSearcher.getIndexReader(),
                     searchQuery.returnScope(),
-                    queryOptimizationFlags)
+                    queryOptimizationFlags,
+                    searcherReference.getTermSelection())
                 : this.queryFactory.createQuery(
                     operator,
                     indexSearcher.getIndexReader(),
                     searchQuery.returnScope(),
-                    queryOptimizationFlags);
+                    queryOptimizationFlags,
+                    searcherReference.getTermSelection());
 
         Optional<LuceneUnifiedHighlighter> unifiedHighlighter =
             this.highlighterContext.getHighlighterIfPresent(
@@ -820,12 +822,14 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
                 operator,
                 indexSearcher.getIndexReader(),
                 query.returnScope(),
-                queryOptimizationFlags)
+                queryOptimizationFlags,
+                searcherReference.getTermSelection())
             : this.queryFactory.createQuery(
                 operator,
                 indexSearcher.getIndexReader(),
                 query.returnScope(),
-                queryOptimizationFlags);
+                queryOptimizationFlags,
+                searcherReference.getTermSelection());
     Optional<LuceneUnifiedHighlighter> unifiedHighlighter =
         this.highlighterContext.getHighlighterIfPresent(
             indexSearcher,
@@ -924,8 +928,11 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
         throw ReaderClosedException.create("getFieldInfos");
       }
       try (var searcherReference = createSearcherReference(false)) {
+        var fields =
+            FieldInfos.getMergedFieldInfos(searcherReference.getIndexSearcher().getIndexReader());
         return List.of(
-            FieldInfos.getMergedFieldInfos(searcherReference.getIndexSearcher().getIndexReader()));
+            LuceneIndexMappingExporter.publishedFields(
+                fields, this.facetContext.getFieldDefinitionResolver()));
       }
     }
   }
@@ -1224,7 +1231,8 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
                   operator.get(),
                   searcherReference.getIndexSearcher().getIndexReader(),
                   returnScope,
-                  queryOptimizationFlags)
+                  queryOptimizationFlags,
+                  searcherReference.getTermSelection())
               : new MatchAllDocsQuery();
       facetToFacetQueries.put(facet, facetQuery);
     }
@@ -1305,7 +1313,8 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
                               entry.getValue().get(),
                               searcherReference.getIndexSearcher().getIndexReader(),
                               returnScope,
-                              queryOptimizationFlags));
+                              queryOptimizationFlags,
+                              searcherReference.getTermSelection()));
     } else {
       throw new IllegalStateException("facetCollector.drillSidewaysInfo() is not present.");
     }
@@ -1316,7 +1325,8 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
                 facetCollector.drillSidewaysInfo().get().preFilter().get(),
                 searcherReference.getIndexSearcher().getIndexReader(),
                 returnScope,
-                queryOptimizationFlags)
+                queryOptimizationFlags,
+                searcherReference.getTermSelection())
             : new MatchAllDocsQuery();
 
     var luceneDrillSideways =
@@ -1699,7 +1709,8 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
                   operator.get(),
                   searcherReference.getIndexSearcher().getIndexReader(),
                   returnScope,
-                  queryOptimizationFlags)
+                  queryOptimizationFlags,
+                  searcherReference.getTermSelection())
               : new MatchAllDocsQuery();
       facetQueries.put(key, facetQuery);
     }
@@ -1781,7 +1792,8 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
                               entry.getValue().get(),
                               searcherReference.getIndexSearcher().getIndexReader(),
                               returnScope,
-                              queryOptimizationFlags));
+                              queryOptimizationFlags,
+                              searcherReference.getTermSelection()));
     } else {
       throw new IllegalStateException("facetCollector.drillSidewaysInfo() is not present.");
     }
@@ -1792,7 +1804,8 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
                 facetCollector.drillSidewaysInfo().get().preFilter().get(),
                 searcherReference.getIndexSearcher().getIndexReader(),
                 returnScope,
-                queryOptimizationFlags)
+                queryOptimizationFlags,
+                searcherReference.getTermSelection())
             : new MatchAllDocsQuery();
 
     var luceneDrillSideways =
@@ -2042,7 +2055,7 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
     return luceneQuery;
   }
 
-  private static Operator getOperator(SearchQuery query) {
+  static Operator getOperator(SearchQuery query) {
     return switch (query) {
       case OperatorQuery operatorQuery -> operatorQuery.operator();
       case CollectorQuery collectorQuery -> getCollectorOperator(collectorQuery.collector());

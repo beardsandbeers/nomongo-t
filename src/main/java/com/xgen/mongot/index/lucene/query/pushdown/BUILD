@@ -10,7 +10,6 @@ java_library(
     ],
     visibility = ["//visibility:public"],
     deps = [
-        "//src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed",
         "@maven//:org_mongodb_bson",
     ],
 )

@@ -1,7 +1,5 @@
 package com.xgen.mongot.index.lucene.query;
 
-import static com.xgen.mongot.index.lucene.field.FieldName.getLuceneFieldNameForStringPath;
-
 import com.xgen.mongot.index.lucene.query.context.SearchQueryFactoryContext;
 import com.xgen.mongot.index.lucene.query.util.BooleanComposer;
 import com.xgen.mongot.index.query.InvalidQueryException;
@@ -40,7 +38,14 @@ class TermQueryFactory {
     try {
       return BooleanComposer.StreamUtils.from(
               StringPathQuery.resolvedProduct(operator.paths(), operator.query()))
-          .mapChecked(getQueryBuilder(operator, singleQueryContext), BooleanClause.Occur.SHOULD);
+          .mapChecked(
+              pq ->
+                  pq.acrossFields(
+                      this.queryFactoryContext,
+                      singleQueryContext.getEmbeddedRoot(),
+                      false,
+                      getQueryBuilder(operator, singleQueryContext)),
+              BooleanClause.Occur.SHOULD);
     } catch (IllegalArgumentException e) {
       var backslashMisuse =
           Optional.ofNullable(e.getMessage())
@@ -89,8 +94,7 @@ class TermQueryFactory {
 
   Term normalizedTerm(StringPathQuery pq, SingleQueryContext singleQueryContext)
       throws InvalidQueryException {
-    String field =
-        getLuceneFieldNameForStringPath(pq.getPath(), singleQueryContext.getEmbeddedRoot());
+    String field = pq.fieldName(singleQueryContext.getEmbeddedRoot());
     BytesRef normalized =
         this.queryFactoryContext
             .getAnalyzer(pq.getPath(), singleQueryContext.getEmbeddedRoot())

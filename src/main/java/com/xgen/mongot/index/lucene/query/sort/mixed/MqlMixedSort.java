@@ -26,24 +26,36 @@ public class MqlMixedSort extends SortField {
   private final FieldPath field;
   private final Optional<FieldPath> embeddedRoot;
   private final Optional<ScopeFilters> scope;
+  private final boolean exactNumbers;
 
   public MqlMixedSort(MongotSortField sortField, Optional<FieldPath> embeddedRoot) {
-    this(sortField, embeddedRoot, Optional.empty());
+    this(sortField, embeddedRoot, Optional.empty(), false);
   }
 
   private MqlMixedSort(
-      MongotSortField sortField, Optional<FieldPath> embeddedRoot, Optional<ScopeFilters> scope) {
+      MongotSortField sortField,
+      Optional<FieldPath> embeddedRoot,
+      Optional<ScopeFilters> scope,
+      boolean exactNumbers) {
     super(
         sortField.field().toString(),
-        scope.isPresent()
-            ? new ScopedComparatorSource(
-                new Scope(sortField, embeddedRoot.orElseThrow(), scope.orElseThrow()))
+        (scope.isPresent() || exactNumbers)
+            ? new ScopedComparatorSource(new Scope(sortField, embeddedRoot, scope, exactNumbers))
             : null,
         sortField.options().order().isReverse());
     this.options = sortField.options();
     this.field = sortField.field();
     this.embeddedRoot = embeddedRoot;
     this.scope = scope;
+    this.exactNumbers = exactNumbers;
+  }
+
+  public static MqlMixedSort exactNumeric(MongotSortField field, Optional<FieldPath> embeddedRoot) {
+    return new MqlMixedSort(field, embeddedRoot, Optional.empty(), true);
+  }
+
+  public boolean usesExactNumericOrder() {
+    return this.exactNumbers;
   }
 
   /**
@@ -54,23 +66,35 @@ public class MqlMixedSort extends SortField {
    */
   public static MqlMixedSort scoped(
       MongotSortField sortField, FieldPath embeddedPath, ScopeFilters scope) {
-    return new MqlMixedSort(sortField, Optional.of(embeddedPath), Optional.of(scope));
+    return scoped(sortField, embeddedPath, scope, false);
+  }
+
+  public static MqlMixedSort scoped(
+      MongotSortField sortField, FieldPath embeddedPath, ScopeFilters scope, boolean exactNumbers) {
+    return new MqlMixedSort(sortField, Optional.of(embeddedPath), Optional.of(scope), exactNumbers);
   }
 
   @Override
   public FieldComparator<BsonValue> getComparator(int numHits, Pruning unused) {
     return CompositeComparator.create(
-        createMixedFieldComparators(), (UserFieldSortOptions) this.options, numHits);
+        createMixedFieldComparators(),
+        (UserFieldSortOptions) this.options,
+        numHits,
+        this.exactNumbers);
   }
 
   @Override
   public @Nullable IndexSorter getIndexSorter() {
-    return this.scope.isPresent()
+    return this.scope.isPresent() || this.exactNumbers
         ? null
         : new MqlMixedIndexSorter(this, (UserFieldSortOptions) this.options);
   }
 
-  private record Scope(MongotSortField field, FieldPath path, ScopeFilters filters) {}
+  private record Scope(
+      MongotSortField field,
+      Optional<FieldPath> path,
+      Optional<ScopeFilters> filters,
+      boolean exactNumbers) {}
 
   /** Gives scoped sorts a distinct identity even against a plain, deserialized SortField. */
   private static final class ScopedComparatorSource extends FieldComparatorSource {
@@ -83,7 +107,11 @@ public class MqlMixedSort extends SortField {
     @Override
     public FieldComparator<BsonValue> newComparator(
         String field, int numHits, Pruning pruning, boolean reversed) {
-      return MqlMixedSort.scoped(this.scope.field(), this.scope.path(), this.scope.filters())
+      return new MqlMixedSort(
+              this.scope.field(),
+              this.scope.path(),
+              this.scope.filters(),
+              this.scope.exactNumbers())
           .getComparator(numHits, pruning);
     }
 

@@ -21,8 +21,10 @@ import com.xgen.mongot.index.lucene.explain.timing.ExplainTimings;
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.index.lucene.explain.tracing.ExplainQueryState;
 import com.xgen.mongot.index.lucene.field.FieldName;
+import com.xgen.mongot.index.lucene.query.pushdown.MqlComparator;
 import com.xgen.mongot.index.lucene.query.pushdown.project.ProjectFactory;
 import com.xgen.mongot.index.lucene.query.pushdown.project.ProjectStage;
+import com.xgen.mongot.index.lucene.query.sort.LuceneSortFactory;
 import com.xgen.mongot.index.lucene.query.util.MetaIdRetriever;
 import com.xgen.mongot.index.query.sort.SequenceToken;
 import com.xgen.mongot.trace.Tracing;
@@ -310,7 +312,8 @@ class LuceneSearchBatchProducer implements BatchProducer {
         }
 
         if (currentBatchLastValue.isPresent() && !tieDetected) {
-          tieDetected = detectTies(currentValue, currentBatchLastValue.get());
+          tieDetected =
+              detectTies(currentValue, currentBatchLastValue.get(), iter.exactNumericPositions);
         }
         currentBatchLastValue = Optional.of(currentValue);
 
@@ -413,7 +416,8 @@ class LuceneSearchBatchProducer implements BatchProducer {
     return comparator.compare(previousBatchEndVal, currentBatchStart.get()) >= 0;
   }
 
-  private boolean detectTies(IterValue current, IterValue previous) {
+  private boolean detectTies(
+      IterValue current, IterValue previous, List<Integer> exactNumericPositions) {
     // Also not a pagination query
     if (this.sequenceToken.isEmpty() && !this.firstBatchCursorOptions.requireSequenceTokens()) {
       return false;
@@ -433,7 +437,18 @@ class LuceneSearchBatchProducer implements BatchProducer {
         currentSortValues.size() == previousSortValues.size(), "Sort values have different size");
 
     // reverse, because its better chance to exit earlier
-    return previousSortValues.reversed().equals(currentSortValues.reversed());
+    for (int i = currentSortValues.size() - 1; i >= 0; i--) {
+      var currentValue = currentSortValues.get(i);
+      var previousValue = previousSortValues.get(i);
+      if (!currentValue.equals(previousValue)
+          && !(exactNumericPositions.contains(i)
+              && currentValue.isNumber()
+              && previousValue.isNumber()
+              && MqlComparator.compare(currentValue.asNumber(), previousValue.asNumber()) == 0)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private static boolean isLuceneExhausted(TopDocs topDocs, int batchSize) {
@@ -484,6 +499,7 @@ class LuceneSearchBatchProducer implements BatchProducer {
     private final ProjectStage projectStage;
     private final MetaIdRetriever metaIdRetriever;
     private final ImmutableSet<Integer> nullnessFieldIndexes;
+    private final List<Integer> exactNumericPositions;
     private int documentIndex; // The index of the current value in the scoreDocs array.
     private Optional<IterValue> firstValue; // first value processed by the current iterator
     private Optional<IterValue> currentValue;
@@ -493,6 +509,11 @@ class LuceneSearchBatchProducer implements BatchProducer {
         throws IOException {
       this.topDocs = topDocs;
       this.scoreDocs = topDocs.scoreDocs;
+      this.exactNumericPositions =
+          LuceneSearchBatchProducer.this.firstBatchCursorOptions.requireSequenceTokens()
+                  && topDocs instanceof TopFieldDocs sorted
+              ? LuceneSortFactory.exactNumericPositions(sorted.fields)
+              : List.of();
       this.luceneExhausted = luceneExhausted;
       this.nullnessFieldIndexes =
           LuceneSearchBatchProducer.this.hasIndexSort
@@ -550,7 +571,9 @@ class LuceneSearchBatchProducer implements BatchProducer {
       @Var Optional<SequenceToken> token = Optional.empty();
       if (LuceneSearchBatchProducer.this.firstBatchCursorOptions.requireSequenceTokens()) {
         fetchedMetaId = Optional.of(this.metaIdRetriever.getRootMetaId(docId));
-        token = Optional.of(SequenceToken.of(fetchedMetaId.get(), scoreDoc));
+        token =
+            Optional.of(
+                SequenceToken.of(fetchedMetaId.get(), scoreDoc, this.exactNumericPositions));
       }
 
       /*

@@ -86,7 +86,16 @@ public class HighlightResolver {
             .flatMap(Optional::stream); // resolved wildcard paths that fail validation are removed
 
     Stream<String> luceneFieldNamesForResolvedNonWildcardPaths =
-        CheckedStream.from(resolvedNonWildcardPaths)
+        CheckedStream.from(
+            resolvedNonWildcardPaths.filter(
+                path -> {
+                  var queried = queriedPathsToLuceneFieldNames.get(path);
+                  // Autocomplete resolves its own storage rules.
+                  boolean autocomplete =
+                      queried != null && FieldName.TypeField.AUTOCOMPLETE.isTypeOf(queried);
+                  return autocomplete
+                      || !this.queryTimeMappingChecks.allowsEmptyHighlight(path, returnScope);
+                }))
             .mapAndCollectChecked(
                 resolvedPath ->
                     validateNonWildcardPath(
@@ -97,6 +106,7 @@ public class HighlightResolver {
         Streams.concat(
                 luceneFieldNamesForResolvedWildcardPaths,
                 luceneFieldNamesForResolvedNonWildcardPaths)
+            .flatMap(name -> highlightFields(name, returnScope))
             .distinct()
             .toList();
 
@@ -106,7 +116,43 @@ public class HighlightResolver {
                 Collectors.toMap(
                     Function.identity(), this::getStoredLuceneField, (a, b) -> a, HashMap::new));
 
-    return Highlight.create(storedLuceneFieldNameMap, unresolvedHighlight);
+    var partialStorage =
+        resolvedValidatedLuceneFieldNames.stream()
+            .filter(
+                name -> {
+                  if (FieldName.MultiField.isTypeOf(name)) {
+                    return this.queryTimeMappingChecks.hasUnstoredStringAlias(
+                        FieldName.MultiField.getFieldPath(name), returnScope);
+                  }
+                  return FieldName.TypeField.STRING.isTypeOf(name)
+                      && this.queryTimeMappingChecks.hasUnstoredStringAlias(
+                          new StringFieldPath(FieldName.getFieldPath(name)), returnScope);
+                })
+            .collect(Collectors.toUnmodifiableSet());
+    return new Highlight(
+        storedLuceneFieldNameMap,
+        unresolvedHighlight.maxNumPassages(),
+        unresolvedHighlight.maxCharsToExamine(),
+        partialStorage);
+  }
+
+  private Stream<String> highlightFields(String name, Optional<FieldPath> root) {
+    StringPath path;
+    if (FieldName.MultiField.isTypeOf(name)) {
+      path = FieldName.MultiField.getFieldPath(name);
+    } else if (FieldName.TypeField.STRING.isTypeOf(name)) {
+      path = new StringFieldPath(FieldName.getFieldPath(name));
+    } else {
+      return Stream.of(name);
+    }
+    var layouts = this.queryTimeMappingChecks.stringLayouts(path, root);
+    Stream<String> fields =
+        layouts.size() < 2
+            ? Stream.of(name)
+            : layouts.stream().map(layout -> FieldName.stringLayoutField(name, layout.key()));
+    return this.queryTimeMappingChecks.needsHighlightProjection(path, root)
+        ? fields.map(FieldName::storedHighlightField)
+        : fields;
   }
 
   private static Stream<StringPath> resolveWildcardPaths(
@@ -296,9 +342,6 @@ public class HighlightResolver {
    * corresponding base field, but only if the base field is stored. If the base field is not
    * stored, or if the input is not a multi-field, the original field name is returned unchanged.
    *
-   * <p>Note: Since we do not consider highlighting fields that are indexed inside embedded
-   * documents, this method does not explicitly handle embedded document paths.
-   *
    * @param luceneFieldName the original Lucene field name, which may be a multi-field
    * @return the resolved base field name if it is stored; otherwise, the original field name
    */
@@ -311,9 +354,12 @@ public class HighlightResolver {
     StringMultiFieldPath multiFieldPath = FieldName.MultiField.getFieldPath(luceneFieldName);
     FieldPath baseFieldPath = multiFieldPath.getFieldPath();
 
-    return this.queryTimeMappingChecks.isHighlightableStringField(
-            new StringFieldPath(baseFieldPath), Optional.empty())
-        ? FieldName.TypeField.STRING.getLuceneFieldName(baseFieldPath, Optional.empty())
+    Optional<FieldPath> root =
+        FieldName.EmbeddedField.isTypeOf(luceneFieldName)
+            ? Optional.of(FieldPath.parse(FieldName.getEmbeddedRootPathOrThrow(luceneFieldName)))
+            : Optional.empty();
+    return this.queryTimeMappingChecks.storesMultiInBase(multiFieldPath, root)
+        ? FieldName.TypeField.STRING.getLuceneFieldName(baseFieldPath, root)
         : luceneFieldName;
   }
 }

@@ -16,6 +16,7 @@ import com.xgen.mongot.index.ReaderClosedException;
 import com.xgen.mongot.index.SearchIndexReader;
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.index.lucene.facet.TokenFacetsStateCache;
+import com.xgen.mongot.index.lucene.query.MoreLikeThisQueryFactory.TermSelection;
 import com.xgen.mongot.index.query.CollectorQuery;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.OperatorQuery;
@@ -23,11 +24,20 @@ import com.xgen.mongot.index.query.Query;
 import com.xgen.mongot.index.query.QueryOptimizationFlags;
 import com.xgen.mongot.index.query.SearchQuery;
 import com.xgen.mongot.index.query.VectorSearchQuery;
+import com.xgen.mongot.index.query.operators.CompoundOperator;
+import com.xgen.mongot.index.query.operators.EmbeddedDocumentOperator;
+import com.xgen.mongot.index.query.operators.HasAncestorOperator;
+import com.xgen.mongot.index.query.operators.HasRootOperator;
 import com.xgen.mongot.index.query.operators.JoinField;
+import com.xgen.mongot.index.query.operators.KnnBetaOperator;
+import com.xgen.mongot.index.query.operators.MoreLikeThisOperator;
 import com.xgen.mongot.index.query.operators.Operator;
+import com.xgen.mongot.index.query.operators.VectorSearchFilter.OperatorFilter;
+import com.xgen.mongot.index.query.operators.VectorSearchOperator;
 import com.xgen.mongot.util.Bytes;
 import com.xgen.mongot.util.Check;
 import com.xgen.mongot.util.FieldPath;
+import com.xgen.mongot.util.QueryCancellation;
 import com.xgen.mongot.util.concurrent.DrainingExecutor;
 import com.xgen.mongot.util.concurrent.NamedExecutorService;
 import com.xgen.mongot.util.regex.RegexInterruptedException;
@@ -44,6 +54,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.function.Consumer;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 import org.apache.lucene.index.FieldInfos;
 import org.apache.lucene.search.TaskExecutor;
 import org.apache.lucene.util.BytesRef;
@@ -114,6 +125,12 @@ public class MultiLuceneSearchIndexReader implements SearchIndexReader {
       BatchSizeStrategy batchSizeStrategy,
       QueryOptimizationFlags queryOptimizationFlags)
       throws IOException, InvalidQueryException, InterruptedException {
+    if (query instanceof SearchQuery search
+        && containsMoreLikeThis(LuceneSearchIndexReader.getOperator(search))) {
+      try (var snapshot = acquireMltSnapshot(query.concurrent())) {
+        return snapshot.query(query, queryCursorOptions, batchSizeStrategy, queryOptimizationFlags);
+      }
+    }
     return queryWithSnapshots(
         query, queryCursorOptions, batchSizeStrategy, queryOptimizationFlags, Optional.empty());
   }
@@ -239,6 +256,12 @@ public class MultiLuceneSearchIndexReader implements SearchIndexReader {
       BatchSizeStrategy batchSizeStrategy,
       QueryOptimizationFlags queryOptimizationFlags)
       throws IOException, InvalidQueryException, InterruptedException {
+    if (containsMoreLikeThis(LuceneSearchIndexReader.getOperator(query))) {
+      try (var snapshot = acquireMltSnapshot(query.concurrent())) {
+        return snapshot.intermediateQuery(
+            query, queryCursorOptions, batchSizeStrategy, queryOptimizationFlags);
+      }
+    }
     return intermediateQueryWithSnapshots(
         query, queryCursorOptions, batchSizeStrategy, queryOptimizationFlags, Optional.empty());
   }
@@ -336,6 +359,35 @@ public class MultiLuceneSearchIndexReader implements SearchIndexReader {
     }
   }
 
+  private QuerySnapshot acquireMltSnapshot(boolean concurrent) throws IOException {
+    try {
+      return acquireQuerySnapshot(concurrent);
+    } catch (ReaderClosedException e) {
+      throw new IOException("Cannot pin index partitions for moreLikeThis", e);
+    }
+  }
+
+  private static boolean containsMoreLikeThis(Operator operator) {
+    return switch (operator) {
+      case MoreLikeThisOperator ignored -> true;
+      case CompoundOperator compound ->
+          compound.getOperators().anyMatch(MultiLuceneSearchIndexReader::containsMoreLikeThis);
+      case HasRootOperator root -> containsMoreLikeThis(root.operator());
+      case HasAncestorOperator ancestor -> containsMoreLikeThis(ancestor.operator());
+      case EmbeddedDocumentOperator embedded -> containsMoreLikeThis(embedded.operator());
+      case KnnBetaOperator knn ->
+          knn.filter().stream().anyMatch(MultiLuceneSearchIndexReader::containsMoreLikeThis);
+      case VectorSearchOperator vector ->
+          Stream.concat(
+                  vector.criteria().filter().stream(), vector.criteria().parentFilter().stream())
+              .filter(OperatorFilter.class::isInstance)
+              .map(OperatorFilter.class::cast)
+              .map(OperatorFilter::operator)
+              .anyMatch(MultiLuceneSearchIndexReader::containsMoreLikeThis);
+      default -> false;
+    };
+  }
+
   private final class PinnedQuerySnapshot implements QuerySnapshot {
     private final List<QuerySnapshot> snapshots;
 
@@ -384,8 +436,11 @@ public class MultiLuceneSearchIndexReader implements SearchIndexReader {
         Consumer<BytesRef> keys,
         Runnable checkWork)
         throws IOException, InvalidQueryException {
-      for (var snapshot : this.snapshots) {
-        snapshot.collectKeys(operator, path, type, keys, checkWork);
+      try (var ignored = installTermSelection(containsMoreLikeThis(operator));
+          var cancellation = QueryCancellation.openScope(checkWork)) {
+        for (var snapshot : this.snapshots) {
+          snapshot.collectKeys(operator, path, type, keys, checkWork);
+        }
       }
     }
 
@@ -396,7 +451,12 @@ public class MultiLuceneSearchIndexReader implements SearchIndexReader {
         BatchSizeStrategy strategy,
         QueryOptimizationFlags flags)
         throws IOException, InvalidQueryException, InterruptedException {
-      return queryWithSnapshots(query, options, strategy, flags, Optional.of(this.snapshots));
+      try (var ignored =
+          installTermSelection(
+              query instanceof SearchQuery search
+                  && containsMoreLikeThis(LuceneSearchIndexReader.getOperator(search)))) {
+        return queryWithSnapshots(query, options, strategy, flags, Optional.of(this.snapshots));
+      }
     }
 
     @Override
@@ -406,8 +466,28 @@ public class MultiLuceneSearchIndexReader implements SearchIndexReader {
         BatchSizeStrategy strategy,
         QueryOptimizationFlags flags)
         throws IOException, InvalidQueryException, InterruptedException {
-      return intermediateQueryWithSnapshots(
-          query, options, strategy, flags, Optional.of(this.snapshots));
+      try (var ignored =
+          installTermSelection(containsMoreLikeThis(LuceneSearchIndexReader.getOperator(query)))) {
+        return intermediateQueryWithSnapshots(
+            query, options, strategy, flags, Optional.of(this.snapshots));
+      }
+    }
+
+    private Scope installTermSelection(boolean needed) {
+      if (!needed) {
+        return () -> {};
+      }
+      var partitions =
+          this.snapshots.stream()
+              .map(LuceneSearchIndexReader.PinnedQuerySnapshot.class::cast)
+              .toList();
+      var readers =
+          partitions.stream()
+              .map(LuceneSearchIndexReader.PinnedQuerySnapshot::indexReader)
+              .toList();
+      var selection = new TermSelection(readers);
+      partitions.forEach(partition -> partition.setTermSelection(Optional.of(selection)));
+      return () -> partitions.forEach(partition -> partition.setTermSelection(Optional.empty()));
     }
 
     @Override

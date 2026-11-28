@@ -468,6 +468,47 @@ public class LuceneSortFactoryTest {
   }
 
   @Test
+  public void createLuceneSort_changedNumericOrdering_rejectsIncompatibleContinuation()
+      throws Exception {
+    var field =
+        SortFieldBuilder.builder().path("foo").sortOption(UserFieldSortOptions.DEFAULT_ASC).build();
+    var spec = SortSpecBuilder.builder().sortField(field).buildSort();
+    var path = FieldPath.newRoot("foo");
+    var columns =
+        new FieldToSortableTypesMapping(
+            ImmutableSetMultimap.of(path, FieldName.TypeField.NUMBER_INT64_V2), ImmutableMap.of());
+    var factory = new LuceneSortFactory(newQueryFactoryContext());
+    var id = new BsonString("test");
+    var after = new FieldDoc(0, 0.5f, new Object[] {new BsonInt64(42)});
+    var oldToken = SequenceToken.of(id, after);
+    var exactToken = SequenceToken.of(id, after, List.of(0));
+    var decoded = SequenceToken.of(exactToken.toBson().asString().getValue());
+
+    Truth.assertThat(decoded.exactNumericPositions()).containsExactly(0);
+    Truth.assertThat(
+            assertThrows(
+                InvalidQueryException.class,
+                () ->
+                    factory.createLuceneSort(
+                        spec,
+                        Optional.of(oldToken),
+                        columns,
+                        Optional.empty(),
+                        Optional.empty(),
+                        Map.of(path, MqlMixedSort.exactNumeric(field, Optional.empty())))))
+        .hasMessageThat()
+        .contains("different numeric sort order");
+    Truth.assertThat(
+            assertThrows(
+                InvalidQueryException.class,
+                () ->
+                    factory.createLuceneSort(
+                        spec, Optional.of(decoded), columns, Optional.empty(), Optional.empty())))
+        .hasMessageThat()
+        .contains("different numeric sort order");
+  }
+
+  @Test
   public void testMultiSortSpecWithFewerFieldsInSequenceToken() {
     // 2 sort fields in spec
     SortSpec sortSpec =

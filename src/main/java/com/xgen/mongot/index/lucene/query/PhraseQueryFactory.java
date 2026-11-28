@@ -1,7 +1,5 @@
 package com.xgen.mongot.index.lucene.query;
 
-import static com.xgen.mongot.index.lucene.field.FieldName.getLuceneFieldNameForStringPath;
-
 import com.xgen.mongot.index.lucene.query.context.SearchQueryFactoryContext;
 import com.xgen.mongot.index.lucene.query.util.BooleanComposer;
 import com.xgen.mongot.index.lucene.query.util.SafeQueryBuilder;
@@ -11,6 +9,7 @@ import com.xgen.mongot.index.query.operators.PhraseOperator;
 import com.xgen.mongot.util.Check;
 import com.xgen.mongot.util.FieldPath;
 import com.xgen.mongot.util.functionalinterfaces.CheckedFunction;
+import java.util.List;
 import java.util.Optional;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.Query;
@@ -50,7 +49,27 @@ class PhraseQueryFactory {
                 singleQueryContext.getEmbeddedRoot(),
                 operator.paths(),
                 operator.query()))
-        .mapOptionalChecked(buildSingle, BooleanClause.Occur.SHOULD);
+        .mapOptionalChecked(
+            pq -> {
+              var query = buildSingle.apply(pq);
+              if (query.isEmpty()) {
+                return Optional.empty();
+              }
+              boolean positions = SafeQueryBuilder.containsPhraseQuery(query.map(value -> value));
+              var root = singleQueryContext.getEmbeddedRoot();
+              if (this.queryFactoryContext
+                  .stringFields(pq.getPath(), root, positions)
+                  .equals(List.of(pq.fieldName(root)))) {
+                return query;
+              }
+              return Optional.of(
+                  pq.acrossFields(
+                      this.queryFactoryContext,
+                      root,
+                      positions,
+                      variant -> buildSingle.apply(variant).orElseThrow()));
+            },
+            BooleanClause.Occur.SHOULD);
   }
 
   private Optional<Query> singlePhraseQuery(
@@ -60,8 +79,7 @@ class PhraseQueryFactory {
     return validateFieldIndexedWithPositionInfoForPhraseQuery(
         pq,
         embeddedRoot,
-        queryBuilder.createPhraseQuery(
-            getLuceneFieldNameForStringPath(pq.getPath(), embeddedRoot), pq.getQuery(), slop));
+        queryBuilder.createPhraseQuery(pq.fieldName(embeddedRoot), pq.getQuery(), slop));
   }
 
   private Optional<Query> singleSynonymPhraseQuery(
@@ -72,15 +90,13 @@ class PhraseQueryFactory {
             pq.getPath(), embeddedRoot, synonymMappingName);
 
     Optional<Query> synonymQuery =
-        synonymQueryBuilder.createPhraseQuery(
-            getLuceneFieldNameForStringPath(pq.getPath(), embeddedRoot), pq.getQuery(), slop);
+        synonymQueryBuilder.createPhraseQuery(pq.fieldName(embeddedRoot), pq.getQuery(), slop);
 
     if (synonymQuery.isPresent()) {
       SafeQueryBuilder originalQueryBuilder =
           this.queryFactoryContext.safeQueryBuilder(pq.getPath(), embeddedRoot);
       Optional<Query> originalPhraseQuery =
-          originalQueryBuilder.createPhraseQuery(
-              getLuceneFieldNameForStringPath(pq.getPath(), embeddedRoot), pq.getQuery(), slop);
+          originalQueryBuilder.createPhraseQuery(pq.fieldName(embeddedRoot), pq.getQuery(), slop);
 
       // query over original term should always be present if synonyms query is present
       return validateFieldIndexedWithPositionInfoForPhraseQuery(

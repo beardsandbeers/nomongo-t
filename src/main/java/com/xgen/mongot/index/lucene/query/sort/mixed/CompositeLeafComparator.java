@@ -5,7 +5,6 @@ import com.google.errorprone.annotations.Var;
 import com.xgen.mongot.index.query.sort.SortOrder;
 import com.xgen.mongot.index.query.sort.SortSelector;
 import java.io.IOException;
-import java.util.Comparator;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.LeafFieldComparator;
@@ -19,9 +18,6 @@ import org.jetbrains.annotations.Nullable;
  * int from a document during an ascending sort, it's never necessary to check if it has a string.
  */
 class CompositeLeafComparator implements LeafFieldComparator {
-
-  private static final Comparator<BsonValue> SAME_BRACKET_COMPARATOR =
-      SortUtil::compareWithinBracketUnsafe;
 
   final CompositeComparator parent;
   private final MixedLeafFieldComparator[] children;
@@ -190,8 +186,8 @@ class CompositeLeafComparator implements LeafFieldComparator {
         BsonValue candidate = this.children[i].getCurrentValue();
         value =
             selector == SortSelector.MIN
-                ? Comparators.min(value, candidate, SAME_BRACKET_COMPARATOR)
-                : Comparators.max(value, candidate, SAME_BRACKET_COMPARATOR);
+                ? Comparators.min(value, candidate, this.parent::compareValues)
+                : Comparators.max(value, candidate, this.parent::compareValues);
       }
     }
     return value;

@@ -30,8 +30,11 @@ import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.stream.Stream;
 import org.apache.commons.lang3.function.TriFunction;
+import org.bson.BsonArray;
+import org.bson.BsonDocument;
 import org.junit.Assert;
 import org.junit.Assume;
+import org.junit.Test;
 import org.junit.experimental.theories.DataPoints;
 import org.junit.experimental.theories.Theories;
 import org.junit.experimental.theories.Theory;
@@ -39,6 +42,32 @@ import org.junit.runner.RunWith;
 
 @RunWith(Theories.class)
 public class SearchFieldDefinitionResolverTest {
+  @Test
+  public void numericComparison_legacyScoreColumn_isIndependentOfBsonSpelling() throws Exception {
+    var raw = SearchIndexDefinitionBuilder.VALID_INDEX.toBson();
+    raw.put(
+        "mappings",
+        BsonDocument.parse(
+            "{dynamic:{typeSet:'literal'},fields:{a:{type:'document',dynamic:{"
+                + "typeSet:'nested'}}}}"));
+    raw.put(
+        "typeSets",
+        BsonArray.parse(
+            "[{name:'literal',types:[{type:'number',representation:'int64'}]},"
+                + "{name:'nested',types:[{type:'number',representation:'double'}]}]"));
+    var resolver =
+        SearchIndexDefinition.fromBson(raw)
+            .withMappingVersion(SearchIndexDefinition.MappingVersion.SCOPED)
+            .createFieldDefinitionResolver(IndexFormatVersion.CURRENT);
+
+    com.google.common.truth.Truth.assertThat(
+            resolver.numericComparison(FieldPath.newRoot("a.b"), Optional.empty()))
+        .hasValue(NumberFieldDefinition.Comparison.LEGACY_DOUBLE);
+    com.google.common.truth.Truth.assertThat(
+            resolver.numericComparison(FieldPath.parse("a.b"), Optional.empty()))
+        .hasValue(NumberFieldDefinition.Comparison.LEGACY_DOUBLE);
+  }
+
   @DataPoints
   public static IndexFormatVersion[] indexFormatVersions() {
     return new IndexFormatVersion[] {

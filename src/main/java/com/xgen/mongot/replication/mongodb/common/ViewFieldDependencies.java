@@ -295,7 +295,8 @@ public final class ViewFieldDependencies {
   public boolean requiresFullProcessing(@Nullable UpdateDescription updateDescription) {
     if (this.derivationFallbackReason.isPresent()
         || updateDescription == null
-        || forcesFull(updateDescription)) {
+        || forcesFull(updateDescription)
+        || hasAmbiguousUpdatePaths(updateDescription)) {
       return true;
     }
     Set<FieldPath> changed = changedPaths(updateDescription);
@@ -320,6 +321,9 @@ public final class ViewFieldDependencies {
     if (forcesFull(updateDescription)) {
       // A removal or truncation can't be applied through the $set-only partial path.
       return ViewUpdateClassification.full(ViewFullProcessingReason.REMOVED_OR_TRUNCATED_FIELDS);
+    }
+    if (hasAmbiguousUpdatePaths(updateDescription)) {
+      return ViewUpdateClassification.full(ViewFullProcessingReason.AMBIGUOUS_UPDATE_PATH);
     }
     Set<FieldPath> changed = changedPaths(updateDescription);
     // Empty update, membership/computed-filter feeder changes, and nested computed-embed container
@@ -354,6 +358,13 @@ public final class ViewFieldDependencies {
             .isEmpty();
   }
 
+  private static boolean hasAmbiguousUpdatePaths(UpdateDescription description) {
+    // Partial materialized-view writes use dotted $set paths. A literal or numeric string key
+    // identified by the server cannot in general be copied by that syntax.
+    var paths = description.getDisambiguatedPaths();
+    return paths != null && !paths.isEmpty();
+  }
+
   /** Normalized base-collection paths a change updates. */
   private static Set<FieldPath> changedPaths(UpdateDescription updateDescription) {
     Set<String> updatedFields =
@@ -361,8 +372,7 @@ public final class ViewFieldDependencies {
             .map(BsonDocument::keySet)
             .orElseGet(Collections::emptySet);
     return updatedFields.stream()
-        .map(FieldPath::parse)
-        .map(ChangeStreams::filterFieldPath)
+        .flatMap(ChangeStreams::possibleUpdatePaths)
         .collect(Collectors.toSet());
   }
 
@@ -446,6 +456,9 @@ public final class ViewFieldDependencies {
      * A field removal or array truncation could not be represented by the {@code $set}-only path.
      */
     REMOVED_OR_TRUNCATED_FIELDS,
+
+    /** A disambiguated source path cannot be reproduced by a dotted partial write. */
+    AMBIGUOUS_UPDATE_PATH,
 
     /**
      * An update replaced a nested computed embed path's container or an ancestor of that container,

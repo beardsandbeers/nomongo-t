@@ -1,6 +1,7 @@
 package com.xgen.mongot.index.analyzer.wrapper;
 
 import com.google.common.collect.ImmutableMap;
+import com.xgen.mongot.index.lucene.field.FieldName;
 import java.util.Optional;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.DelegatingAnalyzerWrapper;
@@ -24,7 +25,8 @@ public class IndexAnalyzerWrapper extends DelegatingAnalyzerWrapper {
   }
 
   @Override
-  protected Analyzer getWrappedAnalyzer(String luceneFieldName) {
+  protected Analyzer getWrappedAnalyzer(String physical) {
+    String luceneFieldName = FieldName.withoutStringLayout(FieldName.highlightSource(physical));
     Optional<Analyzer> analyzerOptional =
         Optional.ofNullable(this.staticFieldAnalyzers.get(luceneFieldName))
             .or(
