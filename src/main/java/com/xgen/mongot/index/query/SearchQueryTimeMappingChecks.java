@@ -174,6 +174,16 @@ public class SearchQueryTimeMappingChecks implements QueryTimeMappingChecks {
         .isPresent();
   }
 
+  public boolean allowsEmptyHighlight(StringPath path, Optional<FieldPath> embeddedRoot) {
+    return this.fieldDefinitionResolver
+            .getStringFieldDefinition(
+                path, embeddedRoot, StringFieldDefinition::emptyHighlightStorage)
+            .isPresent()
+        && this.fieldDefinitionResolver
+            .getStringFieldDefinition(path, embeddedRoot, StringFieldDefinition::storeFlag)
+            .isEmpty();
+  }
+
   public List<StringFieldDefinition.Layout> stringLayouts(
       StringPath path, Optional<FieldPath> root) {
     return this.fieldDefinitionResolver.stringLayouts(path, root);

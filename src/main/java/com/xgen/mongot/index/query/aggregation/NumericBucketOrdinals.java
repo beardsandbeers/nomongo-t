@@ -8,7 +8,6 @@ import com.xgen.mongot.index.lucene.util.LuceneDoubleConversionUtils;
 import com.xgen.mongot.util.FieldPath;
 import java.io.IOException;
 import java.util.List;
-import java.util.Objects;
 import java.util.Optional;
 import org.apache.lucene.facet.MultiLongValues;
 import org.apache.lucene.facet.MultiLongValuesSource;
@@ -19,13 +18,14 @@ import org.bson.BsonDouble;
 import org.bson.BsonNumber;
 
 /**
- * Sorted bucket ordinals for the two numeric columns backing the same dotted path. Each column
- * compares values in its own encoding, so int64 comparisons retain all 64 bits. Merging ordinals
- * preserves Lucene's sorted multi-value contract without buffering a document's values.
+ * Sorted bucket ordinals for multiple columns backing the same dotted path. Each column compares
+ * values in its own encoding. Merging ordinals preserves Lucene's sorted multi-value contract
+ * without buffering a document's values.
  */
 public final class NumericBucketOrdinals extends MultiLongValuesSource {
-  private record Column(String name, ImmutableLongArray edges) {
-    static Column create(
+  public record Column(String name, ImmutableLongArray edges) {
+    /** Encodes BSON boundaries for a V2 numeric column without losing integer precision. */
+    public static Column exactNumeric(
         FieldPath path, Optional<FieldPath> root, TypeField type, List<BsonNumber> boundaries) {
       var edges = ImmutableLongArray.builder(boundaries.size());
       for (var boundary : boundaries) {
@@ -71,13 +71,18 @@ public final class NumericBucketOrdinals extends MultiLongValuesSource {
     }
   }
 
-  private final Column integers;
-  private final Column doubles;
+  private final List<Column> columns;
 
   public NumericBucketOrdinals(
       FieldPath path, Optional<FieldPath> root, List<BsonNumber> boundaries) {
-    this.integers = Column.create(path, root, TypeField.NUMBER_INT64_V2, boundaries);
-    this.doubles = Column.create(path, root, TypeField.NUMBER_DOUBLE_V2, boundaries);
+    this(
+        List.of(
+            Column.exactNumeric(path, root, TypeField.NUMBER_INT64_V2, boundaries),
+            Column.exactNumeric(path, root, TypeField.NUMBER_DOUBLE_V2, boundaries)));
+  }
+
+  public NumericBucketOrdinals(List<Column> columns) {
+    this.columns = List.copyOf(columns);
   }
 
   private static final class Cursor {
@@ -112,14 +117,19 @@ public final class NumericBucketOrdinals extends MultiLongValuesSource {
 
   @Override
   public MultiLongValues getValues(LeafReaderContext leaf) throws IOException {
-    var ints = new Cursor(this.integers, leaf);
-    var doubles = new Cursor(this.doubles, leaf);
+    var cursors = new Cursor[this.columns.size()];
+    for (int i = 0; i < cursors.length; i++) {
+      cursors[i] = new Cursor(this.columns.get(i), leaf);
+    }
     return new MultiLongValues() {
       private long count;
 
       @Override
       public boolean advanceExact(int doc) throws IOException {
-        this.count = (long) ints.position(doc) + doubles.position(doc);
+        this.count = 0;
+        for (var cursor : cursors) {
+          this.count += cursor.position(doc);
+        }
         return this.count > 0;
       }
 
@@ -130,30 +140,34 @@ public final class NumericBucketOrdinals extends MultiLongValuesSource {
 
       @Override
       public long nextValue() throws IOException {
-        return ints.next <= doubles.next ? ints.take() : doubles.take();
+        @Var Cursor first = cursors[0];
+        for (var cursor : cursors) {
+          if (cursor.next < first.next) {
+            first = cursor;
+          }
+        }
+        return first.take();
       }
     };
   }
 
   @Override
   public boolean isCacheable(LeafReaderContext leaf) {
-    return DocValues.isCacheable(leaf, this.integers.name(), this.doubles.name());
+    return this.columns.stream().allMatch(column -> DocValues.isCacheable(leaf, column.name()));
   }
 
   @Override
   public boolean equals(Object other) {
-    return other instanceof NumericBucketOrdinals that
-        && this.integers.equals(that.integers)
-        && this.doubles.equals(that.doubles);
+    return other instanceof NumericBucketOrdinals that && this.columns.equals(that.columns);
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(this.integers, this.doubles);
+    return this.columns.hashCode();
   }
 
   @Override
   public String toString() {
-    return "numeric buckets(" + this.integers.name() + ", " + this.doubles.name() + ")";
+    return "buckets " + this.columns.stream().map(Column::name).toList();
   }
 }

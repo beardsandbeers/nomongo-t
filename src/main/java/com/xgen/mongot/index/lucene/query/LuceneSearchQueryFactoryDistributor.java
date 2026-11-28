@@ -330,11 +330,24 @@ public class LuceneSearchQueryFactoryDistributor {
       Optional<ReturnScope> returnScope,
       QueryOptimizationFlags queryOptimizationFlags)
       throws InvalidQueryException, IOException {
+    return createQuery(
+        operator, indexReader, returnScope, queryOptimizationFlags, Optional.empty());
+  }
+
+  public Query createQuery(
+      Operator operator,
+      IndexReader indexReader,
+      Optional<ReturnScope> returnScope,
+      QueryOptimizationFlags queryOptimizationFlags,
+      Optional<MoreLikeThisQueryFactory.TermSelection> termSelection)
+      throws InvalidQueryException, IOException {
     validateReturnScope(returnScope);
     Operator optimized = this.queryOptimizer.optimize(operator).tree();
     var scoredQuery =
         createQuery(
-            optimized, SingleQueryContext.createQueryRootWithReturnScope(indexReader, returnScope));
+            optimized,
+            SingleQueryContext.createQueryRootWithReturnScope(indexReader, returnScope)
+                .withTermSelection(termSelection));
     return queryOptimizationFlags.omitSearchDocumentResults()
         ? new ConstantScoreQuery(scoredQuery)
         : scoredQuery;
@@ -478,12 +491,24 @@ public class LuceneSearchQueryFactoryDistributor {
       Optional<ReturnScope> returnScope,
       QueryOptimizationFlags queryOptimizationFlags)
       throws InvalidQueryException, IOException {
+    return createSearchExplainQuery(
+        operator, indexReader, returnScope, queryOptimizationFlags, Optional.empty());
+  }
+
+  public Query createSearchExplainQuery(
+      Operator operator,
+      IndexReader indexReader,
+      Optional<ReturnScope> returnScope,
+      QueryOptimizationFlags queryOptimizationFlags,
+      Optional<MoreLikeThisQueryFactory.TermSelection> termSelection)
+      throws InvalidQueryException, IOException {
     validateReturnScope(returnScope);
     Operator optimized = this.queryOptimizer.optimize(operator).tree();
     var explainQuery =
         createSearchExplainQuery(
             optimized,
-            SingleQueryContext.createExplainRootWithReturnScope(indexReader, returnScope));
+            SingleQueryContext.createExplainRootWithReturnScope(indexReader, returnScope)
+                .withTermSelection(termSelection));
     return queryOptimizationFlags.omitSearchDocumentResults()
         ? new ConstantScoreQuery(explainQuery)
         : explainQuery;

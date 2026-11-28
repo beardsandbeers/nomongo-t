@@ -86,7 +86,16 @@ public class HighlightResolver {
             .flatMap(Optional::stream); // resolved wildcard paths that fail validation are removed
 
     Stream<String> luceneFieldNamesForResolvedNonWildcardPaths =
-        CheckedStream.from(resolvedNonWildcardPaths)
+        CheckedStream.from(
+            resolvedNonWildcardPaths.filter(
+                path -> {
+                  var queried = queriedPathsToLuceneFieldNames.get(path);
+                  // Autocomplete resolves its own storage rules.
+                  boolean autocomplete =
+                      queried != null && FieldName.TypeField.AUTOCOMPLETE.isTypeOf(queried);
+                  return autocomplete
+                      || !this.queryTimeMappingChecks.allowsEmptyHighlight(path, returnScope);
+                }))
             .mapAndCollectChecked(
                 resolvedPath ->
                     validateNonWildcardPath(

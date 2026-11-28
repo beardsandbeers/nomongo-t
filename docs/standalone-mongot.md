@@ -199,6 +199,10 @@ Exported vector fields use `bsonVectorOnly: true`. Numeric arrays require an ord
 vector mapping. A wrong-length vector at an explicitly mapped spelling leaves the other spelling
 eligible in the same document.
 
+When creating or updating a Search index, explicit `vector` declarations for two spellings of the
+same path must use the same specification. For example, choose the same `numDimensions` and
+`similarity` in the declaration for `"a.b"` and the declaration under `a.fields.b`.
+
 ### BSON path aliases
 
 A query for `a.b` can select both `{"a.b":7}` and `{"a":{"b":9.0}}`. The same declarations
@@ -206,6 +210,10 @@ govern gRPC ingestion and MongoDB replication. On current generations, an intege
 includes BSON int32/int64 values written by an integer-only declaration. If another declaration
 rounds doubles into int64 on that path, the writer maintains a separate lossless join column.
 A generation written before this layout requires a source rebuild to use such an ambiguous join.
+
+A range facet on `a.b` can count values from both spellings even if one uses `numberFacet` or
+`dateFacet` and the other uses `number` or `date`. Each document counts once per occupied
+bucket. `moreLikeThis` selects eligible terms across all local partitions of a Search index.
 
 For a numeric function score or path boost, a scalar in either numeric column supplies the value.
 If both columns have scalars in the same document, the integer column has priority. Missing fields
@@ -215,9 +223,15 @@ positions. When an export retains only docs or freqs postings for a phrase-capab
 carry `"emptyPhrasePositions":true`. This preserves successful empty phrase results on replay
 without indexing additional values. MoreLikeThis counts documents across the layouts of the same
 logical field or multi. Highlighting uses one character budget for each requested path or multi
-and visits its eligible stored values in BSON order.
-Opening a catalog with `emptyPhrasePositions` requires an executable that understands the
-option. Keep a stopped backup if you need to roll back across that mapping change.
+and visits its eligible stored values in BSON order. Separators between eligible stored strings
+count toward the budget, including separators next to a stored empty string. Unstored values do
+not consume the budget. An export with only `store:false` data can carry
+`"emptyHighlightStorage":true` when the source mapping allowed explicit highlighting. The replay
+then returns matching documents with empty highlights without storing additional values.
+Opening a catalog with either replay option requires an executable that understands it. Keep
+a stopped backup if you need to roll back across that mapping change.
+Previously indexed highlight projections may lack the evidence to tell an unstored occurrence
+from a stored empty string. Reingest those documents to apply the corrected budget to them.
 
 Numeric facets on a shared dotted path read both `int64` and `double` representations. For example,
 if one document has `{"a.b":2,"a":{"b":3}}`, it counts once in the range `[0,5)`. Values in

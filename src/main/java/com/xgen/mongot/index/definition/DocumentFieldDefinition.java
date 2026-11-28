@@ -110,6 +110,49 @@ public record DocumentFieldDefinition(
 
   private record NumericPath(Optional<FieldPath> root, FieldPath path) {}
 
+  private record ExplicitVector(FieldPath spelling, VectorFieldSpecification specification) {}
+
+  /** Validate new user definitions without preventing older internal definitions from reopening. */
+  public void validateExplicitVectorAliases(DocumentParser parser) throws BsonParseException {
+    validateExplicitVectorAliases(this, Optional.empty(), new HashMap<>(), parser);
+  }
+
+  private static void validateExplicitVectorAliases(
+      DocumentFieldDefinition scope,
+      Optional<FieldPath> parent,
+      Map<String, ExplicitVector> vectors,
+      DocumentParser parser)
+      throws BsonParseException {
+    for (var entry : scope.fields().entrySet()) {
+      var path =
+          parent
+              .map(p -> p.newChild(entry.getKey()))
+              .orElseGet(() -> FieldPath.newRoot(entry.getKey()));
+      var field = entry.getValue();
+      var vector = field.searchIndexVectorFieldDefinition();
+      if (vector.isPresent()) {
+        var spec = vector.get().specification();
+        var previous = vectors.putIfAbsent(path.toString(), new ExplicitVector(path, spec));
+        if (previous != null && !previous.specification().equals(spec)) {
+          parser
+              .getContext()
+              .handleSemanticError(
+                  "Conflicting vector specifications for path '%s': %s uses %s, %s uses %s"
+                      .formatted(
+                          path,
+                          previous.spelling().getSegments(),
+                          previous.specification().toBson(),
+                          path.getSegments(),
+                          spec.toBson()));
+        }
+      }
+      if (field.documentFieldDefinition().isPresent()) {
+        validateExplicitVectorAliases(
+            field.documentFieldDefinition().get(), Optional.of(path), vectors, parser);
+      }
+    }
+  }
+
   private static void validateNumericPolicies(
       HierarchicalFieldDefinition scope,
       Optional<FieldPath> parent,

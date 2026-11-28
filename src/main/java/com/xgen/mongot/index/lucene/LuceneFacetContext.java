@@ -3,6 +3,7 @@ package com.xgen.mongot.index.lucene;
 import static com.xgen.mongot.util.Check.checkState;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.primitives.ImmutableLongArray;
 import com.xgen.mongot.index.definition.DateFacetFieldDefinition;
 import com.xgen.mongot.index.definition.DateFieldDefinition;
 import com.xgen.mongot.index.definition.DatetimeFieldDefinition;
@@ -26,6 +27,8 @@ import com.xgen.mongot.index.query.operators.EmbeddedDocumentScope;
 import com.xgen.mongot.util.Check;
 import com.xgen.mongot.util.CheckedStream;
 import com.xgen.mongot.util.FieldPath;
+import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Function;
@@ -182,6 +185,99 @@ public class LuceneFacetContext {
           new NumericBucketOrdinals(FieldPath.parse(numeric.path()), root, numeric.boundaries()));
     }
     return Optional.empty();
+  }
+
+  Optional<NumericBucketOrdinals> boundaryBucketOrdinals(
+      FacetDefinition.BoundaryFacetDefinition<?> facet,
+      Optional<FieldPath> root,
+      FieldName.TypeField primary)
+      throws InvalidQueryException {
+    var exact = numericBucketOrdinals(facet, root, primary);
+    var path = FieldPath.parse(facet.path());
+    if (root.isPresent() || !facet.path().contains(".")) {
+      return exact;
+    }
+
+    // Each spelling contributes using the same precedence as a single-spelling mapping.
+    var types = EnumSet.noneOf(FieldName.TypeField.class);
+    for (var field : this.fieldDefinitionResolver.getQueryFieldDefinitions(path, root)) {
+      if (facet instanceof FacetDefinition.DateFacetDefinition) {
+        if (field.dateFieldDefinition().isPresent()) {
+          types.add(FieldName.TypeField.DATE_V2);
+        } else if (field.dateFacetFieldDefinition().isPresent()) {
+          types.add(FieldName.TypeField.DATE_FACET);
+        }
+      } else {
+        var modern = field.numberFieldDefinition();
+        var legacy = field.numberFacetFieldDefinition();
+        if (legacy.isPresent()
+            && (modern.isEmpty() || !modern.get().hasSameOptionsAs(legacy.get()))) {
+          types.add(numericFacetType(legacy.get()));
+        } else {
+          modern.map(LuceneFacetContext::numericFacetType).ifPresent(types::add);
+        }
+      }
+    }
+
+    boolean hasLegacy = types.stream().anyMatch(type -> !v2Types.contains(type));
+    if (types.size() < 2 || !hasLegacy) {
+      return exact;
+    }
+    var columns = new ArrayList<NumericBucketOrdinals.Column>();
+    for (var type : types) {
+      columns.add(boundaryColumn(facet, path, type));
+    }
+    return Optional.of(new NumericBucketOrdinals(columns));
+  }
+
+  private static FieldName.TypeField numericFacetType(NumericFieldDefinition field) {
+    boolean integer = field.options().representation() == NumericFieldOptions.Representation.INT64;
+    return switch (field) {
+      case NumberFacetFieldDefinition ignored ->
+          integer
+              ? FieldName.TypeField.NUMBER_INT64_FACET
+              : FieldName.TypeField.NUMBER_DOUBLE_FACET;
+      case NumberFieldDefinition ignored ->
+          integer ? FieldName.TypeField.NUMBER_INT64_V2 : FieldName.TypeField.NUMBER_DOUBLE_V2;
+    };
+  }
+
+  private NumericBucketOrdinals.Column boundaryColumn(
+      FacetDefinition.BoundaryFacetDefinition<?> facet, FieldPath path, FieldName.TypeField type)
+      throws InvalidQueryException {
+    var name = type.getLuceneFieldName(path, Optional.empty());
+    var edges = ImmutableLongArray.builder(facet.boundaries().size());
+    if (facet instanceof FacetDefinition.DateFacetDefinition) {
+      facet.boundaries().forEach(value -> edges.add(value.asDateTime().getValue()));
+      return new NumericBucketOrdinals.Column(name, edges.build());
+    }
+    var numeric = (FacetDefinition.NumericFacetDefinition) facet;
+    if (usesNumericBucketOrdinals(numeric, Optional.empty(), type)) {
+      return NumericBucketOrdinals.Column.exactNumeric(
+          path, Optional.empty(), type, numeric.boundaries());
+    }
+    var representation =
+        type == FieldName.TypeField.NUMBER_INT64_FACET
+                || type == FieldName.TypeField.NUMBER_INT64_V2
+            ? NumericFieldOptions.Representation.INT64
+            : NumericFieldOptions.Representation.DOUBLE;
+    for (var value : numeric.boundaries()) {
+      if (representation == NumericFieldOptions.Representation.INT64
+          && value.isDouble()
+          && value.doubleValue() >= 0x1.0p63) {
+        // These trailing edges are beyond every int64 value, including Long.MAX_VALUE.
+        break;
+      }
+      edges.add(getNumericRangeValue(value, representation, type));
+    }
+    var encoded = edges.build();
+    for (int i = 1; i < encoded.length(); i++) {
+      if (encoded.get(i - 1) > encoded.get(i)) {
+        throw new InvalidQueryException(
+            "Facet boundaries are out of order for the " + type + " representation");
+      }
+    }
+    return new NumericBucketOrdinals.Column(name, encoded);
   }
 
   private boolean usesNumericBucketOrdinals(
@@ -353,7 +449,7 @@ public class LuceneFacetContext {
       FacetDefinition.NumericFacetDefinition facetDefinition, Optional<FieldPath> returnScope)
       throws InvalidQueryException {
     FieldName.TypeField typeField = getBoundaryFacetFieldType(facetDefinition, returnScope);
-    if (usesNumericBucketOrdinals(facetDefinition, returnScope, typeField)) {
+    if (boundaryBucketOrdinals(facetDefinition, returnScope, typeField).isPresent()) {
       // BSON validation checks ordering across both types. One column can have an empty
       // range between two adjacent edges that the other column can distinguish.
       return;

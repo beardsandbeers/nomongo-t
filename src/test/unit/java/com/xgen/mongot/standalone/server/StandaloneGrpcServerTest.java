@@ -3880,6 +3880,218 @@ public class StandaloneGrpcServerTest {
       """;
 
   @Test
+  public void createAndUpdateIndex_conflictingExplicitVectorAliases_rejectBeforePublication()
+      throws Exception {
+    Similarity.load();
+    Path directory = data();
+    String id;
+    String generation;
+    String mapping =
+        """
+        {numPartitions:2,mappings:{dynamic:false,fields:{title:{type:'string'},
+          'a.b':{type:'vector',numDimensions:2,similarity:'euclidean'},
+          a:{type:'document',fields:{b:{type:'vector',numDimensions:%d,similarity:'%s'}}}}}}
+        """;
+    String exact = exactVectorQuery("a.b", "[1,0]");
+    String text = "{text:{path:'title',query:'control'}}";
+    try (var f = new Fixture(directory)) {
+      assertThat(
+              assertThrows(
+                      StatusRuntimeException.class,
+                      () -> f.create("conflict", mapping.formatted(3, "euclidean")))
+                  .getStatus()
+                  .getCode())
+          .isEqualTo(Status.Code.INVALID_ARGUMENT);
+      assertThat(
+              assertThrows(
+                      StatusRuntimeException.class,
+                      () -> f.create("similarity", mapping.formatted(2, "cosine")))
+                  .getMessage())
+          .contains("Conflicting vector specifications");
+
+      id = f.create("compatible", mapping.formatted(2, "euclidean"));
+      generation = f.ready(id, 1).getGenerationId();
+      String literal = "{_id:1,'a.b':" + bsonFloatVector(1, 0) + ",title:'control'}";
+      String nested = "{_id:3,a:{b:[0,1]},title:'control'}";
+      f.upsert(id, nested);
+      f.upsert(id, literal);
+      assertThat(hitIds(f.query(id, exact))).containsExactly(1, 3);
+      var failedUpdate =
+          assertThrows(
+              StatusRuntimeException.class,
+              () ->
+                  f.catalog.updateIndex(
+                      UpdateIndexRequest.newBuilder()
+                          .setIndexId(id)
+                          .setExpectedRevision(1)
+                          .setDefinitionBson(bson(mapping.formatted(3, "euclidean")))
+                          .build()));
+      assertThat(failedUpdate.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+      assertThat(f.ready(id, 1).getGenerationId()).isEqualTo(generation);
+      var replay = f.create("vector-replay", exportMappings(f, id).getDefinitionJson());
+      f.upsert(replay, literal);
+      f.upsert(replay, nested);
+      assertThat(hitIds(f.query(replay, exact))).containsExactly(1, 3);
+    }
+    try (var f = new Fixture(directory)) {
+      assertThat(f.ready(id, 1).getGenerationId()).isEqualTo(generation);
+      assertThat(hitIds(f.query(id, exact))).containsExactly(1, 3);
+      assertThat(hitIds(f.query(id, text))).containsExactly(1, 3);
+    }
+  }
+
+  @Test
+  public void getIndexMappings_sparseHighlightStorage_preservesEmptyHighlights() throws Exception {
+    Path directory = data();
+    String replay;
+    String doc = "{_id:1,'a.b':'red hat'}";
+    String highlight = "{text:{path:'a.b',query:'red'},highlight:{path:'a.b'}}";
+    try (var f = new Fixture(directory)) {
+      var source =
+          f.create(
+              "sparse-highlight",
+              ALIAS_TYPE_SETS.formatted("{type:'string',store:false}", "{type:'string'}"));
+      f.upsert(source, doc);
+      assertThat(highlightedTerms(f.query(source, highlight))).isEqualTo(Map.of(1, List.of()));
+      replay = f.create("sparse-highlight-replay", exportMappings(f, source).getDefinitionJson());
+      f.upsert(replay, doc);
+      assertThat(highlightedTerms(f.query(replay, highlight))).isEqualTo(Map.of(1, List.of()));
+      f.upsert(replay, "{_id:2,a:{b:'red hat'}}");
+      assertThat(highlightedTerms(f.query(replay, highlight))).isEqualTo(Map.of(1, List.of()));
+      f.upsert(source, "{_id:2,a:{b:'red hat'}}");
+      var dense = f.create("dense-highlight-replay", exportMappings(f, source).getDefinitionJson());
+      f.upsert(dense, doc);
+      f.upsert(dense, "{_id:2,a:{b:'red hat'}}");
+      var expected = Map.of(1, List.<String>of(), 2, List.of("red"));
+      assertThat(highlightedTerms(f.query(source, highlight))).isEqualTo(expected);
+      assertThat(highlightedTerms(f.query(dense, highlight))).isEqualTo(expected);
+      var unstored =
+          f.create("unstored", "{mappings:{fields:{'a.b':{type:'string',store:false}}}}");
+      f.upsert(unstored, doc);
+      assertThat(
+              assertThrows(StatusRuntimeException.class, () -> f.query(unstored, highlight))
+                  .getStatus()
+                  .getCode())
+          .isEqualTo(Status.Code.INVALID_ARGUMENT);
+    }
+    try (var f = new Fixture(directory)) {
+      f.ready(replay, 1);
+      assertThat(highlightedTerms(f.query(replay, highlight))).isEqualTo(Map.of(1, List.of()));
+      var repeated =
+          f.create("repeated-highlight-replay", exportMappings(f, replay).getDefinitionJson());
+      f.upsert(repeated, doc);
+      assertThat(highlightedTerms(f.query(repeated, highlight))).isEqualTo(Map.of(1, List.of()));
+    }
+  }
+
+  @Test
+  public void search_partialHighlightProjection_countsOnlyEligibleValues() throws Exception {
+    try (var f = new Fixture(data())) {
+      String literalFirst = "{_id:1,'a.b':'hidden',a:{b:'blue'}}";
+      String nestedFirst = "{_id:2,a:{b:'blue'},'a.b':'hidden'}";
+      String query = "{text:{path:'a.b',query:'blue'},highlight:{path:'a.b',maxCharsToExamine:4}}";
+      var source =
+          f.create(
+              "projection-budget",
+              ALIAS_TYPE_SETS.formatted("{type:'string',store:false}", "{type:'string'}"));
+      f.upsert(source, literalFirst);
+      f.upsert(source, nestedFirst);
+      var replay =
+          f.create("projection-budget-replay", exportMappings(f, source).getDefinitionJson());
+      f.upsert(replay, literalFirst);
+      f.upsert(replay, nestedFirst);
+      var expected = Map.of(1, List.of("blue"), 2, List.of("blue"));
+      assertThat(highlightedTerms(f.query(source, query))).isEqualTo(expected);
+      assertThat(highlightedTerms(f.query(replay, query))).isEqualTo(expected);
+      assertThat(highlightedTerms(f.query(source, query.replace("blue", "hidden"))))
+          .isEqualTo(Map.of(1, List.of(), 2, List.of()));
+    }
+  }
+
+  @Test
+  public void search_splitHighlightProjection_chargesForStoredEmptyValue() throws Exception {
+    try (var f = new Fixture(data())) {
+      var source =
+          f.create(
+              "empty-projection-budget",
+              """
+              {mappings:{fields:{'a.b.c':{type:'string',norms:'omit'},
+                a:{type:'document',fields:{'b.c':{type:'string',store:false},
+                  b:{type:'document',fields:{c:{type:'string'}}}}}}}}
+              """);
+      f.upsert(source, "{_id:1,'a.b.c':'',a:{b:{c:'blue'}}}");
+      f.upsert(source, "{_id:2,a:{b:{c:'blue'}},'a.b.c':''}");
+      String query =
+          "{text:{path:'a.b.c',query:'blue'},highlight:{path:'a.b.c',maxCharsToExamine:%d}}";
+      assertThat(highlightedTerms(f.query(source, query.formatted(4))))
+          .isEqualTo(Map.of(1, List.of(), 2, List.of("blue")));
+      assertThat(highlightedTerms(f.query(source, query.formatted(5))))
+          .isEqualTo(Map.of(1, List.of("blue"), 2, List.of("blue")));
+    }
+  }
+
+  @Test
+  public void searchMeta_facetColumnsAcrossBsonSpellings_countEachDocumentOnce() throws Exception {
+    try (var f = new Fixture(data())) {
+      String mapping =
+          """
+          {numPartitions:2,mappings:{fields:{'a.b':{type:'%sFacet'},
+            a:{type:'document',fields:{b:{type:'%s'}}}}}}
+          """;
+      assertFacetReplay(
+          f,
+          "legacy-number-alias",
+          mapping.formatted("number", "number"),
+          List.of(
+              "{_id:1,'a.b':5}", "{_id:2,a:{b:6}}", "{_id:3,'a.b':7,a:{b:8}}", "{_id:4,'a.b':20}"),
+          "{type:'number',path:'a.b',boundaries:[0,10],default:'other'}",
+          List.of(3, 1));
+      String in = "{$date:'2025-07-01T00:00:00Z'}";
+      String out = "{$date:'2026-07-01T00:00:00Z'}";
+      assertFacetReplay(
+          f,
+          "legacy-date-alias",
+          mapping.formatted("date", "date"),
+          List.of(
+              "{_id:1,'a.b':%s}".formatted(in),
+              "{_id:2,a:{b:%s}}".formatted(in),
+              "{_id:3,'a.b':%1$s,a:{b:%1$s}}".formatted(in),
+              "{_id:4,'a.b':%s}".formatted(out)),
+          """
+          {type:'date',path:'a.b',default:'other',
+           boundaries:[{$date:'2025-01-01T00:00:00Z'},{$date:'2026-01-01T00:00:00Z'}]}
+          """,
+          List.of(3, 1));
+    }
+  }
+
+  @Test
+  public void search_moreLikeThisAcrossPartitions_selectsTermsBeforeFanOut() throws Exception {
+    try (var f = new Fixture(data())) {
+      String mapping =
+          "{numPartitions:2,"
+              + ALIAS_TYPE_SETS
+                  .formatted("{type:'string',norms:'omit'}", "{type:'string'}")
+                  .strip()
+                  .substring(1);
+      var source = f.create("partition-mlt", mapping);
+      String literal = "{_id:1,'a.b':'shared polar'}";
+      String nested = "{_id:3,a:{b:'shared polar'}}";
+      f.upsert(source, literal);
+      assertThat(hitIds(f.query(source, "{moreLikeThis:{like:{'a.b':'shared polar'}}}"))).isEmpty();
+      f.upsert(source, nested);
+      f.upsert(source, "{_id:4,'a.b':'rare',a:{b:'rare'}}");
+      var replay = f.create("partition-mlt-replay", exportMappings(f, source).getDefinitionJson());
+      f.upsert(replay, nested);
+      f.upsert(replay, literal);
+      String query = "{compound:{must:[{moreLikeThis:{like:{a:{b:'shared polar'}}}}]}}";
+      assertThat(hitIds(f.query(source, query))).containsExactly(1, 3);
+      assertThat(hitIds(f.query(replay, query))).containsExactly(1, 3);
+      assertThat(hitIds(f.query(source, "{moreLikeThis:{like:{'a.b':'rare'}}}"))).isEmpty();
+    }
+  }
+
+  @Test
   public void updateIndex_additiveNestedMulti_preservesGenerationAndExistingHits()
       throws Exception {
     assertNestedMultiUpdate(IndexUpdateMode.INDEX_UPDATE_MODE_AUTO);

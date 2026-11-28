@@ -23,7 +23,8 @@ public record StringFieldDefinition(
     boolean storeFlag,
     NormsOptions norms,
     ImmutableMap<String, StringFieldDefinition> multi,
-    boolean emptyPhrasePositions)
+    boolean emptyPhrasePositions,
+    boolean emptyHighlightStorage)
     implements FieldTypeDefinition {
 
   StringFieldDefinition withQueryAliases(StringFieldDefinition other) {
@@ -42,7 +43,8 @@ public record StringFieldDefinition(
         this.storeFlag,
         this.norms,
         aliases,
-        this.emptyPhrasePositions);
+        this.emptyPhrasePositions,
+        this.emptyHighlightStorage);
   }
 
   public static class Fields {
@@ -82,6 +84,9 @@ public record StringFieldDefinition(
 
     private static final Field.Optional<Boolean> EMPTY_PHRASE_POSITIONS =
         Field.builder("emptyPhrasePositions").booleanField().optional().noDefault();
+
+    private static final Field.WithDefault<Boolean> EMPTY_HIGHLIGHT_STORAGE =
+        Field.builder("emptyHighlightStorage").booleanField().optional().withDefault(false);
 
     static final Field.WithDefault<Map<String, StringFieldDefinition>> MULTI =
         Field.builder("multi")
@@ -150,6 +155,7 @@ public record StringFieldDefinition(
         store,
         norms,
         ImmutableMap.copyOf(multi),
+        false,
         false);
   }
 
@@ -162,21 +168,32 @@ public record StringFieldDefinition(
           .getContext()
           .handleSemanticError("emptyPhrasePositions requires docs or freqs postings");
     }
+    boolean store = parser.getField(Fields.STORE).unwrap();
+    boolean emptyHighlightStorage = parser.getField(Fields.EMPTY_HIGHLIGHT_STORAGE).unwrap();
+    if (emptyHighlightStorage && store) {
+      return parser.getContext().handleSemanticError("emptyHighlightStorage requires store:false");
+    }
     return new StringFieldDefinition(
         parser.getField(Fields.ANALYZER).unwrap(),
         parser.getField(Fields.SEARCH_ANALYZER).unwrap(),
         parser.getField(Fields.SIMILARITY).unwrap(),
         parser.getField(Fields.IGNORE_ABOVE).unwrap(),
         options,
-        parser.getField(Fields.STORE).unwrap(),
+        store,
         parser.getField(Fields.NORMS).unwrap(),
         ImmutableMap.copyOf(parser.getField(Fields.MULTI).unwrap()),
-        emptyPhrasePositions);
+        emptyPhrasePositions,
+        emptyHighlightStorage);
   }
 
   boolean hasEmptyPhrasePositions() {
     return this.emptyPhrasePositions
         || this.multi.values().stream().anyMatch(StringFieldDefinition::emptyPhrasePositions);
+  }
+
+  boolean hasEmptyHighlightStorage() {
+    return this.emptyHighlightStorage
+        || this.multi.values().stream().anyMatch(StringFieldDefinition::emptyHighlightStorage);
   }
 
   private static StringFieldDefinition multiFromBson(DocumentParser parser)
@@ -207,6 +224,7 @@ public record StringFieldDefinition(
             .field(Fields.INDEX_OPTIONS, this.indexOptions)
             .field(Fields.STORE, this.storeFlag)
             .field(Fields.NORMS, this.norms)
+            .fieldOmitDefaultValue(Fields.EMPTY_HIGHLIGHT_STORAGE, this.emptyHighlightStorage)
             .field(
                 Fields.EMPTY_PHRASE_POSITIONS,
                 this.emptyPhrasePositions ? Optional.of(true) : Optional.empty());

@@ -8,6 +8,7 @@ import com.xgen.mongot.index.path.string.StringFieldPath;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.operators.MoreLikeThisOperator;
 import com.xgen.mongot.util.FieldPath;
+import com.xgen.mongot.util.QueryCancellation;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -52,6 +53,29 @@ public class MoreLikeThisQueryFactory {
 
   private record Candidate(Query query, float weight) {}
 
+  /** Query-owned term selection shared by the partition query factories. */
+  public static final class TermSelection {
+    private final List<IndexReader> partitions;
+    private final Map<MoreLikeThisOperator, Query> queries = new HashMap<>();
+
+    // The caller owns these readers until every partition has finished constructing its query.
+    public TermSelection(List<IndexReader> partitions) {
+      this.partitions = List.copyOf(partitions);
+    }
+
+    private synchronized Query select(
+        MoreLikeThisOperator operator, MoreLikeThisQueryFactory factory)
+        throws InvalidQueryException {
+      QueryCancellation.check();
+      @Var var query = this.queries.get(operator);
+      if (query == null) {
+        query = factory.selectTerms(operator, this.partitions);
+        this.queries.put(operator, query);
+      }
+      return query;
+    }
+  }
+
   private final SearchQueryFactoryContext context;
   private final QueryAnalyzerWrapper perFieldAnalyzer;
 
@@ -63,6 +87,14 @@ public class MoreLikeThisQueryFactory {
 
   Query fromOperator(
       MoreLikeThisOperator moreLikeThisOperator, SingleQueryContext singleQueryContext)
+      throws InvalidQueryException {
+    var selection = singleQueryContext.getTermSelection();
+    return selection.isPresent()
+        ? selection.get().select(moreLikeThisOperator, this)
+        : selectTerms(moreLikeThisOperator, List.of(singleQueryContext.getIndexReader()));
+  }
+
+  private Query selectTerms(MoreLikeThisOperator moreLikeThisOperator, List<IndexReader> readers)
       throws InvalidQueryException {
     var like = moreLikeThisOperator.like();
 
@@ -84,7 +116,7 @@ public class MoreLikeThisQueryFactory {
               .flatMap(Collection::stream)
               .distinct()
               .collect(Collectors.groupingBy(FieldName::withoutStringLayout));
-      if (layouts.values().stream().anyMatch(fields -> fields.size() > 1)) {
+      if (readers.size() > 1 || layouts.values().stream().anyMatch(fields -> fields.size() > 1)) {
         var logicalFields = new HashMap<FieldPath, List<String>>();
         fieldToLuceneFieldName.forEach(
             (path, physical) -> {
@@ -92,12 +124,10 @@ public class MoreLikeThisQueryFactory {
               logicalFields.put(path, names);
             });
         return likeAcrossLayouts(
-            singleQueryContext.getIndexReader(),
-            layouts,
-            getLuceneMoreLikeThisInput(inputFieldAndTextPairs, logicalFields));
+            readers, layouts, getLuceneMoreLikeThisInput(inputFieldAndTextPairs, logicalFields));
       }
       MoreLikeThis moreLikeThis =
-          createLuceneMoreLikeThis(singleQueryContext, fieldToLuceneFieldName);
+          createLuceneMoreLikeThis(readers.getFirst(), fieldToLuceneFieldName);
       return moreLikeThis.like(
           getLuceneMoreLikeThisInput(inputFieldAndTextPairs, fieldToLuceneFieldName));
     } catch (IOException e) {
@@ -109,20 +139,26 @@ public class MoreLikeThisQueryFactory {
   // Use Lucene's MLT frequency, IDF and term limits, with one candidate per logical field/term.
   // Counting the disjunction counts a document once, even if both layouts contain the term.
   private Query likeAcrossLayouts(
-      IndexReader reader, Map<String, List<String>> layouts, Map<String, Collection<Object>> input)
+      List<IndexReader> readers,
+      Map<String, List<String>> layouts,
+      Map<String, Collection<Object>> input)
       throws IOException {
-    var searcher = new IndexSearcher(reader);
-    searcher.setQueryCache(null);
+    var searchers = readers.stream().map(MoreLikeThisQueryFactory::termSelectionSearcher).toList();
+    long numDocs = readers.stream().mapToLong(IndexReader::numDocs).sum();
     var best = new PriorityQueue<Candidate>(Comparator.comparingDouble(Candidate::weight));
     for (var field : input.entrySet()) {
       var physicalFields = layouts.get(field.getKey());
       for (var term : exampleTermFrequencies(field.getKey(), field.getValue()).entrySet()) {
+        QueryCancellation.check();
         var clauses = new BooleanQuery.Builder();
         var queries = new ArrayList<Query>();
         @Var long physicalDocFreq = 0;
         for (String physical : physicalFields) {
           var key = new Term(physical, term.getKey());
-          int frequency = reader.docFreq(key);
+          @Var long frequency = 0;
+          for (var reader : readers) {
+            frequency += reader.docFreq(key);
+          }
           if (frequency > 0) {
             physicalDocFreq += frequency;
             var query = new TermQuery(key);
@@ -133,14 +169,15 @@ public class MoreLikeThisQueryFactory {
         if (physicalDocFreq < MIN_DOCUMENT_FREQUENCY) {
           continue;
         }
-        int docFreq =
-            physicalFields.size() == 1
-                ? Math.toIntExact(physicalDocFreq)
-                : searcher.count(queries.size() == 1 ? queries.getFirst() : clauses.build());
+        long docFreq =
+            readers.size() == 1 && physicalFields.size() == 1
+                ? physicalDocFreq
+                : countDocuments(
+                    searchers, queries.size() == 1 ? queries.getFirst() : clauses.build());
         if (docFreq < MIN_DOCUMENT_FREQUENCY) {
           continue;
         }
-        float weight = term.getValue() * TERM_SELECTION_SIMILARITY.idf(docFreq, reader.numDocs());
+        float weight = term.getValue() * TERM_SELECTION_SIMILARITY.idf(docFreq, numDocs);
         if (best.size() < MoreLikeThis.DEFAULT_MAX_QUERY_TERMS
             || weight > best.element().weight()) {
           best.add(new Candidate(StringPathQuery.combineFields(queries), weight));
@@ -153,6 +190,26 @@ public class MoreLikeThisQueryFactory {
     var result = new BooleanQuery.Builder();
     best.forEach(candidate -> result.add(candidate.query(), BooleanClause.Occur.SHOULD));
     return result.build();
+  }
+
+  private static IndexSearcher termSelectionSearcher(IndexReader reader) {
+    var searcher = new IndexSearcher(reader);
+    searcher.setQueryCache(null);
+    searcher.setTimeout(
+        () -> {
+          QueryCancellation.check();
+          return false;
+        });
+    return searcher;
+  }
+
+  private static long countDocuments(List<IndexSearcher> searchers, Query term) throws IOException {
+    @Var long count = 0;
+    for (var searcher : searchers) {
+      QueryCancellation.check();
+      count += searcher.count(term);
+    }
+    return count;
   }
 
   private Map<String, Integer> exampleTermFrequencies(String field, Collection<Object> values)
@@ -192,13 +249,12 @@ public class MoreLikeThisQueryFactory {
 
   /** Lucene's MoreLikeThis needs a specific setup, and we do that in this method. */
   private MoreLikeThis createLuceneMoreLikeThis(
-      SingleQueryContext singleQueryContext, Map<FieldPath, List<String>> fieldToLuceneFieldName)
-      throws IOException {
+      IndexReader reader, Map<FieldPath, List<String>> fieldToLuceneFieldName) throws IOException {
 
     String[] fieldNames =
         fieldToLuceneFieldName.values().stream().flatMap(Collection::stream).toArray(String[]::new);
 
-    MoreLikeThis moreLikeThis = new MoreLikeThis(singleQueryContext.getIndexReader());
+    MoreLikeThis moreLikeThis = new MoreLikeThis(reader);
 
     // Lucene's default is 2, so if a word appears only once in "like", we'll ignore it, which is
     // a bad idea in practice. By setting to 0 we don't use minTermFreq at all.

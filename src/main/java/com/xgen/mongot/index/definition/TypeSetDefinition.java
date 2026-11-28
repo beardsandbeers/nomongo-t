@@ -52,6 +52,11 @@ public record TypeSetDefinition(String name, List<FieldTypeDefinition> types)
               "emptyPhrasePositions describes a static string mapping and cannot be used in a type"
                   + " set");
     }
+    if (field instanceof StringFieldDefinition string && string.hasEmptyHighlightStorage()) {
+      return parser
+          .getContext()
+          .handleSemanticError("emptyHighlightStorage cannot be used in a type set");
+    }
     return field;
   }
 

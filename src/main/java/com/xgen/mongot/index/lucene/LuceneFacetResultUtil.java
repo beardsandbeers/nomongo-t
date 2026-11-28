@@ -29,7 +29,7 @@ public class LuceneFacetResultUtil {
       throws InvalidQueryException, IOException {
     String name = context.getBoundaryFacetPath(facet, root);
     var mixed =
-        context.numericBucketOrdinals(facet, root, context.getBoundaryFacetFieldType(facet, root));
+        context.boundaryBucketOrdinals(facet, root, context.getBoundaryFacetFieldType(facet, root));
     return mixed.isPresent()
         ? new LongRangeFacetCounts(
             name, mixed.get(), collector, LuceneFacetContext.ordinalRanges(facet))

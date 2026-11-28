@@ -196,7 +196,10 @@ public final class SearchIndexDefinition implements IndexDefinition {
                 field.numberFieldDefinition().flatMap(NumberFieldDefinition::comparison).isPresent()
                     || field
                         .stringFieldDefinition()
-                        .filter(StringFieldDefinition::hasEmptyPhrasePositions)
+                        .filter(
+                            string ->
+                                string.hasEmptyPhrasePositions()
+                                    || string.hasEmptyHighlightStorage())
                         .isPresent()
                     || field
                         .documentFieldDefinition()

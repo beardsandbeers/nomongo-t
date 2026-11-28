@@ -10,6 +10,7 @@ import org.apache.lucene.analysis.tokenattributes.OffsetAttribute;
 import org.apache.lucene.analysis.tokenattributes.PositionIncrementAttribute;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.FieldType;
+import org.apache.lucene.document.StoredField;
 import org.apache.lucene.index.IndexOptions;
 import org.jetbrains.annotations.Nullable;
 
@@ -61,11 +62,16 @@ final class StoredHighlightField {
             return streams.tokens(analyzer);
           }
         });
+    String projection = FieldName.storedHighlightField(physical);
+    if (value.isEmpty() || !eligibleForStorage) {
+      // Write the marker immediately before its empty slot. Older readers still see the
+      // same sequence of stored strings and the same offset stream.
+      document.put(
+          new StoredField(
+              FieldName.highlightStorageMarker(projection), eligibleForStorage ? 1 : 0));
+    }
     document.put(
-        new Field(
-            FieldName.storedHighlightField(physical),
-            eligibleForStorage ? value : "",
-            HIGHLIGHT_TYPE) {
+        new Field(projection, eligibleForStorage ? value : "", HIGHLIGHT_TYPE) {
           @Override
           public TokenStream tokenStream(Analyzer analyzer, TokenStream reuse) {
             TokenStream tokens = streams.tokens(analyzer);

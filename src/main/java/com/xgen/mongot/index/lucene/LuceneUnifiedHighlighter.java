@@ -356,15 +356,31 @@ class LuceneUnifiedHighlighter {
               .toList();
       var splitFields = new HashMap<String, Integer>();
       logicalFields.forEach(field -> splitFields.merge(field, 1, Integer::sum));
+      boolean[] projected = new boolean[fields.length];
+      for (int i = 0; i < fields.length; i++) {
+        projected[i] = !FieldName.highlightSource(fields[i]).equals(fields[i]);
+      }
       if (splitFields.size() == fields.length
           && Arrays.stream(fields)
-              .allMatch(field -> field.equals(this.storedLuceneFieldNameMap.get(field)))) {
+              .allMatch(
+                  field ->
+                      field.equals(this.storedLuceneFieldNameMap.get(field))
+                          && field.equals(FieldName.highlightSource(field)))) {
         return super.newLimitedStoredFieldsVisitor(fields);
       }
       var targets = storedFieldTargets(fields, this.storedLuceneFieldNameMap);
+      var markers = ImmutableListMultimap.<String, Integer>builder();
+      for (int i = 0; i < fields.length; i++) {
+        if (projected[i]) {
+          markers.put(FieldName.highlightStorageMarker(fields[i]), i);
+        }
+      }
+      var markerTargets = markers.build();
       return new LimitedStoredFieldVisitor(fields, '\0', getMaxLength()) {
         private CharSequence[] documentValues = new CharSequence[0];
         private final Map<String, Integer> examined = new HashMap<>();
+        private final boolean[] hasMarker = new boolean[fields.length];
+        private final boolean[] omittedMarker = new boolean[fields.length];
 
         @Override
         public Status needsField(FieldInfo info) {
@@ -372,10 +388,14 @@ class LuceneUnifiedHighlighter {
           if (this.values != this.documentValues) {
             this.documentValues = this.values;
             this.examined.clear();
+            Arrays.fill(this.hasMarker, false);
+          }
+          if (markerTargets.containsKey(info.name)) {
+            return Status.YES;
           }
           for (int index : targets.get(info.name)) {
             var value = this.values[index];
-            if ((value == null || value.length() < this.maxLength)
+            if ((projected[index] || value == null || value.length() < this.maxLength)
                 && this.examined.getOrDefault(logicalFields.get(index), 0) < this.maxLength) {
               return Status.YES;
             }
@@ -387,27 +407,49 @@ class LuceneUnifiedHighlighter {
         public void stringField(FieldInfo info, String value) throws IOException {
           for (int index : targets.get(info.name)) {
             String logical = logicalFields.get(index);
-            if (this.values[index] != null && this.values[index].length() >= this.maxLength) {
-              continue;
-            }
             this.currentField = index;
-            if (splitFields.get(logical) == 1) {
+            if (!projected[index] && splitFields.get(logical) == 1) {
               super.stringField(info, value);
-              continue;
+            } else {
+              // Unmarked slots written before the fix retain their previous interpretation.
+              boolean omitted =
+                  this.hasMarker[index]
+                      ? this.omittedMarker[index]
+                      : projected[index] && value.isEmpty() && splitFields.get(logical) > 1;
+              this.hasMarker[index] = false;
+              append(index, value, omitted);
             }
-            int used = this.examined.getOrDefault(logical, 0);
-            if (used >= this.maxLength) {
-              continue;
-            }
-            // The projection leaves empty slots for unstored text so its offsets stay aligned.
-            if (value.isEmpty()
-                && !FieldName.highlightSource(fields[index]).equals(fields[index])) {
-              super.stringField(info, value);
-              continue;
-            }
-            int separator = this.examined.containsKey(logical) ? 1 : 0;
-            int length = Math.min(value.length(), this.maxLength - used - separator);
-            super.stringField(info, value.substring(0, length));
+          }
+        }
+
+        @Override
+        public void intField(FieldInfo info, int value) {
+          for (int index : markerTargets.get(info.name)) {
+            this.hasMarker[index] = true;
+            this.omittedMarker[index] = value == 0;
+          }
+        }
+
+        private void append(int index, String value, boolean omitted) {
+          String logical = logicalFields.get(index);
+          int used = this.examined.getOrDefault(logical, 0);
+          if (used >= this.maxLength) {
+            return;
+          }
+          int separator = !omitted && this.examined.containsKey(logical) ? 1 : 0;
+          int length = Math.min(value.length(), this.maxLength - used - separator);
+          // Keep physical separators for offsets. Only separators between eligible values
+          // consume the public character budget, even across different physical fields.
+          var previous = this.values[index];
+          this.values[index] =
+              previous == null
+                  ? value.substring(0, length)
+                  : (previous instanceof StringBuilder builder
+                          ? builder
+                          : new StringBuilder(previous))
+                      .append(this.valueSeparator)
+                      .append(value, 0, length);
+          if (!omitted) {
             this.examined.put(logical, used + separator + length);
           }
         }

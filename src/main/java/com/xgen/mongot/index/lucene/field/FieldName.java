@@ -495,9 +495,14 @@ public class FieldName {
   }
 
   private static final String HIGHLIGHT_PREFIX = "$meta/storedHighlight/";
+  private static final String HIGHLIGHT_STORAGE_PREFIX = "$meta/highlightStorage/";
 
   public static String storedHighlightField(String physical) {
     return HIGHLIGHT_PREFIX + physical;
+  }
+
+  public static String highlightStorageMarker(String projection) {
+    return HIGHLIGHT_STORAGE_PREFIX + projection;
   }
 
   public static String highlightSource(String field) {

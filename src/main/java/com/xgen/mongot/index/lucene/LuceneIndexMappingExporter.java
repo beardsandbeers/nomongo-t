@@ -855,12 +855,12 @@ public final class LuceneIndexMappingExporter {
         case StringFieldDefinition string -> {
           fixStringAnalysis(
               mapping, FieldName.TypeField.STRING.getLuceneFieldName(path, embeddedRoot));
-          preserveEmptyPhrasePositions(mapping, string, new StringFieldPath(path), embeddedRoot);
+          preserveStringQueryCapabilities(mapping, string, new StringFieldPath(path), embeddedRoot);
           for (String name : string.multi().keySet()) {
             var multi = mapping.getDocument("multi").getDocument(name);
             fixStringAnalysis(
                 multi, FieldName.MultiField.getLuceneFieldName(path, name, embeddedRoot));
-            preserveEmptyPhrasePositions(
+            preserveStringQueryCapabilities(
                 multi,
                 string.multi().get(name),
                 new StringMultiFieldPath(path, name),
@@ -915,7 +915,7 @@ public final class LuceneIndexMappingExporter {
         && this.analyzers.resolve(field.name).isEmpty();
   }
 
-  private void preserveEmptyPhrasePositions(
+  private void preserveStringQueryCapabilities(
       BsonDocument output,
       StringFieldDefinition string,
       StringPath path,
@@ -924,6 +924,12 @@ public final class LuceneIndexMappingExporter {
         && this.resolver.stringLayouts(path, root).stream()
             .anyMatch(layout -> layout.options().containsPositionInfo())) {
       output.put("emptyPhrasePositions", BsonBoolean.TRUE);
+    }
+    if (!string.storeFlag()
+        && this.resolver
+            .getStringFieldDefinition(path, root, StringFieldDefinition::storeFlag)
+            .isPresent()) {
+      output.put("emptyHighlightStorage", BsonBoolean.TRUE);
     }
   }
 
