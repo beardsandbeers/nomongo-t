@@ -90,12 +90,22 @@ public class RpcDispatcherTest {
           assertThrows(ExecutionException.class, () -> first.result.get(5, TimeUnit.SECONDS));
       assertThat(((StatusRuntimeException) cancelled.getCause()).getStatus().getCode())
           .isEqualTo(Status.Code.CANCELLED);
+      awaitAdmissionRelease(dispatcher);
       var next = new Response<String>();
       dispatcher.async(1, next, () -> CompletableFuture.completedFuture("accepted"));
       assertThat(next.result.get(5, TimeUnit.SECONDS)).isEqualTo("accepted");
     } finally {
       pending.complete("cleanup");
     }
+  }
+
+  // A response observer completes before the dispatcher's finally block releases admission.
+  static void awaitAdmissionRelease(RpcDispatcher dispatcher) throws Exception {
+    var permitsField = RpcDispatcher.class.getDeclaredField("requests");
+    permitsField.setAccessible(true);
+    var permits = (java.util.concurrent.Semaphore) permitsField.get(dispatcher);
+    assertThat(permits.tryAcquire(5, TimeUnit.SECONDS)).isTrue();
+    permits.release();
   }
 
   private static final class Response<T> implements StreamObserver<T> {

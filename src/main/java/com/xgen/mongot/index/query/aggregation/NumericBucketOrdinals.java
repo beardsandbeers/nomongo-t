@@ -23,7 +23,13 @@ import org.bson.BsonNumber;
  * without buffering a document's values.
  */
 public final class NumericBucketOrdinals extends MultiLongValuesSource {
-  public record Column(String name, ImmutableLongArray edges) {
+  private static final long LEGACY_NAN = LuceneDoubleConversionUtils.toLong(Double.NaN);
+
+  public record Column(String name, ImmutableLongArray edges, boolean legacyDoubleOrder) {
+    public Column(String name, ImmutableLongArray edges) {
+      this(name, edges, false);
+    }
+
     /** Encodes BSON boundaries for a V2 numeric column without losing integer precision. */
     public static Column exactNumeric(
         FieldPath path, Optional<FieldPath> root, TypeField type, List<BsonNumber> boundaries) {
@@ -44,7 +50,7 @@ public final class NumericBucketOrdinals extends MultiLongValuesSource {
           edges.add(
               type == TypeField.NUMBER_DOUBLE_V2
                   ? LuceneDoubleConversionUtils.toMqlSortableLong(ceiling)
-                  : LuceneDoubleConversionUtils.toLong(ceiling));
+                  : legacyDoubleKey(ceiling));
         } else if (!boundary.isDouble()) {
           edges.add(boundary.longValue());
         } else {
@@ -58,7 +64,11 @@ public final class NumericBucketOrdinals extends MultiLongValuesSource {
           }
         }
       }
-      return new Column(name, edges.build());
+      return new Column(name, edges.build(), type == TypeField.NUMBER_DOUBLE_FACET);
+    }
+
+    private static long legacyDoubleKey(double value) {
+      return Double.isNaN(value) ? Long.MIN_VALUE : LuceneDoubleConversionUtils.toLong(value);
     }
 
     long bucket(long value) {
@@ -97,6 +107,7 @@ public final class NumericBucketOrdinals extends MultiLongValuesSource {
     private final SortedNumericDocValues values;
     private int remaining;
     private long next;
+    private int leadingNaNs;
 
     Cursor(Column column, LeafReaderContext leaf) throws IOException {
       this.column = column;
@@ -105,6 +116,18 @@ public final class NumericBucketOrdinals extends MultiLongValuesSource {
 
     int position(int doc) throws IOException {
       this.remaining = this.values.advanceExact(doc) ? this.values.docValueCount() : 0;
+      // Legacy doubles store NaNs last. Emit them first to preserve MongoDB's ordering across
+      // all the columns, including multi-valued documents in indexes written before this change.
+      this.leadingNaNs = 0;
+      if (this.column.legacyDoubleOrder() && this.remaining > 1) {
+        for (int i = 0; i < this.remaining; ++i) {
+          if (this.values.nextValue() == LEGACY_NAN) {
+            this.leadingNaNs = this.remaining - i;
+            break;
+          }
+        }
+        this.values.advanceExact(doc);
+      }
       readNext();
       return this.remaining;
     }
@@ -117,8 +140,17 @@ public final class NumericBucketOrdinals extends MultiLongValuesSource {
     }
 
     private void readNext() throws IOException {
-      this.next =
-          this.remaining == 0 ? Long.MAX_VALUE : this.column.bucket(this.values.nextValue());
+      if (this.remaining == 0) {
+        this.next = Long.MAX_VALUE;
+      } else if (this.leadingNaNs > 0) {
+        this.leadingNaNs--;
+        this.next = this.column.bucket(Long.MIN_VALUE);
+      } else {
+        long value = this.values.nextValue();
+        this.next =
+            this.column.bucket(
+                this.column.legacyDoubleOrder() && value == LEGACY_NAN ? Long.MIN_VALUE : value);
+      }
     }
   }
 

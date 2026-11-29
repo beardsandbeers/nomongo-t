@@ -65,6 +65,27 @@ public class SearchMergingBatchProducerTest {
   @DataPoints
   public static ResultFactory[] testData = {SearchResult::new, VectorSearchResult::create};
 
+  @Test
+  public void getNextBatch_softBudgetTooSmall_keepsTheHitForALargerBatch() throws Exception {
+    var options = BatchCursorOptionsBuilder.builder().batchSize(1).build();
+    var producer =
+        createProducer(
+            new MockSearchManager(1),
+            new AdjustableBatchSizeStrategy(1, false),
+            SearchResult::new,
+            0);
+    try (var merged = new SearchMergingBatchProducer(List.of(producer))) {
+      merged.execute(Bytes.ofBytes(8), options);
+      var first = merged.getNextBatch(Bytes.ofBytes(8));
+
+      merged.execute(CursorConfig.DEFAULT_BSON_SIZE_SOFT_LIMIT, options);
+      var second = merged.getNextBatch(CursorConfig.DEFAULT_BSON_SIZE_SOFT_LIMIT);
+
+      Assert.assertTrue(first.isEmpty());
+      Assert.assertEquals(1, second.size());
+    }
+  }
+
   @Theory
   public void testGetSingleBatch(ResultFactory resultFactory) throws Exception {
     int batchSize = 25;

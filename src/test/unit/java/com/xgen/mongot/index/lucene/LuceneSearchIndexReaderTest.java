@@ -344,7 +344,7 @@ public class LuceneSearchIndexReaderTest {
     // critical section in query().
     ConcurrencyTestUtils.assertCanBeInvokedConcurrently(
         this.queryFactory,
-        factory -> factory.createQuery(any(), any(), any(), any()),
+        factory -> factory.createQuery(any(), any(), any(), any(), any()),
         () -> executeQuery(queryType));
   }
 
@@ -388,7 +388,7 @@ public class LuceneSearchIndexReaderTest {
     // critical section in query().
     ConcurrencyTestUtils.assertCannotBeInvokedConcurrently(
         this.queryFactory,
-        factory -> factory.createQuery(any(), any(), any(), any()),
+        factory -> factory.createQuery(any(), any(), any(), any(), any()),
         () -> executeQuery(queryType),
         this.reader::close);
   }

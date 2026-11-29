@@ -73,6 +73,16 @@ class StringPathQuery {
       boolean positions,
       CheckedFunction<StringPathQuery, ? extends Query, InvalidQueryException> build)
       throws InvalidQueryException {
+    return acrossOptionalFields(context, root, positions, field -> Optional.of(build.apply(field)))
+        .orElseGet(MatchNoDocsQuery::new);
+  }
+
+  Optional<Query> acrossOptionalFields(
+      SearchQueryFactoryContext context,
+      Optional<FieldPath> root,
+      boolean positions,
+      CheckedFunction<StringPathQuery, Optional<Query>, InvalidQueryException> build)
+      throws InvalidQueryException {
     var fields = context.stringFields(this.path, root, positions);
     if (fields.size() == 1 && fields.getFirst().equals(fieldName(root))) {
       return build.apply(this);
@@ -80,10 +90,12 @@ class StringPathQuery {
     var queries = new ArrayList<Query>();
     var withPositions = positions ? fields : context.stringFields(this.path, root, true);
     for (String field : fields) {
-      var query = build.apply(forField(field));
-      queries.add(withPositions.contains(field) ? query : withoutPositionalClauses(query));
+      build
+          .apply(forField(field))
+          .ifPresent(
+              q -> queries.add(withPositions.contains(field) ? q : withoutPositionalClauses(q)));
     }
-    return combineFields(queries);
+    return queries.isEmpty() ? Optional.empty() : Optional.of(combineFields(queries));
   }
 
   /** Term branches of a synonym graph can match docs-only postings. Phrase branches cannot. */

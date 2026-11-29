@@ -1,12 +1,11 @@
 package com.xgen.mongot.index.lucene;
 
-import static com.xgen.mongot.util.Check.checkState;
-
 import com.google.errorprone.annotations.Var;
 import com.xgen.mongot.cursor.batch.BatchCursorOptions;
 import com.xgen.mongot.cursor.batch.BatchSizeStrategy;
 import com.xgen.mongot.index.BatchProducer;
 import com.xgen.mongot.index.IndexMetricsUpdater;
+import com.xgen.mongot.index.SearchResultTooLargeException;
 import com.xgen.mongot.index.VectorSearchResult;
 import com.xgen.mongot.util.Bytes;
 import com.xgen.mongot.util.bson.BsonArrayBuilder;
@@ -92,10 +91,9 @@ public class LuceneVectorSearchBatchProducer implements BatchProducer {
     this.metricsUpdater.getBatchDocumentCount().record(builder.getDocumentCount());
     this.metricsUpdater.getBatchDataSize().record(builder.getDataSize().toBytes());
 
-    checkState(
-        this.nextResultIndex >= this.allResults.size() || builder.getDocumentCount() > 0,
-        "Search result output exceeds BSON size limit");
-
+    if (this.nextResultIndex < this.allResults.size() && builder.getDocumentCount() == 0) {
+      throw new SearchResultTooLargeException();
+    }
     return batch;
   }
 

@@ -624,6 +624,17 @@ public class FacetCollectorTest {
           "must be within bounds", BsonParseException.class, () -> FacetCollector.fromBson(parser));
     }
 
+    @Test
+    public void fromBson_numericBoundariesNeedTwoDifferentOrders_rejectsWholeList() {
+      var definition = BsonDocument.parse("{type:'number',path:'x',boundaries:[-1.0,NaN,1.0]}");
+      var parser = BsonDocumentParser.fromRoot(definition).build();
+
+      TestUtils.assertThrows(
+          "must be distinct numbers in ascending order",
+          BsonParseException.class,
+          () -> FacetDefinition.fromBson(parser));
+    }
+
     /** When allow10k is false, number facet boundaries length 2000 throws BsonParseException. */
     @Test
     public void numericFacetBoundaries2000_fromBsonWithAllow10kFalse_throwsBsonParseException() {

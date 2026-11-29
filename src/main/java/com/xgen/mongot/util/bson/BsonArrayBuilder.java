@@ -42,7 +42,7 @@ public class BsonArrayBuilder {
    */
   public boolean append(RawBsonDocument element) {
 
-    var nextElementSize = getNextElementSize(element);
+    var nextElementSize = encodedElementSize(this.array.size(), element);
 
     if (this.total.add(nextElementSize).compareTo(this.limit) > 0) {
       return false;
@@ -71,19 +71,9 @@ public class BsonArrayBuilder {
    * element's ordinal array position. We are taking this into account to calculate the total size
    * precisely.
    */
-  private Bytes getNextElementSize(RawBsonDocument element) {
-    var elementSize = Bytes.ofBytes(element.getByteBuffer().remaining());
-    return elementSize.add(getNextKeySize());
-  }
-
-  /** Returns the size of the next key ordinal number in UTF-8 string representation. */
-  private Bytes getNextKeySize() {
-
-    var keySize =
-        this.array.isEmpty()
-            ? Bytes.ofBytes(1)
-            : Bytes.ofBytes((int) Math.log10(this.array.size()) + 1);
-
-    return keySize.add(ARRAY_KEY_OVERHEAD_BYTES);
+  public static Bytes encodedElementSize(int index, RawBsonDocument element) {
+    int keySize = index == 0 ? 1 : (int) Math.log10(index) + 1;
+    return Bytes.ofBytes((long) element.getByteBuffer().remaining() + keySize)
+        .add(ARRAY_KEY_OVERHEAD_BYTES);
   }
 }

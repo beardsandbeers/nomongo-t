@@ -3,8 +3,10 @@ package com.xgen.mongot.standalone.server;
 import com.google.errorprone.annotations.Var;
 import com.google.protobuf.ByteString;
 import com.xgen.mongot.cursor.CursorQuery;
+import com.xgen.mongot.cursor.MongotCursorNotFoundException;
 import com.xgen.mongot.cursor.batch.BatchCursorOptions;
 import com.xgen.mongot.cursor.batch.QueryCursorOptions;
+import com.xgen.mongot.index.SearchResultTooLargeException;
 import com.xgen.mongot.index.lucene.explain.explainers.MetadataFeatureExplainer;
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.index.lucene.explain.tracing.ExplainTooLargeException;
@@ -13,7 +15,6 @@ import com.xgen.mongot.index.query.QueryOptimizationFlags;
 import com.xgen.mongot.index.query.SearchQuery;
 import com.xgen.mongot.index.query.VectorSearchQuery;
 import com.xgen.mongot.standalone.StandaloneBson;
-import com.xgen.mongot.standalone.catalog.StandaloneDefinitionValidator;
 import com.xgen.mongot.standalone.grpc.ExplainVerbosity;
 import com.xgen.mongot.standalone.grpc.GetMoreRequest;
 import com.xgen.mongot.standalone.grpc.KillCursorRequest;
@@ -36,6 +37,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import org.bson.BsonDocument;
+import org.jetbrains.annotations.Nullable;
 
 /** Public queries using ordinary mongot parsers, readers and snapshot-pinning cursors. */
 final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
@@ -68,6 +70,7 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
     private final com.xgen.mongot.config.manager.GenerationReadLeases.Lease readLease;
     private final Optional<StandaloneJoinPlanner.Plan> joinPlan;
     private final CursorCancellation cancellation;
+    @Nullable private StandaloneQueryBatch pending;
     private volatile long lastAccess = System.nanoTime();
 
     private Lease(
@@ -231,23 +234,15 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
         joinPlan.verifyDependencies();
       }
       cancellation.check();
-      var batch =
-          this.runtime
-              .cursors()
-              .getNextBatch(
-                  cursorId,
-                  Bytes.ofBytes(4 * 1024 * 1024),
-                  new BatchCursorOptions(Optional.empty(), Optional.of(size)));
+      var batch = fetchBatch(cursorId, size, plannerOnly);
       cancellation.check();
       var response =
-          QueryResponse.newBuilder()
-              .setGenerationId(generationId)
-              .setBatchBson(
-                  encode(
-                      new BsonDocument(
-                          "results", plannerOnly ? new org.bson.BsonArray() : batch.batch)))
-              .setMetadataBson(encode(cursor.metaResults.applyAggregationLimit().toBson()));
-      batch.explainResult.ifPresent(explain -> response.setExplainBson(encode(explain.toBson())));
+          batch.take(
+              cursorId,
+              generationId,
+              StandaloneQueryBatch.encode(cursor.metaResults.applyAggregationLimit().toBson()),
+              size,
+              responseLimit());
       if (joinPlan != null) {
         joinPlan.verifyDependencies();
       }
@@ -256,7 +251,7 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
             .withDescription("Query generation was retired")
             .asRuntimeException();
       }
-      if (!plannerOnly && !batch.exhausted) {
+      if (response.getCursorId() != 0) {
         var lease =
             new Lease(
                 StandaloneAuthInterceptor.principal().name(),
@@ -266,6 +261,7 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
                 Optional.ofNullable(joinPlan),
                 cancellation);
         synchronized (lease) {
+          lease.pending = batch.hasBufferedHits() ? batch : null;
           this.leases.put(cursorId, lease);
           // Transfer cleanup ownership before callbacks can run or registration can fail.
           // The same monitor keeps retirement from closing the plan during registration.
@@ -283,10 +279,9 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
           if (joinPlan != null) {
             joinPlan.verifyDependencies();
           }
-          response.setCursorId(cursorId);
         }
       }
-      return response.build();
+      return response;
     } catch (Exception e) {
       if (cursorLease != null) {
         release(cursorId, cursorLease);
@@ -331,19 +326,20 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
   QueryResponse nextBatch(GetMoreRequest request) {
     var lease = requireLease(request.getCursorId());
     synchronized (lease) {
-      try (var unused =
-              Explain.setup(this.runtime.cursors().getExplainQueryState(request.getCursorId()));
-          var scope = QueryCancellation.openScope(lease.cancellation::check)) {
+      try (var scope = QueryCancellation.openScope(lease.cancellation::check)) {
+        if (this.leases.get(request.getCursorId()) != lease) {
+          throw Status.NOT_FOUND.withDescription("Cursor was closed").asRuntimeException();
+        }
         lease.cancellation.activate(Context.current());
         lease.joinPlan.ifPresent(plan -> plan.activate(lease.cancellation::check));
-        var batch =
-            this.runtime
-                .cursors()
-                .getNextBatch(
-                    request.getCursorId(),
-                    Bytes.ofBytes(4 * 1024 * 1024),
-                    new BatchCursorOptions(
-                        Optional.empty(), Optional.of(batchSize(request.getBatchSize()))));
+        int size = batchSize(request.getBatchSize());
+        @Var StandaloneQueryBatch batch = lease.pending;
+        if (batch == null) {
+          try (var unused =
+              Explain.setup(this.runtime.cursors().getExplainQueryState(request.getCursorId()))) {
+            batch = fetchBatch(request.getCursorId(), size, false);
+          }
+        }
         lease.cancellation.check();
         lease.joinPlan.ifPresent(StandaloneJoinPlanner.Plan::verifyDependencies);
         if (lease.readLease.retired()) {
@@ -352,16 +348,14 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
               .asRuntimeException();
         }
         lease.lastAccess = System.nanoTime();
-        if (batch.exhausted) {
+        var response =
+            batch.take(
+                request.getCursorId(), lease.generation, ByteString.EMPTY, size, responseLimit());
+        lease.pending = batch.hasBufferedHits() ? batch : null;
+        if (response.getCursorId() == 0) {
           release(request.getCursorId(), lease);
         }
-        var response =
-            QueryResponse.newBuilder()
-                .setCursorId(batch.exhausted ? 0 : request.getCursorId())
-                .setGenerationId(lease.generation)
-                .setBatchBson(encode(new BsonDocument("results", batch.batch)));
-        batch.explainResult.ifPresent(explain -> response.setExplainBson(encode(explain.toBson())));
-        return response.build();
+        return response;
       } catch (Exception e) {
         release(request.getCursorId(), lease);
         throw queryError(e);
@@ -454,7 +448,8 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
             synchronized (lease) {
               if (lease.lastAccess < cutoff
                   || lease.readLease.retired()
-                  || !this.runtime.cursors().isDirectCursor(id)) {
+                  || ((lease.pending == null || !lease.pending.engineExhausted())
+                      && !this.runtime.cursors().isDirectCursor(id))) {
                 release(id, lease);
               }
             }
@@ -490,14 +485,20 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
     }
   }
 
-  private ByteString encode(BsonDocument document) {
-    byte[] bytes = StandaloneDefinitionValidator.encode(document);
-    if (bytes.length > this.runtime.config().documentLimits().maxBatchBytes()) {
-      throw Status.RESOURCE_EXHAUSTED
-          .withDescription("Query response exceeds the configured byte limit")
-          .asRuntimeException();
-    }
-    return ByteString.copyFrom(bytes);
+  private int responseLimit() {
+    return this.runtime.config().documentLimits().maxBatchBytes();
+  }
+
+  private StandaloneQueryBatch fetchBatch(long cursorId, int size, boolean plannerOnly)
+      throws MongotCursorNotFoundException, IOException {
+    var batch =
+        this.runtime
+            .cursors()
+            .getNextBatch(
+                cursorId,
+                Bytes.ofBytes(responseLimit()),
+                BatchCursorOptions.withHardByteLimit(size));
+    return new StandaloneQueryBatch(batch, plannerOnly);
   }
 
   private static int batchSize(int requested) {
@@ -527,12 +528,12 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
     if (e instanceof io.grpc.StatusRuntimeException status) {
       return status;
     }
-    if (e instanceof com.xgen.mongot.cursor.MongotCursorNotFoundException) {
+    if (e instanceof MongotCursorNotFoundException) {
       return Status.NOT_FOUND
           .withDescription("Cursor expired or its index was dropped")
           .asRuntimeException();
     }
-    if (e instanceof ExplainTooLargeException) {
+    if (e instanceof ExplainTooLargeException || e instanceof SearchResultTooLargeException) {
       return Status.RESOURCE_EXHAUSTED.withDescription(e.getMessage()).asRuntimeException();
     }
     if (e instanceof com.xgen.mongot.util.bson.parser.BsonParseException

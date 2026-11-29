@@ -104,6 +104,10 @@ class MongotCursor {
     AggregationFeatureExplainer.recordCursorId(this.id);
     Bytes previousExplainSize =
         BsonUtils.bsonValueSerializedBytes(getExplainQueryState().get().collect().toBson());
+    if (resultSizeLimit.compareTo(previousExplainSize) < 0) {
+      throw new ExplainTooLargeException(
+          "Serialized Explain output is larger than max possible result size");
+    }
     this.batchProducer.execute(resultSizeLimit.subtract(previousExplainSize), queryCursorOptions);
 
     Bytes newExplainSize = BsonUtils.bsonValueSerializedBytes(Explain.collect().get().toBson());

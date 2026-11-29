@@ -1134,6 +1134,172 @@ public class StandaloneGrpcServerTest {
   }
 
   @Test
+  public void search_stopWordsAcrossStringLayouts_consumeNoBooleanClauses() throws Exception {
+    try (var f = new Fixture(data())) {
+      String mapping =
+          """
+          {analyzer:'lucene.english',mappings:{fields:{'a.b':{type:'string',indexOptions:'docs'},
+            a:{type:'document',fields:{b:{type:'string',indexOptions:'positions'}}}}}}
+          """;
+      String id = f.create("stop-words", mapping);
+      f.upsert(id, "{_id:1,'a.b':'coffee'}");
+      f.upsert(id, "{_id:2,a:{b:'coffee'}}");
+
+      int previous = IndexSearcher.getMaxClauseCount();
+      IndexSearcher.setMaxClauseCount(4);
+      try {
+        var found = f.query(id, "{search:{path:'a.b',query:['coffee','the','a','and','of']}}");
+        var phrase =
+            f.query(id, "{search:{path:'a.b',query:['coffee','the','a','and','of'],phrase:{}}}");
+
+        assertThat(hitIds(found)).containsExactly(1, 2);
+        assertThat(hitIds(phrase)).containsExactly(2);
+      } finally {
+        IndexSearcher.setMaxClauseCount(previous);
+      }
+    }
+  }
+
+  @Test
+  public void search_largeStoredHits_surviveFirstAndSubsequentPages() throws Exception {
+    try (var f = new Fixture(data())) {
+      var id = f.create("large", "{storedSource:true,mappings:{fields:{title:{type:'string'}}}}");
+      String payload = "x".repeat(5 * 1024 * 1024);
+      f.upsert(id, "{_id:1,title:'coffee',payload:'" + payload + "'}");
+      f.upsert(id, "{_id:2,title:'coffee',payload:'" + payload + "'}");
+      var queries = f.queries.withMaxInboundMessageSize(8 * 1024 * 1024);
+      var request =
+          QueryRequest.newBuilder()
+              .setIndexId(id)
+              .setBatchSize(1)
+              .setQueryBson(bson("{text:{path:'title',query:'coffee'},returnStoredSource:true}"))
+              .build();
+
+      var first = queries.search(request);
+      var second =
+          queries.getMore(GetMoreRequest.newBuilder().setCursorId(first.getCursorId()).build());
+
+      var firstHit =
+          new RawBsonDocument(first.getBatchBson().toByteArray())
+              .getArray("results")
+              .getFirst()
+              .asDocument()
+              .getDocument("storedSource");
+      var secondHit =
+          new RawBsonDocument(second.getBatchBson().toByteArray())
+              .getArray("results")
+              .getFirst()
+              .asDocument()
+              .getDocument("storedSource");
+      assertThat(firstHit.getString("payload").getValue()).isEqualTo(payload);
+      assertThat(secondHit.getString("payload").getValue()).isEqualTo(payload);
+      assertThat(firstHit.get("_id")).isNotEqualTo(secondHit.get("_id"));
+    }
+  }
+
+  @Test
+  public void search_combinedResponseLimit_splitsHitsAndPreservesTheExhaustedEnginePage()
+      throws Exception {
+    try (var f = new Fixture(queryConfigWithLimit(148))) {
+      var id = f.create("paged");
+      f.upsert(id, "{_id:1,title:'coffee'}");
+      f.upsert(id, "{_id:2,title:'coffee'}");
+      var request =
+          QueryRequest.newBuilder()
+              .setIndexId(id)
+              .setQueryBson(bson("{text:{path:'title',query:'coffee'}}"))
+              .build();
+
+      var first = f.queries.search(request);
+      assertThat(f.hasOpenCursors(id)).isFalse();
+      var service = StandaloneGrpcServer.class.getDeclaredField("queries");
+      service.setAccessible(true);
+      ((StandaloneQueryService) service.get(f.server)).expireIdle();
+      var second =
+          f.queries.getMore(
+              GetMoreRequest.newBuilder().setCursorId(first.getCursorId()).setBatchSize(1).build());
+
+      assertThat(first.getSerializedSize()).isAtMost(148);
+      assertThat(second.getSerializedSize()).isAtMost(148);
+      assertThat(second.getCursorId()).isEqualTo(0);
+      var firstIds = hitIds(new RawBsonDocument(first.getBatchBson().toByteArray()));
+      var secondIds = hitIds(new RawBsonDocument(second.getBatchBson().toByteArray()));
+      assertThat(firstIds).hasSize(1);
+      assertThat(secondIds).hasSize(1);
+      assertThat(firstIds).isNotEqualTo(secondIds);
+    }
+  }
+
+  @Test
+  public void getMore_oversizedStoredHit_releasesSingleAndPartitionedCursors() throws Exception {
+    try (var f = new Fixture(queryConfigWithLimit(256))) {
+      assertOversizedStoredHit(f, 1);
+      assertOversizedStoredHit(f, 2);
+    }
+  }
+
+  private static void assertOversizedStoredHit(Fixture f, int partitions) throws Exception {
+    var id =
+        f.create(
+            "oversized-" + partitions,
+            "{numPartitions:%d,storedSource:true,mappings:{fields:{rank:{type:'number'}}}}"
+                .formatted(partitions));
+    f.upsert(id, "{_id:1,rank:1}");
+    f.upsert(id, "{_id:2,rank:2,payload:'" + "x".repeat(200) + "'}");
+    var first =
+        f.queries.search(
+            QueryRequest.newBuilder()
+                .setIndexId(id)
+                .setBatchSize(1)
+                .setQueryBson(bson("{exists:{path:'rank'},sort:{rank:1},returnStoredSource:true}"))
+                .build());
+    var more = GetMoreRequest.newBuilder().setCursorId(first.getCursorId()).build();
+
+    var error = assertThrows(StatusRuntimeException.class, () -> f.queries.getMore(more));
+
+    assertThat(error.getStatus().getCode()).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+    assertThat(f.hasOpenCursors(id)).isFalse();
+    assertThat(
+            assertThrows(StatusRuntimeException.class, () -> f.queries.getMore(more))
+                .getStatus()
+                .getCode())
+        .isEqualTo(Status.Code.NOT_FOUND);
+  }
+
+  @Test
+  public void search_emptyHitsAndOversizedEnvelope_rejectsAndClosesCursor() throws Exception {
+    try (var f = new Fixture(queryConfigWithLimit(64))) {
+      var id = f.create("empty");
+      var request =
+          QueryRequest.newBuilder()
+              .setIndexId(id)
+              .setQueryBson(bson("{text:{path:'title',query:'coffee'}}"))
+              .build();
+
+      var error = assertThrows(StatusRuntimeException.class, () -> f.queries.search(request));
+
+      assertThat(error.getStatus().getCode()).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+      assertThat(f.hasOpenCursors(id)).isFalse();
+    }
+  }
+
+  private StandaloneConfig queryConfigWithLimit(int bytes) {
+    var base = StandaloneConfig.development(data(), 0);
+    return new StandaloneConfig(
+        base.dataPath(),
+        base.address(),
+        new StandaloneConfig.Limits(bytes, 100, 1000, bytes),
+        base.maxInFlightRequests(),
+        base.maxInFlightBytes(),
+        base.minFreeDiskBytes(),
+        base.commitInterval(),
+        base.refreshInterval(),
+        base.maxRpcDuration(),
+        base.tls(),
+        base.principals());
+  }
+
+  @Test
   public void searchMeta_combinedResponseLimit_rejectsEnvelopeOverflowAndReleasesCursor()
       throws Exception {
     int responseSize;
@@ -1144,21 +1310,7 @@ public class StandaloneGrpcServerTest {
               .searchMeta(metaRequest("{text:{path:'title',query:'coffee'}}"))
               .getSerializedSize();
     }
-    var base = StandaloneConfig.development(data(), 0);
-    var config =
-        new StandaloneConfig(
-            base.dataPath(),
-            base.address(),
-            new StandaloneConfig.Limits(32, 100, 1000, responseSize - 1),
-            base.maxInFlightRequests(),
-            base.maxInFlightBytes(),
-            base.minFreeDiskBytes(),
-            base.commitInterval(),
-            base.refreshInterval(),
-            base.maxRpcDuration(),
-            base.tls(),
-            base.principals());
-    try (var f = new Fixture(config)) {
+    try (var f = new Fixture(queryConfigWithLimit(responseSize - 1))) {
       String id = f.create("default");
 
       var error =
@@ -1720,7 +1872,7 @@ public class StandaloneGrpcServerTest {
         new StandaloneConfig(
             base.dataPath(),
             base.address(),
-            new StandaloneConfig.Limits(128, 100, 1000, 128),
+            new StandaloneConfig.Limits(128, 100, 1000, 256),
             1,
             base.maxInFlightBytes(),
             base.minFreeDiskBytes(),
@@ -4040,6 +4192,150 @@ public class StandaloneGrpcServerTest {
   }
 
   @Test
+  public void searchMeta_singleLegacyDoubleFacet_acceptsTrailingNaN() throws Exception {
+    try (var f = new Fixture(data())) {
+      var id =
+          f.create(
+              "legacy-double",
+              "{mappings:{fields:{x:{type:'numberFacet',representation:'double'}}}}");
+      upsertAll(
+          f, id, List.of("{_id:1,x:-2.0}", "{_id:2,x:5.0}", "{_id:3,x:12.0}", "{_id:4,x:NaN}"));
+
+      var buckets =
+          facetBuckets(
+              f,
+              "legacy-double",
+              "{type:'number',path:'x',boundaries:[0.0,10.0,NaN],default:'other'}");
+
+      assertThat(buckets.stream().map(b -> b.asDocument().getNumber("count").intValue()).toList())
+          .containsExactly(1, 1, 2)
+          .inOrder();
+      assertInvalidFacetOrder(f, "legacy-double", "{type:'number',path:'x',boundaries:[NaN,0,10]}");
+    }
+  }
+
+  @Test
+  public void searchMeta_singleRepresentation_validatesFacetsAndAggregationGroups()
+      throws Exception {
+    try (var f = new Fixture(data())) {
+      var id =
+          f.create(
+              "single",
+              """
+              {mappings:{fields:{x:{type:'number',representation:'double'},
+                a:{type:'document',fields:{b:{type:'number',representation:'int64'}}}}}}
+              """);
+      f.upsert(id, "{_id:1,x:1.0,a:{b:1}}");
+
+      assertInvalidFacetOrder(f, "single", "{type:'number',path:'x',boundaries:[NaN,0,10]}");
+      assertInvalidFacetOrder(f, "single", HIGH_PRECISION_FACET);
+      assertInvalidFacetOrder(
+          f,
+          "single",
+          "{type:'number',path:'x',boundaries:[NaN,0,10],aggregations:{n:{type:'count'}}}");
+    }
+  }
+
+  @Test
+  public void searchMeta_legacyFacetShadowsInt64_usesOnlyEffectiveFacetRepresentations()
+      throws Exception {
+    try (var f = new Fixture(data())) {
+      var id =
+          f.create(
+              "shadowed",
+              """
+              {mappings:{fields:{'a.b':[{type:'number',representation:'int64'},
+                {type:'numberFacet',representation:'double'}],
+                a:{type:'document',fields:{b:{type:'number',representation:'double'}}}}}}
+              """);
+      var docs = List.of("{_id:1,'a.b':-2}", "{_id:2,a:{b:-2.0}}");
+      upsertAll(f, id, docs);
+      var replay = f.create("shadowed-replay", exportMappings(f, id).getDefinitionJson());
+      upsertAll(f, replay, docs);
+      String facet = "{type:'number',path:'a.b',boundaries:[NaN,0,10]}";
+
+      assertInvalidFacetOrder(f, "shadowed", facet);
+      assertInvalidFacetOrder(f, "shadowed-replay", facet);
+      var groups =
+          facetBuckets(
+              f,
+              "shadowed",
+              "{type:'number',path:'a.b',boundaries:[NaN,0,10],aggregations:{n:{type:'count'}}}");
+      assertThat(groups.stream().map(b -> b.asDocument().getNumber("n").intValue()).toList())
+          .containsExactly(2, 0)
+          .inOrder();
+    }
+  }
+
+  @Test
+  public void searchMeta_singleRepresentationAliases_rejectsBoundariesThatConvertToTheSameInteger()
+      throws Exception {
+    try (var f = new Fixture(data())) {
+      var id =
+          f.create(
+              "legacy-alias",
+              """
+              {mappings:{fields:{'a.b':{type:'numberFacet',representation:'int64'},
+                a:{type:'document',fields:{b:{type:'numberFacet',representation:'int64'}}}}}}
+              """);
+      f.upsert(id, "{_id:1,'a.b':1,a:{b:2}}");
+
+      var error =
+          assertThrows(
+              StatusRuntimeException.class,
+              () ->
+                  facetBuckets(
+                      f, "legacy-alias", "{type:'number',path:'a.b',boundaries:[1.1,1.9,3]}"));
+
+      assertThat(error.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+      assertThat(error).hasMessageThat().contains("resolve to the same number");
+    }
+  }
+
+  private static void assertInvalidFacetOrder(Fixture fixture, String index, String facet) {
+    var error =
+        assertThrows(StatusRuntimeException.class, () -> facetBuckets(fixture, index, facet));
+    assertThat(error.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+    assertThat(error).hasMessageThat().contains("must be distinct numbers in ascending order");
+  }
+
+  @Test
+  public void searchMeta_mixedLegacyDoubleAndInt64Facet_ordersNaNFirst() throws Exception {
+    try (var f = new Fixture(data())) {
+      String mapping =
+          """
+          {mappings:{fields:{'a.b.c':{type:'numberFacet',representation:'double'},
+            a:{type:'document',fields:{'b.c':{type:'numberFacet',representation:'double'},
+              b:{type:'document',fields:{c:{type:'number',representation:'int64'}}}}}}}}
+          """;
+      var docs =
+          List.of(
+              "{_id:1,'a.b.c':-2.0}",
+              "{_id:2,a:{b:{c:-2}}}",
+              "{_id:3,'a.b.c':NaN,a:{'b.c':5.0,b:{c:5}}}",
+              "{_id:4,'a.b.c':NaN}",
+              "{_id:5,'a.b.c':1.0,a:{'b.c':2.0}}");
+
+      assertFacetReplay(
+          f,
+          "mixed-nan",
+          mapping,
+          docs,
+          "{type:'number',path:'a.b.c',boundaries:[NaN,0,10],default:'other'}",
+          List.of(4, 2, 0));
+      assertInvalidFacetOrder(
+          f, "mixed-nan", "{type:'number',path:'a.b.c',boundaries:[0.0,10.0,NaN]}");
+      assertFacetReplay(
+          f,
+          "mixed-finite",
+          mapping,
+          docs,
+          "{type:'number',path:'a.b.c',boundaries:[-10,0,10],default:'other'}",
+          List.of(2, 2, 1));
+    }
+  }
+
+  @Test
   public void searchMeta_mixedLegacyAndModernFacet_preservesAdjacentInt64Edges() throws Exception {
     try (var f = new Fixture(data())) {
       String mapping =
@@ -6256,12 +6552,7 @@ public class StandaloneGrpcServerTest {
       }
       var dispatcherField = StandaloneGrpcServer.class.getDeclaredField("dispatcher");
       dispatcherField.setAccessible(true);
-      var permitsField = RpcDispatcher.class.getDeclaredField("requests");
-      permitsField.setAccessible(true);
-      var permits =
-          (java.util.concurrent.Semaphore) permitsField.get(dispatcherField.get(this.server));
-      assertThat(permits.tryAcquire(5, TimeUnit.SECONDS)).isTrue();
-      permits.release();
+      RpcDispatcherTest.awaitAdmissionRelease((RpcDispatcher) dispatcherField.get(this.server));
     }
 
     private void upsertMany(String id, int count, java.util.function.IntFunction<String> document) {

@@ -6,6 +6,7 @@ import static com.xgen.mongot.util.Check.checkState;
 import com.google.errorprone.annotations.Var;
 import com.xgen.mongot.cursor.batch.BatchCursorOptions;
 import com.xgen.mongot.index.BatchProducer;
+import com.xgen.mongot.index.SearchResultTooLargeException;
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.util.Bytes;
 import com.xgen.mongot.util.Check;
@@ -28,6 +29,7 @@ import org.bson.BsonArray;
 public class SearchMergingBatchProducer implements BatchProducer {
   private final List<LuceneSearchBatchProducer> batchProducers;
   private Optional<MergedSearchResultIter> mergedSearchResultIter;
+  private boolean hardByteLimit;
 
   public SearchMergingBatchProducer(List<LuceneSearchBatchProducer> batchProducers) {
     Check.argNotEmpty(batchProducers, "batchProducers");
@@ -37,6 +39,7 @@ public class SearchMergingBatchProducer implements BatchProducer {
 
   @Override
   public void execute(Bytes sizeLimit, BatchCursorOptions queryCursorOptions) throws IOException {
+    this.hardByteLimit = queryCursorOptions.hasHardByteLimit();
     // Overall design: We keep a SearchResultsIter open for every underlying batchProducer, and
     // advance to next batch when any SearchResultsIter is exhausted. We use the same sizeLimit and
     // queryCursorOptions for every getting next batch from underlying batchProducer. This design
@@ -84,6 +87,8 @@ public class SearchMergingBatchProducer implements BatchProducer {
         // when the value is successfully consumed (can fit in the BsonArrayBuilder). Only when
         // successfully consumed, the LuceneSearchBatchProducer.lastScoreDoc is updated.
         this.mergedSearchResultIter.get().acceptAndAdvance();
+      } else if (this.hardByteLimit && builder.getDocumentCount() == 0) {
+        throw new SearchResultTooLargeException();
       } else {
         break;
       }

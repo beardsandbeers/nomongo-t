@@ -25,13 +25,20 @@ public class BatchCursorOptions {
   protected final Optional<Integer> docsRequested;
 
   protected final Optional<Integer> batchSize;
+  private final boolean hardByteLimit;
 
   public BatchCursorOptions(Optional<Integer> docsRequested, Optional<Integer> batchSize) {
+    this(docsRequested, batchSize, false);
+  }
+
+  private BatchCursorOptions(
+      Optional<Integer> docsRequested, Optional<Integer> batchSize, boolean hardByteLimit) {
     checkArg(
         !(docsRequested.isPresent() && batchSize.isPresent()),
         "Specifying both 'docsRequested' and 'batchSize' is not allowed.");
     this.docsRequested = docsRequested;
     this.batchSize = batchSize;
+    this.hardByteLimit = hardByteLimit;
   }
 
   /**
@@ -52,6 +59,15 @@ public class BatchCursorOptions {
     return this.batchSize;
   }
 
+  /** The caller cannot grant additional bytes on the next request to fit an oversized hit. */
+  public static BatchCursorOptions withHardByteLimit(int batchSize) {
+    return new BatchCursorOptions(Optional.empty(), Optional.of(batchSize), true);
+  }
+
+  public boolean hasHardByteLimit() {
+    return this.hardByteLimit;
+  }
+
   /** The default cursor option values to use if none are provided by the server. */
   public static BatchCursorOptions empty() {
     return DEFAULT_OPTIONS;
@@ -66,12 +82,13 @@ public class BatchCursorOptions {
       return false;
     }
     BatchCursorOptions that = (BatchCursorOptions) o;
-    return Objects.equals(this.docsRequested, that.docsRequested)
+    return this.hardByteLimit == that.hardByteLimit
+        && Objects.equals(this.docsRequested, that.docsRequested)
         && Objects.equals(this.batchSize, that.batchSize);
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(this.docsRequested, this.batchSize);
+    return Objects.hash(this.docsRequested, this.batchSize, this.hardByteLimit);
   }
 }

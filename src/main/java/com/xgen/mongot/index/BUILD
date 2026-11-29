@@ -66,6 +66,7 @@ java_library(
         "SearchIndex.java",
         "SearchIndexReader.java",
         "SearchResult.java",
+        "SearchResultTooLargeException.java",
         "SearchSortValues.java",
         "Variables.java",
         "VectorIndex.java",

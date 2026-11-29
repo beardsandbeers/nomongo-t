@@ -65,6 +65,12 @@ Use `INDEX_UPDATE_MODE_REQUIRE_PRESERVE` to reject incompatible updates and
 `INDEX_UPDATE_MODE_REBUILD_EMPTY` for an explicit reset. Default `AUTO` updates still rebuild empty
 for incompatible changes. See the [update contract](standalone-mongot.md#mapping-changes-and-index-lifecycle).
 
+The `maxBatchBytes` setting bounds the complete `Search`, `VectorSearch`, and `GetMore` response,
+including metadata and explain output. A page may contain fewer hits than the requested batch size.
+If metadata fills the first page, it can contain zero hits and a cursor. Keep calling `GetMore` until
+`cursor_id` is zero. A hit or metadata payload that cannot fit in a response returns
+`RESOURCE_EXHAUSTED`.
+
 The dedicated bounded gRPC dispatcher, TLS/bearer interceptor and index grants remain. Query
 execution uses the existing readers and cursors. Source fields are returned only when the index
 schema explicitly configures Lucene stored source.

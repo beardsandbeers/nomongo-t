@@ -55,9 +55,9 @@ class SearchQueryFactory {
 
     return BooleanComposer.StreamUtils.from(
             StringPathQuery.product(operator.paths(), operator.query()))
-        .mapChecked(
+        .mapOptionalChecked(
             pq ->
-                pq.acrossFields(
+                pq.acrossOptionalFields(
                     this.queryFactoryContext,
                     singleQueryContext.getEmbeddedRoot(),
                     true,
@@ -67,8 +67,7 @@ class SearchQueryFactory {
                             .createPhraseQuery(
                                 physical.fieldName(singleQueryContext.getEmbeddedRoot()),
                                 pq.getQuery(),
-                                operator.slop())
-                            .orElse(new MatchNoDocsQuery())),
+                                operator.slop())),
             BooleanClause.Occur.SHOULD);
   }
 
@@ -111,9 +110,9 @@ class SearchQueryFactory {
 
     return BooleanComposer.StreamUtils.from(
             StringPathQuery.resolvedProduct(operator.paths(), operator.query()))
-        .mapChecked(
+        .mapOptionalChecked(
             pq ->
-                pq.acrossFields(
+                pq.acrossOptionalFields(
                     this.queryFactoryContext,
                     singleQueryContext.getEmbeddedRoot(),
                     false,
@@ -122,8 +121,7 @@ class SearchQueryFactory {
                             .safeQueryBuilder(pq.getPath(), singleQueryContext.getEmbeddedRoot())
                             .createBooleanQuery(
                                 physical.fieldName(singleQueryContext.getEmbeddedRoot()),
-                                pq.getQuery())
-                            .orElse(new MatchNoDocsQuery())),
+                                pq.getQuery())),
             BooleanClause.Occur.SHOULD);
   }
 

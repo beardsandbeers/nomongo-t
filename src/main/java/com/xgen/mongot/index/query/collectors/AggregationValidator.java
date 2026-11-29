@@ -335,5 +335,14 @@ public class AggregationValidator {
                   + " field.",
               path));
     }
+    if (boundary instanceof FacetDefinition.NumericFacetDefinition numeric) {
+      // Grouping reads only V2 number columns, even when a legacy facet also indexes this path.
+      var error =
+          numeric.boundaryOrderError(
+              fieldDefinitionResolver.usesExactNumericBoundaries(path, returnScope));
+      if (error.isPresent()) {
+        throw new AggregationValidationException(error.get());
+      }
+    }
   }
 }

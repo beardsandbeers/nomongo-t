@@ -14,6 +14,7 @@ import com.xgen.mongot.index.IndexMetricsUpdater;
 import com.xgen.mongot.index.ResultFactory;
 import com.xgen.mongot.index.ScoreDetails;
 import com.xgen.mongot.index.SearchHighlight;
+import com.xgen.mongot.index.SearchResultTooLargeException;
 import com.xgen.mongot.index.SearchSortValues;
 import com.xgen.mongot.index.lucene.LuceneSearchManager.QueryInfo;
 import com.xgen.mongot.index.lucene.explain.explainers.ResultMaterializationFeatureExplainer;
@@ -364,13 +365,12 @@ class LuceneSearchBatchProducer implements BatchProducer {
         this.firstBatchDocsReturned = results.size();
       }
 
-      checkState(
-          topDocs.scoreDocs.length == 0
-              || !results.isEmpty()
-              // results could be empty because we skipped head to fix duplicate issue
-              // (see: CLOUDP-245829)
-              || (topDocs.scoreDocs.length == 1 && iter.skippedHead),
-          "Search result output exceeds BSON size limit");
+      // Skipping the duplicate head (CLOUDP-245829) can legitimately leave an empty batch.
+      if (results.isEmpty()
+          && topDocs.scoreDocs.length > 0
+          && !(topDocs.scoreDocs.length == 1 && iter.skippedHead)) {
+        throw new SearchResultTooLargeException();
+      }
 
       FLOGGER.atFine().log("Prepared %s search results in %s", results.size(), sp.getSpan());
       sp.getSpan().setAttribute("num search results", results.size());
