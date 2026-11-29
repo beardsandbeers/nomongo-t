@@ -9,6 +9,7 @@ java_library(
         "StandaloneDeleteByQuery.java",
         "StandaloneGrpcServer.java",
         "StandaloneJoinPlanner.java",
+        "StandaloneQueryBatch.java",
         "StandaloneQueryService.java",
         "StandaloneRpcDeadline.java",
         "StandaloneSearchMeta.java",

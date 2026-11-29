@@ -1,17 +1,18 @@
 package com.xgen.mongot.index.query;
 
 import com.xgen.mongot.index.definition.FieldDefinition;
-import com.xgen.mongot.index.definition.GeoFieldDefinition;
 import com.xgen.mongot.index.definition.KnnVectorFieldDefinition;
 import com.xgen.mongot.index.definition.SearchFieldDefinitionResolver;
 import com.xgen.mongot.index.definition.StringFieldDefinition;
 import com.xgen.mongot.index.definition.VectorFieldSpecification;
 import com.xgen.mongot.index.definition.VectorSimilarity;
 import com.xgen.mongot.index.path.string.StringFieldPath;
+import com.xgen.mongot.index.path.string.StringMultiFieldPath;
 import com.xgen.mongot.index.path.string.StringPath;
 import com.xgen.mongot.util.FieldPath;
 import com.xgen.mongot.util.bson.FloatVector;
 import com.xgen.mongot.util.bson.Vector;
+import java.util.List;
 import java.util.Optional;
 
 /** Helps check that paths are mapped correctly to service some operator. */
@@ -24,26 +25,26 @@ public class SearchQueryTimeMappingChecks implements QueryTimeMappingChecks {
 
   @Override
   public boolean indexedAsGeoPoint(FieldPath path, Optional<FieldPath> embeddedRoot) {
-    return this.fieldDefinitionResolver
-        .getFieldDefinition(path, embeddedRoot)
-        .flatMap(FieldDefinition::geoFieldDefinition)
-        .isPresent();
+    return this.fieldDefinitionResolver.hasGeoField(path, embeddedRoot, false);
   }
 
   /** Path stores geo shapes. */
   @Override
   public boolean indexedAsGeoShape(FieldPath path, Optional<FieldPath> embeddedRoot) {
-    Optional<GeoFieldDefinition> geoFieldDefinition =
-        this.fieldDefinitionResolver
-            .getFieldDefinition(path, embeddedRoot)
-            .flatMap(FieldDefinition::geoFieldDefinition);
-    return geoFieldDefinition.isPresent() && geoFieldDefinition.get().indexShapes();
+    return this.fieldDefinitionResolver.hasGeoField(path, embeddedRoot, true);
   }
 
   /** Validate that the path has proper storage as a string field in the index. */
   @Override
   public void validatePathStringStorage(StringPath path, Optional<FieldPath> embeddedRoot)
       throws InvalidQueryException {
+    if (path instanceof StringMultiFieldPath multi
+        && this.fieldDefinitionResolver.hasAmbiguousLegacyMultiStorage(multi, embeddedRoot)) {
+      throw new InvalidQueryException(
+          "Stored text for multi path '"
+              + path
+              + "' is ambiguous on this index generation; rebuild to enable highlighting");
+    }
     // TODO(CLOUDP-280897): should highlighting be over disjunction of paths with embedded root?
     if (isHighlightableStringField(path, embeddedRoot)) {
       return;
@@ -110,11 +111,17 @@ public class SearchQueryTimeMappingChecks implements QueryTimeMappingChecks {
       FieldPath fieldPath, Optional<FieldPath> embeddedRoot, int dimensions)
       throws InvalidQueryException {
     Optional<VectorFieldSpecification> definition =
-        this.fieldDefinitionResolver
-            .getFieldDefinition(fieldPath, embeddedRoot)
-            .flatMap(FieldDefinition::vectorFieldSpecification);
+        this.fieldDefinitionResolver.getVectorFieldSpecification(fieldPath, embeddedRoot);
 
     if (definition.isEmpty()) {
+      var rule = this.fieldDefinitionResolver.getTypeSetVectorRule(fieldPath, embeddedRoot);
+      if (rule.isPresent()) {
+        if (rule.get().resolve(() -> Optional.of(dimensions)).isEmpty()) {
+          throw new InvalidQueryException(
+              "Query dimensions are incompatible with the vector mapping.");
+        }
+        return;
+      }
       throw new InvalidQueryException(
           String.format("%s must be indexed as \"vector\".", fieldPath));
     }
@@ -138,7 +145,9 @@ public class SearchQueryTimeMappingChecks implements QueryTimeMappingChecks {
     Optional<StringFieldDefinition> stringFieldDefinition =
         this.fieldDefinitionResolver.getStringFieldDefinition(path, embeddedRoot);
     return stringFieldDefinition.isPresent()
-        && stringFieldDefinition.get().indexOptions().containsPositionInfo();
+        && (stringFieldDefinition.get().indexOptions().containsPositionInfo()
+            || this.fieldDefinitionResolver.stringLayouts(path, embeddedRoot).stream()
+                .anyMatch(layout -> layout.options().containsPositionInfo()));
   }
 
   public void validateStringFieldIsIndexedWithPositionInfo(
@@ -147,7 +156,8 @@ public class SearchQueryTimeMappingChecks implements QueryTimeMappingChecks {
     Optional<StringFieldDefinition> stringFieldDefinition =
         this.fieldDefinitionResolver.getStringFieldDefinition(path, embeddedRoot);
     if (stringFieldDefinition.isPresent()
-        && !stringFieldDefinition.get().indexOptions().containsPositionInfo()) {
+        && !this.fieldDefinitionResolver.allowsEmptyPhrase(path, embeddedRoot)
+        && !isStringFieldIndexedWithPositionInfo(path, embeddedRoot)) {
       throw new InvalidQueryException(errorMessage);
     }
   }
@@ -155,10 +165,43 @@ public class SearchQueryTimeMappingChecks implements QueryTimeMappingChecks {
   /** Checks whether the given path is indexed as string. */
   @Override
   public boolean isHighlightableStringField(StringPath path, Optional<FieldPath> embeddedRoot) {
+    if (path instanceof StringMultiFieldPath multi
+        && this.fieldDefinitionResolver.hasAmbiguousLegacyMultiStorage(multi, embeddedRoot)) {
+      return false;
+    }
     return this.fieldDefinitionResolver
-        .getStringFieldDefinition(path, embeddedRoot)
-        .map(StringFieldDefinition::storeFlag)
-        .orElse(false);
+        .getStringFieldDefinition(path, embeddedRoot, StringFieldDefinition::storeFlag)
+        .isPresent();
+  }
+
+  public boolean allowsEmptyHighlight(StringPath path, Optional<FieldPath> embeddedRoot) {
+    return this.fieldDefinitionResolver
+            .getStringFieldDefinition(
+                path, embeddedRoot, StringFieldDefinition::emptyHighlightStorage)
+            .isPresent()
+        && this.fieldDefinitionResolver
+            .getStringFieldDefinition(path, embeddedRoot, StringFieldDefinition::storeFlag)
+            .isEmpty();
+  }
+
+  public List<StringFieldDefinition.Layout> stringLayouts(
+      StringPath path, Optional<FieldPath> root) {
+    return this.fieldDefinitionResolver.stringLayouts(path, root);
+  }
+
+  public boolean needsHighlightProjection(StringPath path, Optional<FieldPath> root) {
+    return this.fieldDefinitionResolver.needsHighlightProjection(path, root);
+  }
+
+  public boolean hasUnstoredStringAlias(StringPath path, Optional<FieldPath> embeddedRoot) {
+    return path.getBaseFieldPath().toString().contains(".")
+        && this.fieldDefinitionResolver
+            .getStringFieldDefinition(path, embeddedRoot, field -> !field.storeFlag())
+            .isPresent();
+  }
+
+  public boolean storesMultiInBase(StringMultiFieldPath multi, Optional<FieldPath> embeddedRoot) {
+    return this.fieldDefinitionResolver.storesMultiInBase(multi, embeddedRoot);
   }
 
   @Override

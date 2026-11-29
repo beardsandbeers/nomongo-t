@@ -1,9 +1,9 @@
 package com.xgen.mongot.index.lucene.query.pushdown;
 
-import com.xgen.mongot.index.lucene.query.sort.mixed.SortUtil;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Comparator;
+import org.bson.BsonBinary;
 import org.bson.BsonDbPointer;
 import org.bson.BsonDocument;
 import org.bson.BsonJavaScriptWithScope;
@@ -142,6 +142,26 @@ public class MqlComparator {
     return left.getId().compareTo(right.getId());
   }
 
+  public static int compare(BsonBinary left, BsonBinary right) {
+    byte[] leftData = left.getData();
+    byte[] rightData = right.getData();
+
+    // Compare by length of data
+    int lengthCompare = Integer.compare(leftData.length, rightData.length);
+    if (lengthCompare != 0) {
+      return lengthCompare;
+    }
+
+    // Compare by binary subtype
+    int subTypeCompare = Byte.compareUnsigned(left.getType(), right.getType());
+    if (subTypeCompare != 0) {
+      return subTypeCompare;
+    }
+
+    // Compare the data byte by byte
+    return Arrays.compareUnsigned(leftData, rightData);
+  }
+
   public static int compare(BsonNumber left, BsonNumber right) {
     return switch (left.getBsonType()) {
       case INT64 ->
@@ -183,7 +203,7 @@ public class MqlComparator {
               .compareTo(
                   right.isString() ? right.asString().getValue() : right.asSymbol().getSymbol());
       case DATE_TIME -> Long.compare(left.asDateTime().getValue(), right.asDateTime().getValue());
-      case BINARY -> SortUtil.compare(left.asBinary(), right.asBinary());
+      case BINARY -> compare(left.asBinary(), right.asBinary());
       case OBJECT_ID -> left.asObjectId().compareTo(right.asObjectId());
       case BOOLEAN -> left.asBoolean().compareTo(right.asBoolean());
       case TIMESTAMP -> left.asTimestamp().compareTo(right.asTimestamp());

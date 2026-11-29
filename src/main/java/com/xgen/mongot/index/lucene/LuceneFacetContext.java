@@ -3,6 +3,8 @@ package com.xgen.mongot.index.lucene;
 import static com.xgen.mongot.util.Check.checkState;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.primitives.ImmutableLongArray;
+import com.google.errorprone.annotations.Var;
 import com.xgen.mongot.index.definition.DateFacetFieldDefinition;
 import com.xgen.mongot.index.definition.DateFieldDefinition;
 import com.xgen.mongot.index.definition.DatetimeFieldDefinition;
@@ -19,14 +21,18 @@ import com.xgen.mongot.index.lucene.field.FieldName;
 import com.xgen.mongot.index.lucene.util.LuceneDoubleConversionUtils;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.ReturnScope;
+import com.xgen.mongot.index.query.aggregation.NumericBucketOrdinals;
 import com.xgen.mongot.index.query.collectors.FacetCollector;
 import com.xgen.mongot.index.query.collectors.FacetDefinition;
 import com.xgen.mongot.index.query.operators.EmbeddedDocumentScope;
 import com.xgen.mongot.util.Check;
 import com.xgen.mongot.util.CheckedStream;
 import com.xgen.mongot.util.FieldPath;
+import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Function;
 import org.apache.lucene.facet.FacetsConfig;
 import org.apache.lucene.facet.range.LongRange;
 import org.bson.BsonNumber;
@@ -91,12 +97,14 @@ public class LuceneFacetContext {
       FacetDefinition.StringFacetDefinition stringFacetDefinition, Optional<FieldPath> returnScope)
       throws InvalidQueryException {
     FieldPath path = FieldPath.parse(stringFacetDefinition.path());
-    var def = this.fieldDefinitionResolver.getFieldDefinition(path, returnScope);
-
     Optional<FacetableStringFieldDefinition> stringFacetFieldDef =
-        def.flatMap(FieldDefinition::stringFacetFieldDefinition);
+        getFacetField(
+            path,
+            returnScope,
+            field -> field.stringFacetFieldDefinition().map(Function.identity()));
     Optional<FacetableStringFieldDefinition> tokenFieldDef =
-        def.flatMap(FieldDefinition::tokenFieldDefinition);
+        getFacetField(
+            path, returnScope, field -> field.tokenFieldDefinition().map(Function.identity()));
 
     if (returnScope.isPresent()) {
       // faceting using stringFacet field not supported in embedded documents
@@ -113,6 +121,30 @@ public class LuceneFacetContext {
             () ->
                 new IllegalStateException(
                     path + " is neither a stringFacet nor token indexed for string faceting"));
+  }
+
+  Optional<String> tokenColumnForStringFacetAliases(
+      FacetDefinition.StringFacetDefinition definition, Optional<FieldPath> root)
+      throws InvalidQueryException {
+    if (root.isPresent() || !definition.path().contains(".")) {
+      return Optional.empty();
+    }
+    var path = FieldPath.parse(definition.path());
+    var fields = this.fieldDefinitionResolver.getQueryFieldDefinitions(path, root);
+    if (fields.stream().noneMatch(field -> field.stringFacetFieldDefinition().isPresent())
+        || fields.stream()
+            .noneMatch(
+                field ->
+                    field.stringFacetFieldDefinition().isEmpty()
+                        && field.tokenFieldDefinition().isPresent())) {
+      return Optional.empty();
+    }
+    @Var String column = FieldName.TypeField.TOKEN.getLuceneFieldName(path, root);
+    if (this.fieldDefinitionResolver.needsTokenFacetAliasColumn(path)) {
+      validateFacetAliasColumn(path);
+      column = FieldName.facetAliasColumn(column);
+    }
+    return Optional.of(column);
   }
 
   String getBoundaryFacetPath(
@@ -166,6 +198,181 @@ public class LuceneFacetContext {
 
   SearchFieldDefinitionResolver getFieldDefinitionResolver() {
     return this.fieldDefinitionResolver;
+  }
+
+  Optional<NumericBucketOrdinals> numericBucketOrdinals(
+      FacetDefinition.BoundaryFacetDefinition<?> facet,
+      Optional<FieldPath> root,
+      FieldName.TypeField type) {
+    if (facet instanceof FacetDefinition.NumericFacetDefinition numeric
+        && v2Types.contains(type)
+        && this.fieldDefinitionResolver.usesExactNumericBoundaries(
+            FieldPath.parse(numeric.path()), root)) {
+      return Optional.of(
+          new NumericBucketOrdinals(FieldPath.parse(numeric.path()), root, numeric.boundaries()));
+    }
+    return Optional.empty();
+  }
+
+  Optional<NumericBucketOrdinals> boundaryBucketOrdinals(
+      FacetDefinition.BoundaryFacetDefinition<?> facet,
+      Optional<FieldPath> root,
+      FieldName.TypeField primary)
+      throws InvalidQueryException {
+    var path = FieldPath.parse(facet.path());
+    var types = boundaryFacetTypes(facet, path, root, primary);
+    boolean useAliasColumn =
+        root.isEmpty()
+            && path.isNested()
+            && types.stream().anyMatch(type -> needsFacetAliasColumn(path, type));
+    if (!useAliasColumn && (types.size() < 2 || types.stream().allMatch(v2Types::contains))) {
+      return numericBucketOrdinals(facet, root, primary);
+    }
+    boolean exact =
+        facet instanceof FacetDefinition.NumericFacetDefinition
+            && usesExactFacetBoundaries(path, root, types);
+    var columns = new ArrayList<NumericBucketOrdinals.Column>();
+    for (var type : types) {
+      columns.add(boundaryColumn(facet, path, type, exact));
+    }
+    return Optional.of(new NumericBucketOrdinals(columns));
+  }
+
+  private EnumSet<FieldName.TypeField> boundaryFacetTypes(
+      FacetDefinition.BoundaryFacetDefinition<?> facet,
+      FieldPath path,
+      Optional<FieldPath> root,
+      FieldName.TypeField primary) {
+    if (root.isPresent() || !path.isNested()) {
+      return EnumSet.of(primary);
+    }
+    // Each spelling contributes using the same precedence as a single-spelling mapping.
+    var types = EnumSet.noneOf(FieldName.TypeField.class);
+    for (var field : this.fieldDefinitionResolver.getQueryFieldDefinitions(path, root)) {
+      if (facet instanceof FacetDefinition.DateFacetDefinition) {
+        if (field.dateFieldDefinition().isPresent()) {
+          types.add(FieldName.TypeField.DATE_V2);
+        } else if (field.dateFacetFieldDefinition().isPresent()) {
+          types.add(FieldName.TypeField.DATE_FACET);
+        }
+      } else {
+        var modern = field.numberFieldDefinition();
+        var legacy = field.numberFacetFieldDefinition();
+        if (SearchFieldDefinitionResolver.usesLegacyNumberFacet(field)) {
+          types.add(numericFacetType(legacy.orElseThrow()));
+        } else {
+          modern.map(LuceneFacetContext::numericFacetType).ifPresent(types::add);
+        }
+      }
+    }
+
+    return types.isEmpty() ? EnumSet.of(primary) : types;
+  }
+
+  private static FieldName.TypeField numericFacetType(NumericFieldDefinition field) {
+    boolean integer = field.options().representation() == NumericFieldOptions.Representation.INT64;
+    return switch (field) {
+      case NumberFacetFieldDefinition ignored ->
+          integer
+              ? FieldName.TypeField.NUMBER_INT64_FACET
+              : FieldName.TypeField.NUMBER_DOUBLE_FACET;
+      case NumberFieldDefinition ignored ->
+          integer ? FieldName.TypeField.NUMBER_INT64_V2 : FieldName.TypeField.NUMBER_DOUBLE_V2;
+    };
+  }
+
+  private static NumericFieldOptions.Representation numericRepresentation(
+      FieldName.TypeField type) {
+    return type == FieldName.TypeField.NUMBER_INT64_FACET
+            || type == FieldName.TypeField.NUMBER_INT64_V2
+        ? NumericFieldOptions.Representation.INT64
+        : NumericFieldOptions.Representation.DOUBLE;
+  }
+
+  private boolean needsFacetAliasColumn(FieldPath path, FieldName.TypeField type) {
+    return switch (type) {
+      case DATE_FACET -> this.fieldDefinitionResolver.needsLegacyDateFacetAliasColumn(path);
+      case NUMBER_INT64_FACET, NUMBER_DOUBLE_FACET ->
+          this.fieldDefinitionResolver.needsLegacyNumberFacetAliasColumn(
+              path, numericRepresentation(type));
+      case NUMBER_INT64_V2, NUMBER_DOUBLE_V2 ->
+          this.fieldDefinitionResolver.needsNumberFacetAliasColumn(
+              path, numericRepresentation(type));
+      default -> false;
+    };
+  }
+
+  private NumericBucketOrdinals.Column boundaryColumn(
+      FacetDefinition.BoundaryFacetDefinition<?> facet,
+      FieldPath path,
+      FieldName.TypeField type,
+      boolean exact)
+      throws InvalidQueryException {
+    @Var var name = type.getLuceneFieldName(path, Optional.empty());
+    if (needsFacetAliasColumn(path, type)) {
+      validateFacetAliasColumn(path);
+      name = FieldName.facetAliasColumn(name);
+    }
+    var edges = ImmutableLongArray.builder(facet.boundaries().size());
+    if (facet instanceof FacetDefinition.DateFacetDefinition) {
+      facet.boundaries().forEach(value -> edges.add(value.asDateTime().getValue()));
+      return new NumericBucketOrdinals.Column(name, edges.build());
+    }
+    var numeric = (FacetDefinition.NumericFacetDefinition) facet;
+    var representation = numericRepresentation(type);
+    if (exact) {
+      return NumericBucketOrdinals.Column.exactNumeric(name, type, numeric.boundaries());
+    }
+    for (var value : numeric.boundaries()) {
+      if (representation == NumericFieldOptions.Representation.INT64
+          && value.isDouble()
+          && value.doubleValue() >= 0x1.0p63) {
+        // These trailing edges are beyond every int64 value, including Long.MAX_VALUE.
+        break;
+      }
+      edges.add(getNumericRangeValue(value, representation, type));
+    }
+    var encoded = edges.build();
+    for (int i = 1; i < encoded.length(); i++) {
+      if (encoded.get(i - 1) > encoded.get(i)) {
+        throw new InvalidQueryException(
+            "Facet boundaries are out of order for the " + type + " representation");
+      }
+    }
+    return new NumericBucketOrdinals.Column(name, encoded);
+  }
+
+  private void validateFacetAliasColumn(FieldPath path) throws InvalidQueryException {
+    if (!this.fieldDefinitionResolver.hasFacetAliasColumns()) {
+      throw new InvalidQueryException(
+          "Rebuild the Search index to preserve facet values for every BSON spelling of '"
+              + path
+              + "'.");
+    }
+  }
+
+  private boolean usesExactFacetBoundaries(
+      FieldPath path, Optional<FieldPath> root, EnumSet<FieldName.TypeField> types) {
+    if (types.stream().map(LuceneFacetContext::numericRepresentation).distinct().count() > 1) {
+      return true;
+    }
+    if (types.stream().noneMatch(v2Types::contains)) {
+      return false;
+    }
+    // A legacy facet can shadow one of two V2 search representations. Only the columns
+    // selected for faceting count here. A replay with a single V2 representation can
+    // still carry the comparison policy of its original mixed mapping.
+    return (types.stream().allMatch(v2Types::contains)
+            || !this.fieldDefinitionResolver.hasBothNumericRepresentations(path, root))
+        && this.fieldDefinitionResolver.usesExactNumericBoundaries(path, root);
+  }
+
+  static LongRange[] ordinalRanges(FacetDefinition.BoundaryFacetDefinition<?> facet) {
+    var ranges = new LongRange[facet.boundaries().size() - 1];
+    for (int i = 0; i < ranges.length; i++) {
+      ranges[i] = new LongRange(facet.boundaries().get(i).toString(), i, true, i, true);
+    }
+    return ranges;
   }
 
   LongRange[] getRanges(
@@ -271,15 +478,18 @@ public class LuceneFacetContext {
         && value.asDouble().getValue() > Long.MAX_VALUE;
   }
 
+  private <T> Optional<T> getFacetField(
+      FieldPath path, Optional<FieldPath> scope, Function<FieldDefinition, Optional<T>> select) {
+    return this.fieldDefinitionResolver.getQueryFieldDefinition(path, scope, select);
+  }
+
   private void validateDefinition(FacetDefinition facetDefinition, Optional<FieldPath> embeddedPath)
       throws InvalidQueryException {
-    Optional<FieldDefinition> maybeFieldDef =
-        this.fieldDefinitionResolver.getFieldDefinition(
-            FieldPath.parse(facetDefinition.path()), embeddedPath);
+    FieldPath path = FieldPath.parse(facetDefinition.path());
     switch (facetDefinition) {
       case FacetDefinition.StringFacetDefinition stringFacetDefinition:
-        if (maybeFieldDef.flatMap(FieldDefinition::stringFacetFieldDefinition).isEmpty()
-            && maybeFieldDef.flatMap(FieldDefinition::tokenFieldDefinition).isEmpty()) {
+        if (getFacetField(path, embeddedPath, FieldDefinition::stringFacetFieldDefinition).isEmpty()
+            && getFacetField(path, embeddedPath, FieldDefinition::tokenFieldDefinition).isEmpty()) {
           throwFieldNotIndexed(
               facetDefinition.path(), "token", embeddedPath.map(FieldPath::toString));
         }
@@ -290,12 +500,13 @@ public class LuceneFacetContext {
           throwEmbeddedNumberDateV2NotSupported();
         }
 
-        if (maybeFieldDef.flatMap(FieldDefinition::numberFacetFieldDefinition).isEmpty()
-            && maybeFieldDef.flatMap(FieldDefinition::numberFieldDefinition).isEmpty()) {
+        if (getFacetField(path, embeddedPath, FieldDefinition::numberFacetFieldDefinition).isEmpty()
+            && getFacetField(path, embeddedPath, FieldDefinition::numberFieldDefinition)
+                .isEmpty()) {
           throwFieldNotIndexed(
               facetDefinition.path(), "number", embeddedPath.map(FieldPath::toString));
         }
-        assertNoDuplicateResolvedBoundaries(numericFacetDefinition, embeddedPath);
+        validateNumericBoundaries(numericFacetDefinition, embeddedPath);
         break;
       case FacetDefinition.DateFacetDefinition dateFacetDefinition:
         if (embeddedPath.isPresent()
@@ -303,8 +514,8 @@ public class LuceneFacetContext {
           throwEmbeddedNumberDateV2NotSupported();
         }
 
-        if (maybeFieldDef.flatMap(FieldDefinition::dateFacetFieldDefinition).isEmpty()
-            && maybeFieldDef.flatMap(FieldDefinition::dateFieldDefinition).isEmpty()) {
+        if (getFacetField(path, embeddedPath, FieldDefinition::dateFacetFieldDefinition).isEmpty()
+            && getFacetField(path, embeddedPath, FieldDefinition::dateFieldDefinition).isEmpty()) {
           throwFieldNotIndexed(
               facetDefinition.path(), "date", embeddedPath.map(FieldPath::toString));
         }
@@ -312,22 +523,37 @@ public class LuceneFacetContext {
     }
   }
 
-  private void assertNoDuplicateResolvedBoundaries(
+  private void validateNumericBoundaries(
       FacetDefinition.NumericFacetDefinition facetDefinition, Optional<FieldPath> returnScope)
       throws InvalidQueryException {
-    NumericFieldOptions.Representation numericRepresentation =
-        getNumberFacetFieldDefinition(facetDefinition, returnScope).options().representation();
-    FieldName.TypeField typeField = getBoundaryFacetFieldType(facetDefinition, returnScope);
-    List<Long> resolvedBoundaries =
-        facetDefinition.boundaries().stream()
-            .map((val) -> getNumericRangeValue(val, numericRepresentation, typeField))
-            .distinct()
-            .toList();
-    if (resolvedBoundaries.size() < facetDefinition.boundaries().size()) {
-      throw new InvalidQueryException(
-          "Cannot use multiple consecutive boundaries that resolve to the same number.  This can "
-              + "happen when resolving very large or very small numbers, depending on the chosen "
-              + "representation for the field.");
+    var path = FieldPath.parse(facetDefinition.path());
+    var types =
+        boundaryFacetTypes(
+            facetDefinition,
+            path,
+            returnScope,
+            getBoundaryFacetFieldType(facetDefinition, returnScope));
+    boolean exact = usesExactFacetBoundaries(path, returnScope, types);
+    var error = facetDefinition.boundaryOrderError(exact);
+    if (error.isPresent()) {
+      throw new InvalidQueryException(error.get());
+    }
+    if (exact) {
+      // Adjacent BSON edges can legitimately coincide in one of the storage representations.
+      return;
+    }
+    for (var type : types) {
+      var representation = numericRepresentation(type);
+      if (facetDefinition.boundaries().stream()
+              .map(value -> getNumericRangeValue(value, representation, type))
+              .distinct()
+              .count()
+          < facetDefinition.boundaries().size()) {
+        throw new InvalidQueryException(
+            "Cannot use multiple consecutive boundaries that resolve to the same number.  This can "
+                + "happen when resolving very large or very small numbers, depending on the chosen "
+                + "representation for the field.");
+      }
     }
   }
 
@@ -352,14 +578,16 @@ public class LuceneFacetContext {
     Optional<NumberFacetFieldDefinition> numberFacetFieldDef =
         returnScope.isPresent()
             ? Optional.empty()
-            : this.fieldDefinitionResolver
-                .getFieldDefinition(FieldPath.parse(facetDefinition.path()), returnScope)
-                .flatMap(FieldDefinition::numberFacetFieldDefinition);
+            : getFacetField(
+                FieldPath.parse(facetDefinition.path()),
+                returnScope,
+                FieldDefinition::numberFacetFieldDefinition);
 
     Optional<NumberFieldDefinition> numberFieldDef =
-        this.fieldDefinitionResolver
-            .getFieldDefinition(FieldPath.parse(facetDefinition.path()), returnScope)
-            .flatMap(FieldDefinition::numberFieldDefinition);
+        getFacetField(
+            FieldPath.parse(facetDefinition.path()),
+            returnScope,
+            FieldDefinition::numberFieldDefinition);
 
     if (returnScope.isPresent()) {
       if (numberFieldDef.isEmpty()) {
@@ -393,14 +621,16 @@ public class LuceneFacetContext {
     Optional<DateFacetFieldDefinition> dateFacetFieldDef =
         returnScope.isPresent()
             ? Optional.empty()
-            : this.fieldDefinitionResolver
-                .getFieldDefinition(FieldPath.parse(facetDefinition.path()), Optional.empty())
-                .flatMap(FieldDefinition::dateFacetFieldDefinition);
+            : getFacetField(
+                FieldPath.parse(facetDefinition.path()),
+                Optional.empty(),
+                FieldDefinition::dateFacetFieldDefinition);
 
     Optional<DateFieldDefinition> dateFieldDef =
-        this.fieldDefinitionResolver
-            .getFieldDefinition(FieldPath.parse(facetDefinition.path()), returnScope)
-            .flatMap(FieldDefinition::dateFieldDefinition);
+        getFacetField(
+            FieldPath.parse(facetDefinition.path()),
+            returnScope,
+            FieldDefinition::dateFieldDefinition);
 
     if (returnScope.isPresent()) {
       if (dateFieldDef.isEmpty()) {

@@ -34,7 +34,20 @@ import org.jetbrains.annotations.Nullable;
  * skipped entirely. This is caused by concurrent updates shifting scores or a user under-specifying
  * a sort key.
  */
-public record SequenceToken(Optional<BsonValue> id, FieldDoc fieldDoc) implements Encodable {
+public record SequenceToken(
+    Optional<BsonValue> id, FieldDoc fieldDoc, List<Integer> exactNumericPositions)
+    implements Encodable {
+  public SequenceToken(
+      Optional<BsonValue> id, FieldDoc fieldDoc, List<Integer> exactNumericPositions) {
+    this.id = id;
+    this.fieldDoc = fieldDoc;
+    this.exactNumericPositions = List.copyOf(exactNumericPositions);
+  }
+
+  public SequenceToken(Optional<BsonValue> id, FieldDoc fieldDoc) {
+    this(id, fieldDoc, List.of());
+  }
+
   public SequenceToken(BsonValue id, FieldDoc fieldDoc) {
     this(Optional.of(id), fieldDoc);
   }
@@ -58,11 +71,16 @@ public record SequenceToken(Optional<BsonValue> id, FieldDoc fieldDoc) implement
    * FieldDoc}, this method is equivalent to {@link #SequenceToken(BsonValue, FieldDoc)}.
    */
   public static SequenceToken of(BsonValue id, ScoreDoc scoreDoc) {
+    return of(id, scoreDoc, List.of());
+  }
+
+  public static SequenceToken of(
+      BsonValue id, ScoreDoc scoreDoc, List<Integer> exactNumericPositions) {
     // Depending on whether an explicit sort is present, Lucene APIs may specifically require a
     // FieldDoc (even if the type signature takes a ScoreDoc). It never hurts to always provide
     // a FieldDoc and doing the conversion here keeps the usages of this class clean.
     if (scoreDoc instanceof FieldDoc) {
-      return new SequenceToken(id, (FieldDoc) scoreDoc);
+      return new SequenceToken(Optional.of(id), (FieldDoc) scoreDoc, exactNumericPositions);
     } else {
       return new SequenceToken(id, new FieldDoc(scoreDoc.doc, scoreDoc.score, new Object[0]));
     }
@@ -70,6 +88,7 @@ public record SequenceToken(Optional<BsonValue> id, FieldDoc fieldDoc) implement
 
   private static String encode(SequenceToken token) {
     ProtoSequenceToken.Builder builder = ProtoSequenceToken.newBuilder();
+    builder.addAllExactNumericPositions(token.exactNumericPositions());
     if (token.id().isPresent()) {
       builder.setId(ProtoConverter.convert(token.id().get()));
     }
@@ -135,11 +154,20 @@ public record SequenceToken(Optional<BsonValue> id, FieldDoc fieldDoc) implement
             // when using TopScoreDocCollector
             : new FieldDoc(docId, score, new Object[] {score}, -1);
 
-    if (token.hasId()) {
-      BsonValue id = protoToBson(context, token.getId());
-      return new SequenceToken(id, fieldDoc);
+    var positions = token.getExactNumericPositionsList();
+    for (int i = 0; i < positions.size(); i++) {
+      int position = positions.get(i);
+      if (position < 0
+          || position >= fields.length
+          || (i > 0 && position <= positions.get(i - 1))) {
+        return context.handleSemanticError("Invalid numeric order in pagination token");
+      }
     }
-    return new SequenceToken(fieldDoc);
+    var id =
+        token.hasId()
+            ? Optional.of(protoToBson(context, token.getId()))
+            : Optional.<BsonValue>empty();
+    return new SequenceToken(id, fieldDoc, positions);
   }
 
   private static Object unwrap(BsonParseContext ctx, ProtoValue sortKey) throws BsonParseException {

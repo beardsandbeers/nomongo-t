@@ -18,8 +18,10 @@ import java.io.IOException;
 import java.util.Optional;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
+import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.KnnByteVectorQuery;
 import org.apache.lucene.search.KnnFloatVectorQuery;
+import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.TopDocs;
@@ -86,6 +88,15 @@ public class LuceneVectorSearchManager implements LuceneSearchManager<QueryInfo>
     return new QueryInfo(result, true);
   }
 
+  /** An unbound vector field yields an empty plan, including in explain and count-only queries. */
+  static boolean matchesNoDocuments(Query plan) {
+    return switch (plan) {
+      case WrappedKnnQuery wrapped -> matchesNoDocuments(wrapped.getQuery());
+      case ConstantScoreQuery constant -> matchesNoDocuments(constant.getQuery());
+      default -> plan instanceof MatchNoDocsQuery;
+    };
+  }
+
   private TopDocs topCandidates(
       LuceneIndexSearcher indexSearcher, TopScoreDocCollectorManager collectorManager)
       throws IOException {
@@ -94,7 +105,7 @@ public class LuceneVectorSearchManager implements LuceneSearchManager<QueryInfo>
     // Surface a timeout to the user if the deadline is exceeded
     DeadlineQueryTimeout.throwIfExceeded(Optional.ofNullable(indexSearcher.getTimeout()));
 
-    if (this.rescorer.isEmpty()) {
+    if (topCandidates.scoreDocs.length == 0 || this.rescorer.isEmpty()) {
       return topCandidates;
     }
 

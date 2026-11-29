@@ -12,6 +12,7 @@ import org.bson.BsonValue;
 abstract class MixedNumericLeafComparator implements MixedLeafFieldComparator {
 
   private final int priority;
+  private final boolean exactNumbers;
   protected final NumericDocValues dv;
 
   protected final BsonValue top;
@@ -20,6 +21,7 @@ abstract class MixedNumericLeafComparator implements MixedLeafFieldComparator {
 
   MixedNumericLeafComparator(CompositeComparator parent, NumericDocValues dv, int bracket) {
     this.dv = dv;
+    this.exactNumbers = parent.exactNumbers;
     this.priority = bracket;
     this.top = parent.getTop();
   }
@@ -52,8 +54,7 @@ abstract class MixedNumericLeafComparator implements MixedLeafFieldComparator {
   }
 
   private int compareWithinBracket(BsonValue left) throws IOException {
-    // TODO(CLOUDP-210522): We could avoid allocations here if BsonNumberUtils handled NaNs properly
-    return SortUtil.compareWithinBracketUnsafe(left, this.getCurrentValue());
+    return SortUtil.compareWithinBracketUnsafe(left, this.getCurrentValue(), this.exactNumbers);
   }
 
   @Override

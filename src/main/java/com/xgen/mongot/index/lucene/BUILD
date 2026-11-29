@@ -134,6 +134,7 @@ java_library(
         "//src/main/java/com/xgen/mongot/index/lucene/query/context",
         "//src/main/java/com/xgen/mongot/index/lucene/query/custom",
         "//src/main/java/com/xgen/mongot/index/lucene/query/highlights",
+        "//src/main/java/com/xgen/mongot/index/lucene/query/pushdown",
         "//src/main/java/com/xgen/mongot/index/lucene/query/pushdown/project",
         "//src/main/java/com/xgen/mongot/index/lucene/query/sort",
         "//src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed",

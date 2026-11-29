@@ -39,6 +39,10 @@ final class LuceneStreamingSearchManager
   @Override
   public QueryInfo initialSearch(LuceneIndexSearcherReference ref, int size)
       throws IOException, InvalidQueryException {
+    if (LuceneVectorSearchManager.matchesNoDocuments(this.query)) {
+      var empty = new TopDocs(new TotalHits(0, TotalHits.Relation.EQUAL_TO), new ScoreDoc[0]);
+      return new QueryInfo(empty, true);
+    }
     if (!(this.query instanceof StreamingKnnQuery.Resumable stream)) {
       throw new InvalidQueryException(
           "Open-ended vector search requires a root HNSW query with vector similarity scoring");

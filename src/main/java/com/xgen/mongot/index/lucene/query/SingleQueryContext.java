@@ -1,5 +1,6 @@
 package com.xgen.mongot.index.lucene.query;
 
+import com.xgen.mongot.index.lucene.query.MoreLikeThisQueryFactory.TermSelection;
 import com.xgen.mongot.index.query.ReturnScope;
 import com.xgen.mongot.util.FieldPath;
 import java.util.Optional;
@@ -16,16 +17,27 @@ class SingleQueryContext {
   private final QueryAssociation queryAssociation;
   private final Optional<FieldPath> operatorPath;
   private final Optional<FieldPath> embeddedRoot;
+  private final Optional<TermSelection> termSelection;
 
   SingleQueryContext(
       IndexReader indexReader,
       QueryAssociation queryAssociation,
       Optional<FieldPath> operatorPath,
       Optional<FieldPath> embeddedRoot) {
+    this(indexReader, queryAssociation, operatorPath, embeddedRoot, Optional.empty());
+  }
+
+  private SingleQueryContext(
+      IndexReader indexReader,
+      QueryAssociation queryAssociation,
+      Optional<FieldPath> operatorPath,
+      Optional<FieldPath> embeddedRoot,
+      Optional<TermSelection> termSelection) {
     this.indexReader = indexReader;
     this.queryAssociation = queryAssociation;
     this.operatorPath = operatorPath;
     this.embeddedRoot = embeddedRoot;
+    this.termSelection = termSelection;
   }
 
   static SingleQueryContext createQueryRoot(IndexReader indexReader) {
@@ -55,12 +67,33 @@ class SingleQueryContext {
 
   SingleQueryContext withEmbeddedRoot(FieldPath embeddedRoot) {
     return new SingleQueryContext(
-        this.indexReader, this.queryAssociation, this.operatorPath, Optional.of(embeddedRoot));
+        this.indexReader,
+        this.queryAssociation,
+        this.operatorPath,
+        Optional.of(embeddedRoot),
+        this.termSelection);
   }
 
   SingleQueryContext withOperatorPath(Optional<FieldPath> operatorPath) {
     return new SingleQueryContext(
-        this.indexReader, this.queryAssociation, operatorPath, this.embeddedRoot);
+        this.indexReader,
+        this.queryAssociation,
+        operatorPath,
+        this.embeddedRoot,
+        this.termSelection);
+  }
+
+  SingleQueryContext withTermSelection(Optional<TermSelection> termSelection) {
+    return new SingleQueryContext(
+        this.indexReader,
+        this.queryAssociation,
+        this.operatorPath,
+        this.embeddedRoot,
+        termSelection);
+  }
+
+  Optional<TermSelection> getTermSelection() {
+    return this.termSelection;
   }
 
   IndexReader getIndexReader() {

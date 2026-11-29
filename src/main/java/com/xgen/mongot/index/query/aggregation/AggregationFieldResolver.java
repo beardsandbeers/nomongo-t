@@ -11,6 +11,10 @@ import com.xgen.mongot.util.FieldPath;
  */
 public interface AggregationFieldResolver {
 
+  default boolean usesExactNumericOrder(FieldPath path) {
+    return false;
+  }
+
   ResolvedNumericMetricField resolveNumeric(FieldPath path);
 
   ResolvedTokenField resolveToken(FieldPath path);

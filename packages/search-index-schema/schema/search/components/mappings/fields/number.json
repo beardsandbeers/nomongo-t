@@ -26,6 +26,11 @@
       ],
       "default": "double"
     },
+    "numericComparison": {
+      "type": "string",
+      "enum": ["bson", "legacyInt64", "legacyDouble"],
+      "description": "Preserve the numeric comparison and score column of an exported mixed numeric path."
+    },
     "indexIntegers": {
       "suggestSortText": "2",
       "type": "boolean",

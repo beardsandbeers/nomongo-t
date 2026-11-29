@@ -26,6 +26,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.stream.IntStream;
 import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.SortField;
 import org.bson.BsonBinary;
@@ -164,7 +165,15 @@ public class LuceneSortFactory {
       Map<FieldPath, SortField> scopedOverrides)
       throws InvalidQueryException {
 
-    ExpandedSortFields expandedSortFields = expandWithNullnessFields(sortSpec, indexSort);
+    boolean exactOrder =
+        sortSpec.getSortFields().stream()
+            .anyMatch(
+                field ->
+                    field.options() instanceof UserFieldSortOptions
+                        && this.context.usesExactNumericOrder(
+                            field.field(), scopedSortPath(field).or(() -> embeddedRoot)));
+    ExpandedSortFields expandedSortFields =
+        expandWithNullnessFields(sortSpec, exactOrder ? Optional.empty() : indexSort);
     List<MongotSortField> expandedFields = expandedSortFields.fields();
 
     if (sequenceToken.isPresent()) {
@@ -219,6 +228,12 @@ public class LuceneSortFactory {
                         : sortField)
             .toArray(SortField[]::new);
 
+    if (sequenceToken.isPresent()) {
+      InvalidQueryException.validate(
+          sequenceToken.get().exactNumericPositions().equals(exactNumericPositions(sortFields)),
+          "This pagination token uses a different numeric sort order. Restart pagination on the"
+              + " current index.");
+    }
     org.apache.lucene.search.Sort luceneSort = new org.apache.lucene.search.Sort(sortFields);
     if (sortFeatureExplainer.isPresent()) {
       indexSort.ifPresent(
@@ -228,6 +243,18 @@ public class LuceneSortFactory {
                   .setUsesIndexSort(IndexSortUtils.usesIndexSort(luceneSort, is)));
     }
     return luceneSort;
+  }
+
+  public static boolean usesExactNumericOrder(SortField field) {
+    var underlying = field instanceof ExplainSortField explain ? explain.getSortField() : field;
+    return underlying instanceof MqlMixedSort mixed && mixed.usesExactNumericOrder();
+  }
+
+  public static List<Integer> exactNumericPositions(SortField[] fields) {
+    return IntStream.range(0, fields.length)
+        .filter(i -> usesExactNumericOrder(fields[i]))
+        .boxed()
+        .toList();
   }
 
   /**
@@ -300,6 +327,11 @@ public class LuceneSortFactory {
       Optional<Object> afterFieldValue,
       Optional<FieldPath> embeddedRoot,
       boolean indexSorted) {
+    if (mongotSortField.options() instanceof UserFieldSortOptions
+        && this.context.usesExactNumericOrder(mongotSortField.field(), embeddedRoot)) {
+      // Every partition uses the same comparator even when its reader only has one column.
+      return MqlMixedSort.exactNumeric(mongotSortField, embeddedRoot);
+    }
     ImmutableSet<FieldName.TypeField> rawTypeFields = typeFields.orElseGet(ImmutableSet::of);
     return mongotSortField.options() instanceof MetaSortOptions metaOptions
         ? metaOptions.getMetaSort()

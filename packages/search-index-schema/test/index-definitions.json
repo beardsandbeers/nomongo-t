@@ -1,5 +1,369 @@
 [
   {
+    "name": "sparse highlight replay accepts the complete standalone export",
+    "indexType": "search",
+    "definition": {
+      "analyzer": "lucene.standard",
+      "mappings": {
+        "dynamic": false,
+        "fields": {
+          "_id": {
+            "type": "document",
+            "dynamic": false,
+            "fields": {}
+          },
+          "a": {
+            "type": "document",
+            "dynamic": false,
+            "fields": {}
+          },
+          "a.b": {
+            "type": "string",
+            "indexOptions": "offsets",
+            "store": false,
+            "norms": "include",
+            "emptyHighlightStorage": true
+          }
+        }
+      },
+      "searchAnalyzer": "lucene.standard",
+      "typeSets": [
+        {
+          "name": "literal",
+          "types": [
+            {
+              "indexOptions": "offsets",
+              "norms": "include",
+              "store": false,
+              "type": "string"
+            }
+          ]
+        },
+        {
+          "name": "nested",
+          "types": [
+            {
+              "indexOptions": "offsets",
+              "norms": "include",
+              "store": true,
+              "type": "string"
+            }
+          ]
+        }
+      ]
+    },
+    "valid": true
+  },
+  {
+    "name": "empty highlight storage on a static named multi",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "fields": {
+          "name": {
+            "type": "string",
+            "multi": {
+              "exact": {
+                "type": "string",
+                "store": false,
+                "emptyHighlightStorage": true
+              }
+            }
+          }
+        }
+      }
+    },
+    "valid": true
+  },
+  {
+    "name": "empty highlight storage requires explicit store false",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "fields": {
+          "name": {
+            "type": "string",
+            "emptyHighlightStorage": true
+          }
+        }
+      }
+    },
+    "valid": false
+  },
+  {
+    "name": "empty highlight storage must be boolean",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "fields": {
+          "name": {
+            "type": "string",
+            "store": false,
+            "emptyHighlightStorage": "true"
+          }
+        }
+      }
+    },
+    "valid": false
+  },
+  {
+    "name": "type sets cannot carry active empty highlight storage",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "dynamic": {
+          "typeSet": "d"
+        }
+      },
+      "typeSets": [
+        {
+          "name": "d",
+          "types": [
+            {
+              "type": "string",
+              "store": false,
+              "emptyHighlightStorage": true
+            }
+          ]
+        }
+      ]
+    },
+    "valid": false
+  },
+  {
+    "name": "type-set multis cannot carry active empty highlight storage",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "dynamic": {
+          "typeSet": "d"
+        }
+      },
+      "typeSets": [
+        {
+          "name": "d",
+          "types": [
+            {
+              "type": "string",
+              "multi": {
+                "exact": {
+                  "type": "string",
+                  "store": false,
+                  "emptyHighlightStorage": true
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "valid": false
+  },
+  {
+    "name": "static sparse string replay preserves empty phrase positions for a base and multi",
+    "indexType": "search",
+    "valid": true,
+    "definition": {
+      "mappings": {
+        "dynamic": false,
+        "fields": {
+          "a.b": {
+            "type": "string",
+            "indexOptions": "docs",
+            "emptyPhrasePositions": true,
+            "multi": {
+              "exact": { "type": "string", "indexOptions": "freqs", "emptyPhrasePositions": true }
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "empty phrase positions require a layout without positions",
+    "indexType": "search",
+    "valid": false,
+    "definition": {
+      "mappings": {
+        "fields": {
+          "v": { "type": "string", "indexOptions": "offsets", "emptyPhrasePositions": true }
+        }
+      }
+    }
+  },
+  {
+    "name": "a dynamic type-set multi cannot declare empty phrase positions",
+    "indexType": "search",
+    "valid": false,
+    "definition": {
+      "typeSets": [
+        {
+          "name": "words",
+          "types": [
+            {
+              "type": "string",
+              "multi": {
+                "literal": {
+                  "type": "string",
+                  "indexOptions": "docs",
+                  "emptyPhrasePositions": true
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "mappings": { "dynamic": { "typeSet": "words" } }
+    }
+  },
+  {
+    "name": "static exported alias with numeric read semantics",
+    "indexType": "search",
+    "valid": true,
+    "definition": {
+      "mappings": {
+        "dynamic": false,
+        "emptyIntegerJoinPaths": ["a.b"],
+        "fields": {
+          "a.b": { "type": "number", "representation": "int64", "numericComparison": "bson" }
+        }
+      }
+    }
+  },
+  {
+    "name": "numeric replay policy belongs to a static number declaration",
+    "indexType": "search",
+    "valid": false,
+    "definition": {
+      "typeSets": [{ "name": "n", "types": [{ "type": "number", "numericComparison": "bson" }] }],
+      "mappings": { "dynamic": { "typeSet": "n" } }
+    }
+  },
+  {
+    "name": "invalid numeric comparison option",
+    "indexType": "search",
+    "valid": false,
+    "definition": {
+      "mappings": { "fields": { "v": { "type": "number", "numericComparison": "unknown" } } }
+    }
+  },
+  {
+    "name": "static Search vector with BSON-only input",
+    "indexType": "search",
+    "valid": true,
+    "definition": {
+      "mappings": {
+        "dynamic": false,
+        "fields": {
+          "v": {
+            "type": "vector",
+            "numDimensions": 2,
+            "similarity": "cosine",
+            "bsonVectorOnly": true
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "inferred vector type set",
+    "indexType": "search",
+    "valid": true,
+    "definition": {
+      "typeSets": [
+        {
+          "name": "embeddings",
+          "types": [
+            {
+              "type": "vector",
+              "similarity": "cosine",
+              "quantization": "scalar"
+            }
+          ]
+        }
+      ],
+      "mappings": {
+        "dynamic": {
+          "typeSet": "embeddings"
+        }
+      }
+    }
+  },
+  {
+    "name": "fixed vector type set",
+    "indexType": "search",
+    "valid": true,
+    "definition": {
+      "typeSets": [
+        {
+          "name": "embeddings",
+          "types": [
+            {
+              "type": "vector",
+              "similarity": "cosine",
+              "quantization": "binary",
+              "numDimensions": 8
+            }
+          ]
+        }
+      ],
+      "mappings": {
+        "dynamic": {
+          "typeSet": "embeddings"
+        }
+      }
+    }
+  },
+  {
+    "name": "invalid binary vector dimensions",
+    "indexType": "search",
+    "valid": false,
+    "definition": {
+      "typeSets": [
+        {
+          "name": "embeddings",
+          "types": [
+            {
+              "type": "vector",
+              "similarity": "cosine",
+              "quantization": "binary",
+              "numDimensions": 3
+            }
+          ]
+        }
+      ],
+      "mappings": {
+        "dynamic": {
+          "typeSet": "embeddings"
+        }
+      }
+    }
+  },
+  {
+    "name": "invalid vector type set option",
+    "indexType": "search",
+    "valid": false,
+    "definition": {
+      "typeSets": [
+        {
+          "name": "embeddings",
+          "types": [
+            {
+              "type": "vector",
+              "similarity": "cosine",
+              "indexingMethod": "flat"
+            }
+          ]
+        }
+      ],
+      "mappings": {
+        "dynamic": {
+          "typeSet": "embeddings"
+        }
+      }
+    }
+  },
+  {
     "name": "dynamic search",
     "indexType": "search",
     "definition": {

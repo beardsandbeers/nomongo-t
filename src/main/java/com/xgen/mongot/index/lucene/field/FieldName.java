@@ -57,6 +57,7 @@ public class FieldName {
     EMBEDDED_ROOT("embeddedRoot"),
     FIELD_NAMES("fieldNames"),
     ID("_id"),
+    INTEGER_JOIN("integerJoin"),
     PARENT_FIELD("parentField"),
     /** Internal meta field used to encode null/noData ordering for index sort. */
     NULLNESS("nullness"),
@@ -202,6 +203,9 @@ public class FieldName {
     UUID("uuid");
 
     private static final String PREFIX = "$type:";
+    // Lucene registers schemas before analysis finishes. Distinct physical names let the first
+    // successful document choose a different length from an earlier rejected document.
+    private static final String INFERRED_PREFIX = "$inferred:";
 
     private static final String DELIMITER = "/";
 
@@ -221,14 +225,34 @@ public class FieldName {
       this.fieldPrefix = PREFIX + fieldType;
     }
 
+    public String getInferredVectorFieldName(FieldPath path, int dimensions) {
+      return INFERRED_PREFIX + dimensions + ":" + getLuceneFieldName(path, Optional.empty());
+    }
+
+    public static boolean isInferredVectorField(String name) {
+      return name.startsWith(INFERRED_PREFIX);
+    }
+
+    private static String withoutScope(String physical) {
+      String fieldName = withoutStringLayout(physical);
+      if (isInferredVectorField(fieldName)) {
+        int separator = fieldName.indexOf(':', INFERRED_PREFIX.length());
+        return separator < 0 ? fieldName : fieldName.substring(separator + 1);
+      }
+      return EmbeddedField.stripPrefix(fieldName);
+    }
+
+    /** Packed bit vectors occupy one Lucene byte dimension per eight BSON dimensions. */
+    public int logicalVectorDimensions(int luceneDimensions) {
+      return this == KNN_BIT ? Math.multiplyExact(Byte.SIZE, luceneDimensions) : luceneDimensions;
+    }
+
     public static Optional<TypeField> getTypeOf(String luceneField) {
-      // Strip embedded prefix from the luceneField
-      String strippedField = EmbeddedField.stripPrefix(luceneField);
+      String strippedField = withoutScope(luceneField);
 
       // Extract up to the first occurrence of DELIMITER for lookup
       int index = strippedField.indexOf(DELIMITER);
-      if (index == -1 || index + DELIMITER.length() >= strippedField.length()) {
-        // Return empty if no delimiter or if there's no content after the delimiter
+      if (index == -1) {
         return Optional.empty();
       }
 
@@ -242,7 +266,7 @@ public class FieldName {
     }
 
     public boolean isTypeOf(String luceneField) {
-      String luceneFieldNoEmbedded = EmbeddedField.stripPrefix(luceneField);
+      String luceneFieldNoEmbedded = withoutScope(luceneField);
       return luceneFieldNoEmbedded.startsWith(this.fieldPrefix + DELIMITER);
     }
 
@@ -256,8 +280,7 @@ public class FieldName {
             String.format("cannot strip %s field name prefix from %s field", this, luceneField));
       }
 
-      return EmbeddedField.stripPrefix(luceneField)
-          .substring(this.fieldPrefix.length() + DELIMITER.length());
+      return withoutScope(luceneField).substring(this.fieldPrefix.length() + DELIMITER.length());
     }
   }
 
@@ -335,7 +358,7 @@ public class FieldName {
     private static final int PREFIX_UTF_8_CODE_UNIT_COUNT = PREFIX.length();
 
     public static boolean isTypeOf(String luceneFieldName) {
-      return luceneFieldName.startsWith(PREFIX);
+      return withoutStringLayout(luceneFieldName).startsWith(PREFIX);
     }
 
     /**
@@ -347,7 +370,7 @@ public class FieldName {
       return fieldName ->
           embeddedRoot
               .map(FieldName.EmbeddedField::getPrefix)
-              .map(fieldName::startsWith)
+              .map(withoutStringLayout(fieldName)::startsWith)
               .orElse(!isTypeOf(fieldName));
     }
 
@@ -417,7 +440,8 @@ public class FieldName {
      * detail.
      */
     @VisibleForTesting
-    static String stripPrefix(String fieldName) {
+    static String stripPrefix(String physical) {
+      String fieldName = withoutStringLayout(physical);
       if (!fieldName.startsWith(PREFIX)) {
         return fieldName;
       }
@@ -444,7 +468,8 @@ public class FieldName {
           StandardCharsets.UTF_8);
     }
 
-    private static String getEmbeddedRoot(String fieldName) {
+    private static String getEmbeddedRoot(String physical) {
+      String fieldName = withoutStringLayout(physical);
       if (!fieldName.startsWith(PREFIX)) {
         return fieldName;
       }
@@ -469,6 +494,39 @@ public class FieldName {
     }
   }
 
+  private static final String HIGHLIGHT_PREFIX = "$meta/storedHighlight/";
+  private static final String HIGHLIGHT_STORAGE_PREFIX = "$meta/highlightStorage/";
+
+  /** A facet-eligible subset of an ordinary DocValues column shared by BSON spellings. */
+  public static String facetAliasColumn(String ordinary) {
+    return "$meta/facetAlias/" + ordinary;
+  }
+
+  public static String storedHighlightField(String physical) {
+    return HIGHLIGHT_PREFIX + physical;
+  }
+
+  public static String highlightStorageMarker(String projection) {
+    return HIGHLIGHT_STORAGE_PREFIX + projection;
+  }
+
+  public static String highlightSource(String field) {
+    return field.startsWith(HIGHLIGHT_PREFIX) ? field.substring(HIGHLIGHT_PREFIX.length()) : field;
+  }
+
+  private static final String STRING_LAYOUT = "$stringLayout:";
+
+  /** Layout precedes the entire ordinary field name so BSON keys can contain any delimiter. */
+  public static String stringLayoutField(String ordinary, String layout) {
+    return STRING_LAYOUT + layout + "/" + ordinary;
+  }
+
+  public static String withoutStringLayout(String physical) {
+    return physical.startsWith(STRING_LAYOUT)
+        ? physical.substring(physical.indexOf('/') + 1)
+        : physical;
+  }
+
   /** Returns the field name to be stored in lucene documents for the given StringPath. */
   public static String getLuceneFieldNameForStringPath(
       StringPath stringPath, Optional<FieldPath> embeddedRoot) {
@@ -479,7 +537,8 @@ public class FieldName {
     };
   }
 
-  public static String stripAnyPrefixFromLuceneFieldName(String luceneFieldName) {
+  public static String stripAnyPrefixFromLuceneFieldName(String physical) {
+    String luceneFieldName = withoutStringLayout(physical);
     if (EmbeddedField.isTypeOf(luceneFieldName)) {
       String withoutPrefix = EmbeddedField.stripPrefix(luceneFieldName);
 
@@ -538,13 +597,14 @@ public class FieldName {
    * TypeFields or MultiFields, and can optionally be embedded. This method does not handle
    * StaticField or MetaField types.
    *
-   * @param luceneFieldName The full Lucene field name, e.g., "$embedded:3/foo/$type:token/foo.bar"
-   *     or "$multi/field0.multi0".
+   * @param physical The full Lucene field name, e.g., "$embedded:3/foo/$type:token/foo.bar" or
+   *     "$multi/field0.multi0".
    * @return A {@link Components} object containing the extracted components.
    * @throws IllegalArgumentException if the field name does not conform to the expected format
    *     (i.e., not a TypeField or MultiField, or an invalid embedded structure).
    */
-  public static Components extractFieldNameComponents(String luceneFieldName) {
+  public static Components extractFieldNameComponents(String physical) {
+    String luceneFieldName = withoutStringLayout(physical);
     // 1. Check for Embedded Field first
     if (EmbeddedField.isTypeOf(luceneFieldName)) {
       try {
@@ -597,6 +657,10 @@ public class FieldName {
               "Field name does not contain a valid TypeField or MultiField component: %s",
               fieldName));
     }
+  }
+
+  public static String integerJoinField(FieldPath path) {
+    return MetaField.INTEGER_JOIN.getLuceneFieldName() + "/" + path;
   }
 
   public static String getNullnessFieldName(FieldPath path) {

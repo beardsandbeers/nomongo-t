@@ -9,6 +9,7 @@ import com.xgen.mongot.index.lucene.explain.explainers.CollectorTimingFeatureExp
 import com.xgen.mongot.index.lucene.explain.explainers.MetadataFeatureExplainer;
 import com.xgen.mongot.index.lucene.explain.profiler.QueryProfilerFeatureExplainer;
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
+import com.xgen.mongot.index.lucene.query.MoreLikeThisQueryFactory.TermSelection;
 import com.xgen.mongot.index.lucene.searcher.ConcurrentIndexSearcher;
 import com.xgen.mongot.index.lucene.searcher.LuceneIndexSearcher;
 import com.xgen.mongot.index.lucene.searcher.LuceneSearcherManager;
@@ -83,6 +84,7 @@ public class LuceneIndexSearcherReference implements Closeable {
   private final AtomicReference<Closeable> cursor = new AtomicReference<>();
   private final LuceneIndexSearcher indexSearcher;
   private final Closeable cleaning;
+  private Optional<TermSelection> termSelection = Optional.empty();
 
   // The phantom action may hold the cursor, but must never retain its owning reference.
   private record CloseWithCursor(AtomicReference<Closeable> cursor, Closeable release)
@@ -195,6 +197,14 @@ public class LuceneIndexSearcherReference implements Closeable {
                 () -> new ConcurrentIndexSearcher(initialSearcher, Context.current().wrap(tasks)));
     return new LuceneIndexSearcherReference(
         searcherManager, searcher, featureFlags, metricsUpdater, Optional.of(tasks));
+  }
+
+  void setTermSelection(Optional<TermSelection> selection) {
+    this.termSelection = selection;
+  }
+
+  Optional<TermSelection> getTermSelection() {
+    return this.termSelection;
   }
 
   public LuceneIndexSearcher getIndexSearcher() {

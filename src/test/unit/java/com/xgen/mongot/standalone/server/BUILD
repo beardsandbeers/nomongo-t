@@ -2,7 +2,10 @@ load("//bazel/java:test.bzl", "mongot_java_unit_test_suite")
 
 mongot_java_unit_test_suite(
     name = "lib",
-    timeouts = {"StandaloneJoinsTest.java": "long"},
+    timeouts = {
+        "StandaloneGrpcServerTest.java": "moderate",
+        "StandaloneJoinsTest.java": "long",
+    },
     deps = [
         "//src/main/java/com/xgen/mongot/catalog",
         "//src/main/java/com/xgen/mongot/config/backup",
@@ -29,6 +32,7 @@ mongot_java_unit_test_suite(
         "//src/main/java/com/xgen/mongot/standalone/runtime",
         "//src/main/java/com/xgen/mongot/standalone/server",
         "//src/main/java/com/xgen/mongot/util",
+        "//src/main/java/com/xgen/mongot/util/bson",
         "//src/main/java/com/xgen/mongot/util/bson/parser",
         "//src/main/java/com/xgen/testing/mongot/server/grpc",
         "//src/proto/standalone/v1:standalone_java_grpc",

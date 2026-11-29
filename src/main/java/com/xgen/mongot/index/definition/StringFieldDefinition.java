@@ -22,8 +22,30 @@ public record StringFieldDefinition(
     IndexOptions indexOptions,
     boolean storeFlag,
     NormsOptions norms,
-    ImmutableMap<String, StringFieldDefinition> multi)
+    ImmutableMap<String, StringFieldDefinition> multi,
+    boolean emptyPhrasePositions,
+    boolean emptyHighlightStorage)
     implements FieldTypeDefinition {
+
+  StringFieldDefinition withQueryAliases(StringFieldDefinition other) {
+    if (other.multi().isEmpty()) return this;
+    var aliases =
+        ImmutableMap.<String, StringFieldDefinition>builder()
+            .putAll(other.multi())
+            .putAll(this.multi)
+            .buildKeepingLast();
+    return new StringFieldDefinition(
+        this.analyzerName,
+        this.searchAnalyzerName,
+        this.similarity,
+        this.ignoreAbove,
+        this.indexOptions,
+        this.storeFlag,
+        this.norms,
+        aliases,
+        this.emptyPhrasePositions,
+        this.emptyHighlightStorage);
+  }
 
   public static class Fields {
 
@@ -60,6 +82,12 @@ public record StringFieldDefinition(
             .optional()
             .withDefault(NormsOptions.INCLUDE);
 
+    private static final Field.Optional<Boolean> EMPTY_PHRASE_POSITIONS =
+        Field.builder("emptyPhrasePositions").booleanField().optional().noDefault();
+
+    private static final Field.WithDefault<Boolean> EMPTY_HIGHLIGHT_STORAGE =
+        Field.builder("emptyHighlightStorage").booleanField().optional().withDefault(false);
+
     static final Field.WithDefault<Map<String, StringFieldDefinition>> MULTI =
         Field.builder("multi")
             /*
@@ -80,6 +108,17 @@ public record StringFieldDefinition(
                         : Optional.empty())
             .optional()
             .withDefault(Collections.emptyMap());
+  }
+
+  /** Persistent discriminator for incompatible Lucene postings and norms. */
+  public record Layout(IndexOptions options, NormsOptions norms) {
+    public String key() {
+      return this.options.name() + "_" + this.norms.name();
+    }
+  }
+
+  public Layout layout() {
+    return new Layout(this.indexOptions, this.norms);
   }
 
   public enum IndexOptions {
@@ -115,19 +154,46 @@ public record StringFieldDefinition(
         indexOptions,
         store,
         norms,
-        ImmutableMap.copyOf(multi));
+        ImmutableMap.copyOf(multi),
+        false,
+        false);
   }
 
   static StringFieldDefinition fromBson(DocumentParser parser) throws BsonParseException {
-    return StringFieldDefinition.create(
+    var options = parser.getField(Fields.INDEX_OPTIONS).unwrap();
+    boolean emptyPhrasePositions =
+        parser.getField(Fields.EMPTY_PHRASE_POSITIONS).unwrap().orElse(false);
+    if (emptyPhrasePositions && options.containsPositionInfo()) {
+      return parser
+          .getContext()
+          .handleSemanticError("emptyPhrasePositions requires docs or freqs postings");
+    }
+    boolean store = parser.getField(Fields.STORE).unwrap();
+    boolean emptyHighlightStorage = parser.getField(Fields.EMPTY_HIGHLIGHT_STORAGE).unwrap();
+    if (emptyHighlightStorage && store) {
+      return parser.getContext().handleSemanticError("emptyHighlightStorage requires store:false");
+    }
+    return new StringFieldDefinition(
         parser.getField(Fields.ANALYZER).unwrap(),
         parser.getField(Fields.SEARCH_ANALYZER).unwrap(),
         parser.getField(Fields.SIMILARITY).unwrap(),
         parser.getField(Fields.IGNORE_ABOVE).unwrap(),
-        parser.getField(Fields.INDEX_OPTIONS).unwrap(),
-        parser.getField(Fields.STORE).unwrap(),
+        options,
+        store,
         parser.getField(Fields.NORMS).unwrap(),
-        parser.getField(Fields.MULTI).unwrap());
+        ImmutableMap.copyOf(parser.getField(Fields.MULTI).unwrap()),
+        emptyPhrasePositions,
+        emptyHighlightStorage);
+  }
+
+  boolean hasEmptyPhrasePositions() {
+    return this.emptyPhrasePositions
+        || this.multi.values().stream().anyMatch(StringFieldDefinition::emptyPhrasePositions);
+  }
+
+  boolean hasEmptyHighlightStorage() {
+    return this.emptyHighlightStorage
+        || this.multi.values().stream().anyMatch(StringFieldDefinition::emptyHighlightStorage);
   }
 
   private static StringFieldDefinition multiFromBson(DocumentParser parser)
@@ -157,7 +223,11 @@ public record StringFieldDefinition(
             .field(Fields.IGNORE_ABOVE, this.ignoreAbove)
             .field(Fields.INDEX_OPTIONS, this.indexOptions)
             .field(Fields.STORE, this.storeFlag)
-            .field(Fields.NORMS, this.norms);
+            .field(Fields.NORMS, this.norms)
+            .fieldOmitDefaultValue(Fields.EMPTY_HIGHLIGHT_STORAGE, this.emptyHighlightStorage)
+            .field(
+                Fields.EMPTY_PHRASE_POSITIONS,
+                this.emptyPhrasePositions ? Optional.of(true) : Optional.empty());
 
     // Explicitly only serialize multi if there is a multi present.
     // This will prevent a multi definition from serializing with an empty multi map.

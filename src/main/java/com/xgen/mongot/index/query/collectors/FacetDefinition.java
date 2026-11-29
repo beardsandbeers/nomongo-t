@@ -1,5 +1,6 @@
 package com.xgen.mongot.index.query.collectors;
 
+import com.xgen.mongot.index.lucene.query.pushdown.MqlComparator;
 import com.xgen.mongot.index.query.operators.EmbeddedDocumentScope;
 import com.xgen.mongot.util.bson.BsonNumberUtils;
 import com.xgen.mongot.util.bson.parser.BsonDocumentBuilder;
@@ -9,6 +10,7 @@ import com.xgen.mongot.util.bson.parser.DocumentParser;
 import com.xgen.mongot.util.bson.parser.Field;
 import com.xgen.mongot.util.bson.parser.FieldValidator;
 import com.xgen.mongot.util.bson.parser.Value;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
 import java.util.stream.IntStream;
@@ -152,16 +154,27 @@ public sealed interface FacetDefinition extends DocumentEncodable
       Optional<EmbeddedDocumentScope> embeddedDocument)
       implements BoundaryFacetDefinition<BsonNumber> {
 
+    private static final String ORDER_ERROR = "must be distinct numbers in ascending order";
+
+    private static boolean inOrder(List<BsonNumber> numbers, Comparator<BsonNumber> comparator) {
+      return IntStream.range(1, numbers.size())
+          .allMatch(i -> comparator.compare(numbers.get(i - 1), numbers.get(i)) < 0);
+    }
+
+    /** Checks the order used by the resolved mapping to assign values to buckets. */
+    public Optional<String> boundaryOrderError(boolean exact) {
+      return inOrder(this.boundaries, exact ? MqlComparator::compare : BsonNumberUtils::compare)
+          ? Optional.empty()
+          : Optional.of("Facet boundaries for '" + this.path + "' " + ORDER_ERROR);
+    }
+
     private static class Validators {
+      // Parsing has no index mapping. Reject lists that cannot be valid on any field.
       private static final FieldValidator<List<BsonNumber>> BOUNDARIES_ORDER_VALIDATOR =
-          numbers -> {
-            var inOrder =
-                IntStream.range(0, numbers.size() - 1)
-                    .allMatch(i -> BsonNumberUtils.compare(numbers.get(i), numbers.get(i + 1)) < 0);
-            return inOrder
-                ? Optional.empty()
-                : Optional.of("must be distinct numbers in ascending order");
-          };
+          numbers ->
+              inOrder(numbers, BsonNumberUtils::compare) || inOrder(numbers, MqlComparator::compare)
+                  ? Optional.empty()
+                  : Optional.of(ORDER_ERROR);
     }
 
     private static class Fields {

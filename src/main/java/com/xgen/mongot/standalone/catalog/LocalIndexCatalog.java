@@ -4,6 +4,7 @@ import com.google.protobuf.ByteString;
 import com.xgen.mongot.config.backup.ConfigJournalV1;
 import com.xgen.mongot.config.backup.QuarantinePolicy;
 import com.xgen.mongot.index.definition.IndexDefinition;
+import com.xgen.mongot.index.definition.SearchIndexDefinition;
 import com.xgen.mongot.index.version.GenerationId;
 import com.xgen.mongot.standalone.grpc.CreateIndexRequest;
 import com.xgen.mongot.standalone.grpc.DropIndexRequest;
@@ -99,8 +100,8 @@ public final class LocalIndexCatalog implements Closeable {
         this.versioned = document.containsKey("catalogVersion");
         if (this.versioned) {
           int version = document.getInt32("catalogVersion").getValue();
-          if (version != 2 && version != 3 && version != 4) {
-            throw new IOException("Unsupported standalone catalog version");
+          if (version < 2 || version > 7) {
+            throw new IOException("Unsupported standalone catalog version " + version);
           }
           if (version >= 3) {
             for (var value : document.getArray("initializations")) {
@@ -110,7 +111,7 @@ public final class LocalIndexCatalog implements Closeable {
               }
             }
           }
-          if (version == 4) {
+          if (version >= 4) {
             for (var value : document.getArray("schemas")) {
               var schema = IndexSchemaUpdate.fromBson(value.asDocument());
               if (this.schemas.put(schema.indexId(), schema) != null) {
@@ -332,6 +333,13 @@ public final class LocalIndexCatalog implements Closeable {
                 request.getExpectedRevision() + 1,
                 request.getDefinitionBson().toByteArray())
             .internal();
+    if (compatibility.kind() == IndexUpdateCompatibility.Kind.PRESERVE_CONTENT
+        && candidate instanceof SearchIndexDefinition search) {
+      return new UpdatePlan(
+          search.withMappingVersion(existing.asSearchDefinition().getMappingVersion()),
+          compatibility,
+          false);
+    }
     return new UpdatePlan(candidate, compatibility, false);
   }
 
@@ -638,6 +646,21 @@ public final class LocalIndexCatalog implements Closeable {
     }
   }
 
+  private static int requiredCatalogVersion(SearchIndexDefinition search) {
+    if (search.getMappingVersion() == SearchIndexDefinition.MappingVersion.FACET_ALIASES) {
+      return 7;
+    }
+    if (search.getMappingVersion().usesBsonPathLayout() || search.carriesBsonPathSyntax()) {
+      return 6;
+    }
+    if (search.getMappingVersion() != SearchIndexDefinition.MappingVersion.LEGACY
+        || search.declaresVectorTypeSet()
+        || search.hasStaticBsonVectorOnlyFields()) {
+      return 5;
+    }
+    return 4;
+  }
+
   private void save(
       LinkedHashMap<String, IndexDefinition> updated,
       LinkedHashMap<String, IndexMigration> changes) {
@@ -668,14 +691,41 @@ public final class LocalIndexCatalog implements Closeable {
       LinkedHashMap<String, IndexInitialization> initializations,
       LinkedHashMap<String, IndexSchemaUpdate> schemas) {
     StandaloneDefinitionValidator.validateCatalog(new ArrayList<>(updated.values()));
+    // All durable references must be readable, including the source of an unfinished update.
+    int requiredVersion =
+        Stream.of(
+                updated.values().stream(),
+                initializations.values().stream().map(IndexInitialization::definition),
+                changes.values().stream()
+                    .flatMap(
+                        change ->
+                            Stream.of(
+                                change.source().getIndexDefinition(),
+                                change.target().getIndexDefinition())),
+                schemas.values().stream()
+                    .flatMap(
+                        schema ->
+                            Stream.of(
+                                schema.source().getIndexDefinition(),
+                                schema.target().getIndexDefinition())))
+            .flatMap(stream -> stream)
+            .filter(SearchIndexDefinition.class::isInstance)
+            .map(SearchIndexDefinition.class::cast)
+            .mapToInt(LocalIndexCatalog::requiredCatalogVersion)
+            .max()
+            .orElse(4);
     boolean useVersioned =
-        this.versioned || !changes.isEmpty() || !initializations.isEmpty() || !schemas.isEmpty();
+        requiredVersion > 4
+            || this.versioned
+            || !changes.isEmpty()
+            || !initializations.isEmpty()
+            || !schemas.isEmpty();
     var content =
         new BsonDocument(
             useVersioned ? "entries" : "indexes",
             new BsonArray(updated.values().stream().map(IndexDefinition::toBson).toList()));
     if (useVersioned) {
-      content.append("catalogVersion", new BsonInt32(4));
+      content.append("catalogVersion", new BsonInt32(requiredVersion));
       content.append(
           "schemas",
           new BsonArray(schemas.values().stream().map(IndexSchemaUpdate::toBson).toList()));

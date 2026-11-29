@@ -40,7 +40,8 @@ public record UserSearchIndexDefinition(
         Field.builder("searchAnalyzer").stringField().optional().noDefault();
     static final Field.Required<DocumentFieldDefinition> MAPPINGS =
         Field.builder("mappings")
-            .classField(DocumentFieldDefinition::fromBson, DocumentFieldDefinition::fieldTypeToBson)
+            .classField(
+                DocumentFieldDefinition::fromMappingsBson, DocumentFieldDefinition::fieldTypeToBson)
             .disallowUnknownFields()
             .required();
     static final Field.Optional<List<CustomAnalyzerDefinition>> ANALYZERS =
@@ -108,10 +109,12 @@ public record UserSearchIndexDefinition(
                   + " the definition, or set the index `type` to `\"vectorSearch\"` if you"
                   + " intended to create a vector search index.");
     }
+    var mappings = parser.getField(Fields.MAPPINGS).unwrap();
+    mappings.validateExplicitVectorAliases(parser);
     return new UserSearchIndexDefinition(
         parser.getField(Fields.ANALYZER).unwrap(),
         parser.getField(Fields.SEARCH_ANALYZER).unwrap(),
-        parser.getField(Fields.MAPPINGS).unwrap(),
+        mappings,
         parser.getField(Fields.ANALYZERS).unwrap(),
         parser.getField(UserIndexDefinition.Fields.STORED_SOURCE).unwrap(),
         parser.getField(Fields.TYPE_SETS).unwrap(),

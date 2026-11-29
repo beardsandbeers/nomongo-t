@@ -12,12 +12,12 @@ import os
 import secrets
 import shutil
 import struct
-import urllib.request
-from queue import Queue
 import subprocess
 import tempfile
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from queue import Queue
 
 import grpc
 import yaml
@@ -141,6 +141,378 @@ def read_local(client, index_id, query=QUERY):
     assert total == len(ids), (total, ids)
     assert len(ids) == len(set(ids)), ids
     return ids, pages
+
+
+def check_alias_join_and_highlight(db, passed):
+    collection = db.aliased_values
+    collection.insert_many(
+        [
+            {"_id": 1, "tag": "fractional", "a.b": 42.75},
+            {"_id": 2, "tag": "integer", "a": {"b": 42}},
+            {"_id": 3, "tag": "reference", "fk": 42},
+            {"_id": 4, "tag": "text", "a.b": "LEFT", "a": {"b": "blue"}},
+        ]
+    )
+    definition = {
+        "mappings": {
+            "dynamic": {"typeSet": "literal"},
+            "fields": {
+                "a": {"type": "document", "dynamic": {"typeSet": "nested"}},
+                "fk": INTEGER,
+                "tag": {"type": "token"},
+            },
+        },
+        "typeSets": [
+            {
+                "name": "literal",
+                "types": [{"type": "number", "representation": "int64"}, {"type": "string"}],
+            },
+            {
+                "name": "nested",
+                "types": [
+                    INTEGER,
+                    {
+                        "type": "string",
+                        "multi": {"exact": {"type": "string", "analyzer": "lucene.keyword"}},
+                    },
+                ],
+            },
+        ],
+    }
+    db.command(
+        {
+            "createSearchIndexes": collection.name,
+            "indexes": [{"name": "alias", "definition": definition}],
+        }
+    )
+
+    def search(query, projection):
+        return list(
+            collection.aggregate(
+                [{"$search": {"index": "alias", **query}}, {"$project": projection}]
+            )
+        )
+
+    wait_for(
+        "all four replicated aliases",
+        lambda: search({"exists": {"path": "tag"}}, {"_id": 1}),
+        lambda rows: len(rows) == 4,
+    )
+
+    def join_ids(local, foreign, tag):
+        join = {
+            "localField": local,
+            "foreignField": foreign,
+            "operator": {"equals": {"path": "tag", "value": tag}},
+        }
+        return [
+            row["_id"] for row in search({"compound": {"filter": [{"join": join}]}}, {"_id": 1})
+        ]
+
+    assert join_ids("a.b", "fk", "reference") == [2]
+    assert join_ids("fk", "a.b", "fractional") == []
+    assert join_ids("fk", "a.b", "integer") == [3]
+    passed("native integer join excludes a fractional BSON alias in each direction")
+
+    multi = {"value": "a.b", "multi": "exact"}
+    rows = search(
+        {"text": {"path": multi, "query": "blue"}, "highlight": {"path": multi}},
+        {"highlight": {"$meta": "searchHighlights"}},
+    )
+    assert [row["_id"] for row in rows] == [4], rows
+    hits = [
+        text["value"]
+        for passage in rows[0]["highlight"]
+        for text in passage["texts"]
+        if text["type"] == "hit"
+    ]
+    assert hits == ["blue"], rows
+    passed("native multi highlight marks the eligible text on the correct BSON spelling")
+
+
+def check_split_string_queries(db, passed):
+    collection = db.split_string_layouts
+    collection.insert_many(
+        [
+            {"_id": 1, "a.b": "qqqqq left shared polar", "a": {"b": "pppp right"}},
+            {"_id": 2, "a": {"b": "pppp right shared polar"}, "a.b": "qqqqq left"},
+        ]
+    )
+    definition = {
+        "mappings": {
+            "dynamic": {"typeSet": "literal"},
+            "fields": {"a": {"type": "document", "dynamic": {"typeSet": "nested"}}},
+        },
+        "typeSets": [
+            {
+                "name": "literal",
+                "types": [{"type": "string", "norms": "omit", "indexOptions": "docs"}],
+            },
+            {"name": "nested", "types": [{"type": "string", "indexOptions": "offsets"}]},
+        ],
+    }
+    frozen = {
+        "mappings": {
+            "fields": {
+                "a.b": {
+                    "type": "string",
+                    "indexOptions": "docs",
+                    "emptyPhrasePositions": True,
+                }
+            }
+        }
+    }
+    db.command(
+        {
+            "createSearchIndexes": collection.name,
+            "indexes": [
+                {"name": "split", "definition": definition},
+                {"name": "sparse", "definition": frozen},
+            ],
+        }
+    )
+
+    def search(query, index="split"):
+        return list(
+            collection.aggregate(
+                [
+                    {"$search": {"index": index, **query}},
+                    {"$project": {"highlight": {"$meta": "searchHighlights"}}},
+                ]
+            )
+        )
+
+    text = {"text": {"path": "a.b", "query": "left right"}}
+    for index in ("split", "sparse"):
+        wait_for(
+            "both string documents",
+            lambda index=index: search(text, index),
+            lambda rows: {row["_id"] for row in rows} == {1, 2},
+        )
+    assert {
+        row["_id"] for row in search({"moreLikeThis": {"like": {"a": {"b": "shared polar"}}}})
+    } == {1, 2}
+    assert search({"phrase": {"path": "a.b", "query": "qqqqq left"}}, "sparse") == []
+    assert search({"queryString": {"defaultPath": "a.b", "query": '"qqqqq left"'}}, "sparse") == []
+    rows = search({**text, "highlight": {"path": "a.b", "maxCharsToExamine": 10}})
+    marks = {
+        row["_id"]: [t["value"] for h in row["highlight"] for t in h["texts"] if t["type"] == "hit"]
+        for row in rows
+    }
+    assert marks == {1: ["left"], 2: ["right"]}, marks
+    passed("native MLT unions layouts, sparse phrases are empty, and highlights share their budget")
+
+
+def check_geo_coordinate_update(db, passed):
+    for path, fields in (
+        ("loc", {"loc": {"type": "geo"}}),
+        (
+            "a.b",
+            {
+                "a": {"type": "document", "fields": {"b": {"type": "geo"}}},
+                "a.b": {"type": "string"},
+            },
+        ),
+    ):
+        point = {"type": "Point", "coordinates": [0, 0]}
+        source = {"loc": point} if path == "loc" else {"a": {"b": point}}
+        collection = db["geo_" + path.replace(".", "_")]
+        collection.insert_one({"_id": 1, **source, "padding": "x" * 1800})
+        db.command(
+            {
+                "createSearchIndexes": collection.name,
+                "indexes": [
+                    {
+                        "name": "geo",
+                        "definition": {
+                            "mappings": {
+                                "dynamic": False,
+                                "fields": {**fields, "title": {"type": "string"}},
+                            }
+                        },
+                    }
+                ],
+            }
+        )
+
+        def ids(query, collection=collection):
+            return [
+                row["_id"]
+                for row in collection.aggregate(
+                    [{"$search": {"index": "geo", **query}}, {"$project": {"_id": 1}}]
+                )
+            ]
+
+        def near(degrees, path=path):
+            return ids(
+                {
+                    "geoWithin": {
+                        "path": path,
+                        "circle": {
+                            "center": {"type": "Point", "coordinates": [degrees, degrees]},
+                            "radius": 1000,
+                        },
+                    }
+                }
+            )
+
+        wait_for("original geo point", lambda: near(0), lambda hits: hits == [1])
+        coordinates = path + ".coordinates"
+        with collection.watch(show_expanded_events=True, max_await_time_ms=500) as changes:
+            collection.update_one({"_id": 1}, {"$set": {coordinates: [30, 30]}})
+            event = wait_for("GeoJSON update event", changes.try_next)
+            assert event["operationType"] == "update", event
+            assert coordinates in event["updateDescription"]["updatedFields"], event
+            assert coordinates not in event["updateDescription"].get("disambiguatedPaths", {}), (
+                event
+            )
+        collection.insert_one({"_id": 2, "title": "witness"})
+        wait_for(
+            "later indexed write",
+            lambda: ids({"text": {"path": "title", "query": "witness"}}),
+            lambda hits: hits == [2],
+        )
+        old_hits, new_hits = near(0), near(30)
+        assert (old_hits, new_hits) == ([], [1]), (path, old_hits, new_hits)
+        passed("replicated GeoJSON coordinates replace the prior point for " + path)
+
+
+def check_literal_path_update(db, passed):
+    collection = db.literal_path_updates
+    collection.insert_one({"_id": "changed", "a.0.b": "beforetoken", "padding": "x" * 1500})
+    definition = {
+        "mappings": {
+            "dynamic": False,
+            "fields": {"a.0.b": {"type": "string"}, "title": {"type": "string"}},
+        }
+    }
+    db.command(
+        {
+            "createSearchIndexes": collection.name,
+            "indexes": [{"name": "literal", "definition": definition}],
+        }
+    )
+
+    def ids(path, text):
+        query = {"index": "literal", "text": {"path": path, "query": text}}
+        return [
+            doc["_id"]
+            for doc in collection.aggregate([{"$search": query}, {"$project": {"_id": 1}}])
+        ]
+
+    wait_for(
+        "initial literal in native search",
+        lambda: ids("a.0.b", "beforetoken"),
+        lambda hits: hits == ["changed"],
+    )
+    with collection.watch(show_expanded_events=True, max_await_time_ms=500) as changes:
+        collection.update_one(
+            {"_id": "changed"},
+            [
+                {
+                    "$replaceWith": {
+                        "$setField": {
+                            "field": {"$literal": "a.0.b"},
+                            "input": "$$ROOT",
+                            "value": "aftertoken",
+                        }
+                    }
+                }
+            ],
+        )
+        event = wait_for("literal-key update event", changes.try_next)
+        assert (
+            event["operationType"] == "update"
+            and event["updateDescription"]["updatedFields"]["a.0.b"] == "aftertoken"
+        ), event
+
+    collection.insert_one({"_id": "barrier", "title": "laterwrite"})
+    wait_for(
+        "subsequent native index write",
+        lambda: ids("title", "laterwrite"),
+        lambda hits: hits == ["barrier"],
+    )
+    assert ids("a.0.b", "beforetoken") == []
+    assert ids("a.0.b", "aftertoken") == ["changed"]
+    passed("replicated literal numeric-component update replaces the prior indexed text")
+
+
+def check_mixed_numeric_paging(db, passed):
+    collection = db.numeric_alias_pages
+    collection.insert_many(
+        [
+            {"_id": 1, "a.b": Int64(2**53 + 1), "title": "sample", "tie": 1},
+            {"_id": 3, "a": {"b": float(2**53)}, "title": "sample", "tie": 2},
+        ]
+    )
+    definition = {
+        "numPartitions": 2,
+        "mappings": {
+            "dynamic": {"typeSet": "integer"},
+            "fields": {
+                "a": {"type": "document", "dynamic": {"typeSet": "double"}},
+                "title": {"type": "string"},
+                "tie": INTEGER,
+            },
+        },
+        "typeSets": [
+            {"name": "integer", "types": [{"type": "number", "representation": "int64"}]},
+            {"name": "double", "types": [{"type": "number", "representation": "double"}]},
+        ],
+    }
+    db.command(
+        {
+            "createSearchIndexes": collection.name,
+            "indexes": [{"name": "mixed", "definition": definition}],
+        }
+    )
+
+    def page(direction, **continuation):
+        search = {
+            "index": "mixed",
+            "text": {"path": "title", "query": "sample"},
+            "sort": {"a.b": direction, "tie": direction},
+            **continuation,
+        }
+        return list(
+            collection.aggregate(
+                [
+                    {"$search": search},
+                    {"$limit": 1},
+                    {"$project": {"token": {"$meta": "searchSequenceToken"}}},
+                ]
+            )
+        )
+
+    wait_for(
+        "both replicated numeric documents",
+        lambda: list(
+            collection.aggregate([{"$search": {"index": "mixed", "exists": {"path": "title"}}}])
+        ),
+        lambda hits: len(hits) == 2,
+    )
+    for direction, expected in [(1, [3, 1]), (-1, [1, 3])]:
+        first = page(direction)[0]
+        second = page(direction, searchAfter=first["token"])[0]
+        assert [first["_id"], second["_id"]] == expected
+        assert page(direction, searchBefore=second["token"])[0]["_id"] == first["_id"]
+        assert page(direction, searchAfter=second["token"]) == []
+    passed("native mixed numeric sort and forward/backward tokens across two partitions")
+    metric = {
+        "type": "number",
+        "path": "tie",
+        "boundaries": [0, 3],
+        "aggregations": {
+            "lo": {"type": "min", "path": "a.b"},
+            "hi": {"type": "max", "path": "a.b"},
+        },
+    }
+    meta = {"index": "mixed", "facet": {"facets": {"numbers": metric}}}
+    with collection.aggregate([{"$searchMeta": meta}]) as results:
+        bucket = next(results)["facet"]["numbers"]["buckets"][0]
+    assert isinstance(bucket["lo"], float) and bucket["lo"] == float(2**53), bucket
+    assert isinstance(bucket["hi"], Int64) and bucket["hi"] == 2**53 + 1, bucket
+    passed("native mixed numeric minimum and maximum retain their BSON types")
 
 
 def check_coupled_continuations(db, client, metrics_address, passed):
@@ -455,6 +827,11 @@ def run(args):
             lambda: client.get_status(api.GetStatusRequest()).management_ready,
         )
         db = mongo.integer_join_e2e
+        check_literal_path_update(db, passed)
+        check_geo_coordinate_update(db, passed)
+        check_split_string_queries(db, passed)
+        check_alias_join_and_highlight(db, passed)
+        check_mixed_numeric_paging(db, passed)
         oid = ObjectId("507f1f77bcf86cd799439011")
         parents = [
             {"_id": Int64(-(2**63)), "office": "Berlin"},

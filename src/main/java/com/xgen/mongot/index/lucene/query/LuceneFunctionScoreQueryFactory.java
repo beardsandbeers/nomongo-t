@@ -24,6 +24,7 @@ import com.xgen.mongot.index.query.scores.expressions.ScoreExpression;
 import com.xgen.mongot.util.CheckedStream;
 import com.xgen.mongot.util.FieldPath;
 import java.util.List;
+import java.util.Optional;
 import org.apache.lucene.queries.function.FunctionScoreQuery;
 import org.apache.lucene.search.DoubleValuesSource;
 import org.apache.lucene.search.Query;
@@ -129,28 +130,27 @@ class LuceneFunctionScoreQueryFactory {
                                 + " as numeric",
                             path)));
 
+    var root = singleQueryContext.getEmbeddedRoot();
+    if (this.queryFactoryContext.readsBothNumericScoreColumns(path, root)) {
+      return PathValuesSource.create(
+          scalarColumn(NumericFieldOptions.Representation.INT64, path, root),
+          scalarColumn(NumericFieldOptions.Representation.DOUBLE, path, root),
+          undefinedValue,
+          path);
+    }
+    return PathValuesSource.create(scalarColumn(representation, path, root), undefinedValue, path);
+  }
+
+  private static DoubleValuesSource scalarColumn(
+      NumericFieldOptions.Representation representation, FieldPath path, Optional<FieldPath> root) {
     return switch (representation) {
-      case INT64 -> {
-        String longLuceneFieldName =
-            FieldName.TypeField.NUMBER_INT64.getLuceneFieldName(
-                path, singleQueryContext.getEmbeddedRoot());
-
-        DoubleValuesSource doubleValuesSourceFromLongField =
-            DoubleValuesSource.fromLongField(longLuceneFieldName);
-
-        yield PathValuesSource.create(doubleValuesSourceFromLongField, undefinedValue, path);
-      }
-      case DOUBLE -> {
-        String doubleLuceneFieldName =
-            FieldName.TypeField.NUMBER_DOUBLE.getLuceneFieldName(
-                path, singleQueryContext.getEmbeddedRoot());
-
-        DoubleValuesSource doubleValuesSourceFromDoubleField =
-            DoubleValuesSource.fromField(
-                doubleLuceneFieldName, LuceneDoubleConversionUtils::fromLong);
-
-        yield PathValuesSource.create(doubleValuesSourceFromDoubleField, undefinedValue, path);
-      }
+      case INT64 ->
+          DoubleValuesSource.fromLongField(
+              FieldName.TypeField.NUMBER_INT64.getLuceneFieldName(path, root));
+      case DOUBLE ->
+          DoubleValuesSource.fromField(
+              FieldName.TypeField.NUMBER_DOUBLE.getLuceneFieldName(path, root),
+              LuceneDoubleConversionUtils::fromLong);
     };
   }
 }

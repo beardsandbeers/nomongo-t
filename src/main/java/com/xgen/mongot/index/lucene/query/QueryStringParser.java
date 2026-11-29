@@ -1,13 +1,20 @@
 package com.xgen.mongot.index.lucene.query;
 
+import com.google.errorprone.annotations.Var;
 import com.xgen.mongot.index.lucene.field.FieldName;
+import com.xgen.mongot.index.lucene.query.context.SearchQueryFactoryContext;
+import com.xgen.mongot.index.lucene.query.util.SafeQueryBuilder;
+import com.xgen.mongot.index.path.string.StringFieldPath;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.util.Check;
 import com.xgen.mongot.util.FieldPath;
+import com.xgen.mongot.util.functionalinterfaces.CheckedFunction;
+import java.util.ArrayList;
 import java.util.Optional;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.queryparser.classic.ParseException;
 import org.apache.lucene.queryparser.classic.QueryParser;
+import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
 
 public class QueryStringParser extends QueryParser {
@@ -17,14 +24,17 @@ public class QueryStringParser extends QueryParser {
   private final AllDocsQueryFactory allDocsQueryFactory;
   private final SingleQueryContext singleQueryContext;
   private final Optional<FieldPath> embeddedRoot;
+  private final Optional<SearchQueryFactoryContext> context;
 
   private QueryStringParser(
       AllDocsQueryFactory allDocsQueryFactory,
       SingleQueryContext singleQueryContext,
       Analyzer analyzer,
       String defaultField,
-      Optional<FieldPath> embeddedRoot) {
+      Optional<FieldPath> embeddedRoot,
+      Optional<SearchQueryFactoryContext> context) {
     super(defaultField, analyzer);
+    this.context = context;
     this.allDocsQueryFactory = allDocsQueryFactory;
     this.singleQueryContext = singleQueryContext;
     this.embeddedRoot = embeddedRoot;
@@ -55,6 +65,25 @@ public class QueryStringParser extends QueryParser {
       String defaultField,
       Optional<FieldPath> embeddedRoot)
       throws InvalidQueryException {
+    return createQuery(
+        allDocsFactory,
+        defaultAnalyzer,
+        singleQueryContext,
+        queryString,
+        defaultField,
+        embeddedRoot,
+        Optional.empty());
+  }
+
+  static Query createQuery(
+      AllDocsQueryFactory allDocsFactory,
+      Analyzer defaultAnalyzer,
+      SingleQueryContext singleQueryContext,
+      String queryString,
+      String defaultField,
+      Optional<FieldPath> embeddedRoot,
+      Optional<SearchQueryFactoryContext> context)
+      throws InvalidQueryException {
     Check.argNotEmpty(queryString, "queryString");
     Check.argNotEmpty(defaultField, "defaultField");
 
@@ -63,7 +92,12 @@ public class QueryStringParser extends QueryParser {
       // will be converted in getFieldQuery.
       QueryStringParser parser =
           new QueryStringParser(
-              allDocsFactory, singleQueryContext, defaultAnalyzer, defaultField, embeddedRoot);
+              allDocsFactory,
+              singleQueryContext,
+              defaultAnalyzer,
+              defaultField,
+              embeddedRoot,
+              context);
       return parser.parse(queryString);
     } catch (ParseException ex) {
       throw new InvalidQueryException(ex.getMessage());
@@ -80,10 +114,12 @@ public class QueryStringParser extends QueryParser {
       throws ParseException {
     Check.argNotNull(field, "field");
 
-    String luceneField = getValidatedLuceneField(field);
     // Lucene optionally supports normalizing strings in RangeQueries that look like dates.
     // We index dates as longs though, so we call newRangeQuery directly to bypass date coercion
-    return super.newRangeQuery(luceneField, lowerBound, upperBound, startInclusive, endInclusive);
+    return acrossFields(
+        field,
+        false,
+        name -> super.newRangeQuery(name, lowerBound, upperBound, startInclusive, endInclusive));
   }
 
   @Override
@@ -94,8 +130,7 @@ public class QueryStringParser extends QueryParser {
       return this.allDocsQueryFactory.fromAllDocuments(this.singleQueryContext);
     }
 
-    String luceneField = getValidatedLuceneField(field);
-    return super.getWildcardQuery(luceneField, termStr);
+    return acrossFields(field, false, name -> super.getWildcardQuery(name, termStr));
   }
 
   @Override
@@ -104,8 +139,7 @@ public class QueryStringParser extends QueryParser {
     Check.argNotNull(termStr, "termStr");
 
     try {
-      String luceneField = getValidatedLuceneField(field);
-      return super.getRegexpQuery(luceneField, termStr);
+      return acrossFields(field, false, name -> super.getRegexpQuery(name, termStr));
     } catch (IllegalArgumentException ex) {
       throw new ParseException(String.format("'%s' is not a valid regular expression", termStr));
     }
@@ -116,8 +150,7 @@ public class QueryStringParser extends QueryParser {
     Check.argNotNull(field, "field");
     Check.argNotNull(termStr, "termStr");
 
-    String luceneField = getValidatedLuceneField(field);
-    return super.getPrefixQuery(luceneField, termStr);
+    return acrossFields(field, false, name -> super.getPrefixQuery(name, termStr));
   }
 
   @Override
@@ -126,8 +159,7 @@ public class QueryStringParser extends QueryParser {
     Check.argNotNull(field, "field");
     Check.argNotNull(termStr, "termStr");
 
-    String luceneField = getValidatedLuceneField(field);
-    return super.getFuzzyQuery(luceneField, termStr, minSimilarity);
+    return acrossFields(field, false, name -> super.getFuzzyQuery(name, termStr, minSimilarity));
   }
 
   @Override
@@ -136,8 +168,60 @@ public class QueryStringParser extends QueryParser {
     Check.argNotNull(field, "field");
     Check.argNotNull(queryText, "queryText");
 
-    String luceneField = getValidatedLuceneField(field);
-    return super.getFieldQuery(luceneField, queryText, quoted);
+    return acrossFields(field, quoted, name -> super.getFieldQuery(name, queryText, quoted));
+  }
+
+  @Override
+  protected Query getFieldQuery(String field, String queryText, int slop) throws ParseException {
+    int previous = getPhraseSlop();
+    try {
+      setPhraseSlop(slop);
+      return getFieldQuery(field, queryText, true);
+    } finally {
+      setPhraseSlop(previous);
+    }
+  }
+
+  private Query acrossFields(
+      String field, boolean quoted, CheckedFunction<String, Query, ParseException> build)
+      throws ParseException {
+    String ordinary = getValidatedLuceneField(field);
+    if (this.context.isEmpty()) {
+      return build.apply(ordinary);
+    }
+    var factory = this.context.get();
+    var path = new StringFieldPath(FieldPath.parse(field));
+    var fields = factory.stringFields(path, this.embeddedRoot, false);
+    if (!quoted && fields.size() == 1) {
+      return build.apply(fields.getFirst());
+    }
+    var positions = quoted ? factory.stringFields(path, this.embeddedRoot, true) : fields;
+    var queries = new ArrayList<Query>();
+    @Var boolean removedPhrase = false;
+    for (String physical : fields) {
+      Query query = build.apply(physical);
+      if (query == null) {
+        continue;
+      }
+      if (quoted
+          && !positions.contains(physical)
+          && SafeQueryBuilder.containsPhraseQuery(Optional.of(query))) {
+        removedPhrase = true;
+        continue;
+      }
+      queries.add(query);
+    }
+    if (queries.isEmpty() && removedPhrase) {
+      if (positions.isEmpty()
+          && !factory.getFieldDefinitionResolver().allowsEmptyPhrase(path, this.embeddedRoot)) {
+        throw new ParseException(
+            "field " + path + " requires positions for quoted queryString phrases");
+      }
+      return new MatchNoDocsQuery("no eligible positions for quoted queryString phrase");
+    }
+    // Classic QueryParser omits stop-word-only clauses. Build the ordinary analyzer result
+    // in that case so surrounding MUST/SHOULD composition keeps its existing behavior.
+    return queries.isEmpty() ? build.apply(ordinary) : StringPathQuery.combineFields(queries);
   }
 
   /** Converts the user-provided field name into the internal Lucene field name. */

@@ -1,6 +1,5 @@
 package com.xgen.mongot.index.lucene.query;
 
-import static com.xgen.mongot.index.lucene.field.FieldName.getLuceneFieldNameForStringPath;
 import static org.apache.lucene.index.MultiTerms.getTerms;
 
 import com.xgen.mongot.index.lucene.query.context.SearchQueryFactoryContext;
@@ -58,13 +57,17 @@ class SearchQueryFactory {
             StringPathQuery.product(operator.paths(), operator.query()))
         .mapOptionalChecked(
             pq ->
-                this.queryFactoryContext
-                    .safeQueryBuilder(pq.getPath(), singleQueryContext.getEmbeddedRoot())
-                    .createPhraseQuery(
-                        getLuceneFieldNameForStringPath(
-                            pq.getPath(), singleQueryContext.getEmbeddedRoot()),
-                        pq.getQuery(),
-                        operator.slop()),
+                pq.acrossOptionalFields(
+                    this.queryFactoryContext,
+                    singleQueryContext.getEmbeddedRoot(),
+                    true,
+                    physical ->
+                        this.queryFactoryContext
+                            .safeQueryBuilder(pq.getPath(), singleQueryContext.getEmbeddedRoot())
+                            .createPhraseQuery(
+                                physical.fieldName(singleQueryContext.getEmbeddedRoot()),
+                                pq.getQuery(),
+                                operator.slop())),
             BooleanClause.Occur.SHOULD);
   }
 
@@ -85,7 +88,8 @@ class SearchQueryFactory {
         singleQueryContext,
         operator.query(),
         operator.defaultPath(),
-        singleQueryContext.getEmbeddedRoot());
+        singleQueryContext.getEmbeddedRoot(),
+        Optional.of(this.queryFactoryContext));
   }
 
   Query fromSearch(SearchOperator operator, SingleQueryContext singleQueryContext)
@@ -108,12 +112,16 @@ class SearchQueryFactory {
             StringPathQuery.resolvedProduct(operator.paths(), operator.query()))
         .mapOptionalChecked(
             pq ->
-                this.queryFactoryContext
-                    .safeQueryBuilder(pq.getPath(), singleQueryContext.getEmbeddedRoot())
-                    .createBooleanQuery(
-                        getLuceneFieldNameForStringPath(
-                            pq.getPath(), singleQueryContext.getEmbeddedRoot()),
-                        pq.getQuery()),
+                pq.acrossOptionalFields(
+                    this.queryFactoryContext,
+                    singleQueryContext.getEmbeddedRoot(),
+                    false,
+                    physical ->
+                        this.queryFactoryContext
+                            .safeQueryBuilder(pq.getPath(), singleQueryContext.getEmbeddedRoot())
+                            .createBooleanQuery(
+                                physical.fieldName(singleQueryContext.getEmbeddedRoot()),
+                                pq.getQuery())),
             BooleanClause.Occur.SHOULD);
   }
 
@@ -124,13 +132,19 @@ class SearchQueryFactory {
             StringPathQuery.product(operator.paths(), operator.query()))
         .mapChecked(
             pq ->
-                createSearchPhrasePrefixQuery(
-                    singleQueryContext.getIndexReader(),
-                    operator.slop(),
-                    operator.maxExpansions(),
-                    pq.getPath(),
-                    pq.getQuery(),
-                    singleQueryContext.getEmbeddedRoot()),
+                pq.acrossFields(
+                    this.queryFactoryContext,
+                    singleQueryContext.getEmbeddedRoot(),
+                    true,
+                    physical ->
+                        createSearchPhrasePrefixQuery(
+                            singleQueryContext.getIndexReader(),
+                            operator.slop(),
+                            operator.maxExpansions(),
+                            pq.getPath(),
+                            pq.getQuery(),
+                            singleQueryContext.getEmbeddedRoot(),
+                            physical.fieldName(singleQueryContext.getEmbeddedRoot()))),
             BooleanClause.Occur.SHOULD);
   }
 
@@ -159,7 +173,8 @@ class SearchQueryFactory {
       int maxExpansions,
       StringPath stringPath,
       String queryText,
-      Optional<FieldPath> embeddedRoot)
+      Optional<FieldPath> embeddedRoot,
+      String physical)
       throws InvalidQueryException {
 
     Analyzer analyzer = this.queryFactoryContext.getAnalyzer(stringPath, embeddedRoot);
@@ -177,19 +192,11 @@ class SearchQueryFactory {
 
       int size = terms.size();
       // get all the terms before the last, and add those to the builder
-      terms.stream()
-          .limit(size - 1)
-          .map(token -> new Term(getLuceneFieldNameForStringPath(stringPath, embeddedRoot), token))
-          .forEach(builder::add);
+      terms.stream().limit(size - 1).map(token -> new Term(physical, token)).forEach(builder::add);
 
       // get the last term, and expand it up to "maxExpansions"
       String lastTerm = terms.get(size - 1);
-      List<Term> suggestions =
-          getTermsWithPrefix(
-              indexReader,
-              getLuceneFieldNameForStringPath(stringPath, embeddedRoot),
-              lastTerm,
-              maxExpansions);
+      List<Term> suggestions = getTermsWithPrefix(indexReader, physical, lastTerm, maxExpansions);
 
       // need this to avoid Array out of bounds exception
       if (suggestions.isEmpty()) {
