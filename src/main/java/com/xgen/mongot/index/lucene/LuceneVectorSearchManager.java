@@ -18,8 +18,10 @@ import java.io.IOException;
 import java.util.Optional;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
+import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.KnnByteVectorQuery;
 import org.apache.lucene.search.KnnFloatVectorQuery;
+import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.TopDocs;
@@ -84,6 +86,15 @@ public class LuceneVectorSearchManager implements LuceneSearchManager<QueryInfo>
     // explicitly mark results as exhausted, as current limits on numCandidates
     // guarantee that all results fit in a single batch
     return new QueryInfo(result, true);
+  }
+
+  /** An unbound vector field yields an empty plan, including in explain and count-only queries. */
+  static boolean matchesNoDocuments(Query plan) {
+    return switch (plan) {
+      case WrappedKnnQuery wrapped -> matchesNoDocuments(wrapped.getQuery());
+      case ConstantScoreQuery constant -> matchesNoDocuments(constant.getQuery());
+      default -> plan instanceof MatchNoDocsQuery;
+    };
   }
 
   private TopDocs topCandidates(

@@ -66,15 +66,15 @@ public class SearchMergingBatchProducerTest {
   public static ResultFactory[] testData = {SearchResult::new, VectorSearchResult::create};
 
   @Test
-  public void getNextBatch_softBudgetTooSmall_keepsTheHitForALargerBatch() throws Exception {
-    var options = BatchCursorOptionsBuilder.builder().batchSize(1).build();
+  public void getNextBatch_softBudgetTooSmall_preservesTheHitAndRemainingLimit() throws Exception {
+    var options = BatchCursorOptionsBuilder.builder().batchSize(2).build();
     var producer =
         createProducer(
-            new MockSearchManager(1),
-            new AdjustableBatchSizeStrategy(1, false),
+            new MockSearchManager(2),
+            new AdjustableBatchSizeStrategy(2, false),
             SearchResult::new,
             0);
-    try (var merged = new SearchMergingBatchProducer(List.of(producer))) {
+    try (var merged = new SearchMergingBatchProducer(List.of(producer), 1)) {
       merged.execute(Bytes.ofBytes(8), options);
       var first = merged.getNextBatch(Bytes.ofBytes(8));
 
@@ -83,6 +83,8 @@ public class SearchMergingBatchProducerTest {
 
       Assert.assertTrue(first.isEmpty());
       Assert.assertEquals(1, second.size());
+      Assert.assertEquals(1.0f, getScoreFromOneResult(second.get(0)), 0.0f);
+      Assert.assertTrue(merged.isExhausted());
     }
   }
 
