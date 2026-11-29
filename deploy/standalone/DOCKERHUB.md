@@ -1,5 +1,11 @@
 # Running the push-mode container
 
+NoMongo-T is based on MongoDB's `mongot`, licensed under the Server Side Public License,
+version 1. Both images include the license at `/opt/mongot/LICENSE/LICENSE` and dependency
+notices at `/opt/mongot/LICENSE/THIRD_PARTY_NOTICES.txt`.
+[MongoDB's upstream SSPL license](https://github.com/mongodb/mongot/blob/main/LICENSE) ·
+[NoMongo-T 0.12.0 source](https://github.com/beardsandbeers/nomongo-t/tree/standalone-v0.12.0)
+
 Release 0.12.0 is available as `mybyte/nomongo-t:0.12.0` (Linux amd64). The `latest`,
 `mongot-standalone`, and `mongot-standalone-v0.12.0` tags point to this release. Prefer a versioned
 tag for reproducible upgrades.
