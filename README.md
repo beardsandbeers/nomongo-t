@@ -8,6 +8,11 @@ Use it for keyword search with mongot's mappings and analyzers, vector similarit
 your own embeddings, or both. Indexes persist on disk. Clients are available for
 [Python, Rust, Java, and TypeScript](clients/README.md).
 
+Version 0.12.0 adds filtered vector search with resumable cursors. Set `stream: true` and omit
+`limit` to continue searching across pages, or use `stream: "auto"` with a limit to choose the
+search strategy per segment. Later pages of an open-ended cursor can contain higher-scoring hits.
+[Streaming options and cursor behavior](docs/streaming-filtered-hnsw-design.md)
+
 Version 0.11.1 adds vector fields in Search type sets and fixes search pagination, stopword
 handling, and numeric facets.
 
@@ -103,7 +108,7 @@ See the [explain guide](clients/README.md#explain-and-trace-queries) for levels 
 
 ## Quick start
 
-You need Docker. The image includes Java 21 and the native libraries. The published `0.11.1`
+You need Docker. The image includes Java 21 and the native libraries. The published `0.12.0`
 image targets Linux amd64. ARM hosts need amd64 emulation and the `--platform linux/amd64`
 option.
 
@@ -112,7 +117,7 @@ docker run --detach --name nomongo-t \
   --publish 127.0.0.1:27029:27029 \
   --memory 4g \
   --volume nomongo-t-data:/var/lib/mongot \
-  mybyte/nomongo-t:0.11.1
+  mybyte/nomongo-t:0.12.0
 ```
 
 The API listens at **localhost:27029 over gRPC with TLS**. On first startup, the container
@@ -143,7 +148,7 @@ docker cp nomongo-t:/var/lib/mongot/config/admin.token .nomongo-t/admin.token
 chmod 600 .nomongo-t/admin.token
 
 python3 -m venv .venv-nomongo-t
-.venv-nomongo-t/bin/python -m pip install mongot-standalone-client==0.11.1
+.venv-nomongo-t/bin/python -m pip install mongot-standalone-client==0.12.0
 ```
 
 Save the following as `demo.py`, then run `.venv-nomongo-t/bin/python demo.py`. It creates a
@@ -392,7 +397,7 @@ docker run --detach --name nomongo-t \
   --memory 8g \
   --env JAVA_TOOL_OPTIONS="-Xms512m -Xmx4g -XX:MaxDirectMemorySize=512m" \
   --volume nomongo-t-data:/var/lib/mongot \
-  mybyte/nomongo-t:0.11.1
+  mybyte/nomongo-t:0.12.0
 ```
 
 `--memory` limits the entire container; `-Xmx` limits only the Java heap. Leave space outside the
@@ -465,7 +470,7 @@ docker run --detach --name nomongo-t \
   --env MONGOT_CONTROL_ADDRESS=localhost:27029 \
   --env MONGOT_CONTROL_CA=/etc/nomongo-t/ca.crt \
   --env MONGOT_CONTROL_TOKEN_FILE=/etc/nomongo-t/admin.token \
-  mybyte/nomongo-t:0.11.1 --config /etc/nomongo-t/standalone.yaml
+  mybyte/nomongo-t:0.12.0 --config /etc/nomongo-t/standalone.yaml
 ```
 
 `--config` selects your YAML file instead of automatic credential generation. The
@@ -570,4 +575,4 @@ not needed. For client development, install `./clients/python` instead of the Py
 - [Join syntax, mappings, and execution](docs/join-design-guide.md)
 - [Coupled joins through MongoDB and authorization caveat](docs/coupled-joins.md)
 - [Docker images](https://hub.docker.com/r/mybyte/nomongo-t) and [Python packages](https://pypi.org/project/mongot-standalone-client/)
-- [Release downloads](https://github.com/beardsandbeers/nomongo-t/releases/tag/standalone-v0.11.1)
+- [Release downloads](https://github.com/beardsandbeers/nomongo-t/releases/tag/standalone-v0.12.0)
