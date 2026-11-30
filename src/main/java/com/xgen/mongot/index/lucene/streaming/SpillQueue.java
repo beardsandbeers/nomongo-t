@@ -1,15 +1,14 @@
 package com.xgen.mongot.index.lucene.streaming;
 
-import com.google.errorprone.annotations.Var;
-import java.io.Closeable;
 import java.io.IOException;
-import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.AbstractQueue;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Iterator;
@@ -21,6 +20,10 @@ import org.jetbrains.annotations.Nullable;
 final class SpillQueue<E> extends AbstractQueue<E> {
   private static final int RECORD_BYTES = 8;
   private static final int READ_ENTRIES = 256;
+
+  // Advance every busy level faster than new records arrive, without finishing a large run in one
+  // queue operation. With int-sized queues the number of binary levels is bounded as well.
+  private static final int MERGE_SLICE = 8;
 
   interface Codec<E> {
     int id(E entry);
@@ -40,12 +43,15 @@ final class SpillQueue<E> extends AbstractQueue<E> {
 
   private final PriorityQueue<E> resident;
   private final PriorityQueue<Run> heads;
-  private final ArrayList<@Nullable Run> levels = new ArrayList<>();
+  private final ArrayList<Level> levels = new ArrayList<>();
+  private int busyLevels;
   private final Comparator<E> order;
   private final Codec<E> codec;
   private final ScratchSupplier scratch;
   private final WorkCheck workCheck;
   private final int capacity;
+  private final @Nullable DeepStreamMemory ramGrowth;
+  private int paidCapacity;
   private int spilled;
   private long spillRecords;
   private boolean pilot = true;
@@ -56,6 +62,18 @@ final class SpillQueue<E> extends AbstractQueue<E> {
       ScratchSupplier scratch,
       WorkCheck workCheck,
       int capacity) {
+    this(order, codec, scratch, workCheck, capacity, null);
+  }
+
+  SpillQueue(
+      Comparator<E> order,
+      Codec<E> codec,
+      ScratchSupplier scratch,
+      WorkCheck workCheck,
+      int capacity,
+      @Nullable DeepStreamMemory ramGrowth) {
+    this.ramGrowth = ramGrowth;
+    this.paidCapacity = capacity;
     this.order = order;
     this.codec = codec;
     this.scratch = scratch;
@@ -67,18 +85,42 @@ final class SpillQueue<E> extends AbstractQueue<E> {
 
   void finishPilot() {
     this.pilot = false;
-    if (this.resident.size() > this.capacity) {
-      spill();
+    try {
+      if (this.resident.size() > this.capacity) {
+        if (this.ramGrowth == null) {
+          spill();
+        } else {
+          reserveGrowth(this.resident.size());
+        }
+      }
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+  }
+
+  private void reserveGrowth(int size) throws IOException {
+    if (this.ramGrowth != null && size > this.paidCapacity) {
+      int additional = Math.max(64, size - this.paidCapacity);
+      this.ramGrowth.reserve(80L * additional);
+      this.paidCapacity = Math.addExact(this.paidCapacity, additional);
     }
   }
 
   @Override
   public boolean offer(E value) {
-    this.resident.add(value);
-    if (!this.pilot && this.resident.size() > this.capacity) {
-      spill();
+    try {
+      if (!this.pilot && this.ramGrowth != null) {
+        reserveGrowth(this.resident.size() + 1);
+      }
+      this.resident.add(value);
+      if (!this.pilot && this.ramGrowth == null && this.resident.size() > this.capacity) {
+        spill();
+      }
+      advanceMerges();
+      return true;
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
     }
-    return true;
   }
 
   private boolean residentWins() {
@@ -97,22 +139,26 @@ final class SpillQueue<E> extends AbstractQueue<E> {
 
   @Override
   public @Nullable E poll() {
-    if (residentWins()) {
-      return this.resident.remove();
-    }
-    if (this.heads.isEmpty()) {
-      return null;
-    }
     try {
+      if (residentWins()) {
+        E entry = this.resident.remove();
+        advanceMerges();
+        return entry;
+      }
+      if (this.heads.isEmpty()) {
+        return null;
+      }
       Run run = this.heads.remove();
       E entry = run.head;
       run.consume();
       if (run.remaining > 0) {
         this.heads.add(run);
-      } else {
-        this.levels.set(run.level, null);
+      } else if (!run.merging) {
+        // A compactor keeps its inputs until it publishes or both inputs drain.
+        this.levels.get(run.level).waiting.remove(run);
         this.scratch.get().retire(run.path);
       }
+      advanceMerges();
       this.spilled--;
       return entry;
     } catch (IOException e) {
@@ -120,84 +166,143 @@ final class SpillQueue<E> extends AbstractQueue<E> {
     }
   }
 
-  private void spill() {
+  private void spill() throws IOException {
     var entries = new ArrayList<>(this.resident);
     entries.sort(this.order);
     this.resident.clear();
     int keep = this.capacity / 2;
     this.resident.addAll(entries.subList(0, keep));
-    try {
-      var scope = this.scratch.get();
-      int count = entries.size() - keep;
-      Path path = scope.createRun(runBytes(count));
-      try (var out = new RunWriter(path)) {
-        for (int i = keep; i < entries.size(); i++) {
-          out.write(entries.get(i));
-        }
-        out.flush();
-      }
-      scope.written(path);
-      @Var Run next = new Run(path, count, 0);
-      this.spilled += count;
-      this.spillRecords += count;
-      while (next.level < this.levels.size()) {
-        Run old = this.levels.get(next.level);
-        if (old == null) {
-          break;
-        }
-        this.heads.remove(old);
-        next = merge(scope, old, next);
-        this.levels.set(old.level, null);
-      }
-      if (next.level == this.levels.size()) {
-        this.levels.add(next);
-      } else {
-        this.levels.set(next.level, next);
-      }
-      this.heads.add(next);
-    } catch (IOException e) {
-      throw new UncheckedIOException(e);
+    var scope = this.scratch.get();
+    int count = entries.size() - keep;
+    Path path = scope.createRun(runBytes(count));
+    var writer = new RunWriter(path);
+    for (int i = keep; i < entries.size(); i++) {
+      writer.write(entries.get(i));
+    }
+    writer.flush();
+    scope.written(path);
+    this.spilled += count;
+    this.spillRecords += count;
+    addRun(new Run(path, count, 0, 0));
+  }
+
+  private final class Level {
+    final ArrayDeque<Run> waiting = new ArrayDeque<>();
+    @Nullable Merge merge;
+  }
+
+  private void addRun(Run run) throws IOException {
+    if (run.level == this.levels.size()) {
+      this.levels.add(new Level());
+    }
+    var level = this.levels.get(run.level);
+    this.heads.add(run);
+    level.waiting.addLast(run);
+    startMerge(level);
+  }
+
+  private void startMerge(Level level) throws IOException {
+    if (level.merge == null && level.waiting.size() >= 2) {
+      level.merge = new Merge(level.waiting.removeFirst(), level.waiting.removeFirst());
+      this.busyLevels++;
     }
   }
 
-  private Run merge(DeepStreamScratch.Scope scope, Run left, Run right) throws IOException {
-    int count = Math.addExact(left.remaining, right.remaining);
-    Path path = scope.createRun(runBytes(count));
-    try (var out = new RunWriter(path)) {
-      while (left.remaining > 0 || right.remaining > 0) {
-        Run run =
-            right.remaining == 0
-                    || (left.remaining > 0 && this.order.compare(left.head, right.head) <= 0)
-                ? left
-                : right;
-        out.write(run.head);
-        run.consume();
-      }
-      out.flush();
+  private void advanceMerges() throws IOException {
+    if (this.busyLevels == 0) {
+      return;
     }
-    scope.written(path);
-    Run run = new Run(path, count, left.level + 1);
-    this.spillRecords += count;
-    scope.retire(left.path);
-    scope.retire(right.path);
-    return run;
+    for (int i = 0; i < this.levels.size(); i++) {
+      var level = this.levels.get(i);
+      if (level.merge != null && level.merge.advance()) {
+        level.merge = null;
+        this.busyLevels--;
+        startMerge(level);
+      }
+    }
+  }
+
+  /** The original heads serve pops while independent readers merge their sorted suffixes. */
+  private final class Merge {
+    final Run left;
+    final Run right;
+    final Run leftCopy;
+    final Run rightCopy;
+    final int count;
+    final Path path;
+    final RunWriter output;
+    final DeepStreamScratch.Scope scope;
+
+    Merge(Run left, Run right) throws IOException {
+      this.left = left;
+      this.right = right;
+      this.scope = SpillQueue.this.scratch.get();
+      this.count = Math.addExact(left.remaining, right.remaining);
+      this.path = this.scope.createRun(runBytes(this.count));
+      this.output = new RunWriter(this.path);
+      this.leftCopy = new Run(left);
+      this.rightCopy = new Run(right);
+      left.merging = true;
+      right.merging = true;
+    }
+
+    boolean advance() throws IOException {
+      if (this.left.remaining == 0 && this.right.remaining == 0) {
+        retireInputs();
+        this.scope.retire(this.path);
+        return true;
+      }
+      for (int i = 0; i < MERGE_SLICE; i++) {
+        Run run =
+            this.rightCopy.remaining == 0
+                    || (this.leftCopy.remaining > 0
+                        && SpillQueue.this.order.compare(this.leftCopy.head, this.rightCopy.head)
+                            <= 0)
+                ? this.leftCopy
+                : this.rightCopy;
+        this.output.write(run.head);
+        SpillQueue.this.spillRecords++;
+        run.consume();
+        if (this.leftCopy.remaining == 0 && this.rightCopy.remaining == 0) {
+          this.output.flush();
+          this.scope.written(this.path);
+          // Pops from either input always consume a prefix of their sorted union. Seek straight
+          // to the first unconsumed entry, including when that prefix spans many checksum blocks.
+          int consumed = this.count - (this.left.remaining + this.right.remaining);
+          var merged = new Run(this.path, this.count, this.left.level + 1, consumed);
+          SpillQueue.this.heads.remove(this.left);
+          SpillQueue.this.heads.remove(this.right);
+          retireInputs();
+          addRun(merged);
+          return true;
+        }
+      }
+      return false;
+    }
+
+    void retireInputs() {
+      this.scope.retire(this.left.path);
+      this.scope.retire(this.right.path);
+    }
   }
 
   private static long runBytes(int count) {
     return (long) count * RECORD_BYTES + (long) Math.ceilDiv(count, READ_ENTRIES) * Integer.BYTES;
   }
 
-  private final class RunWriter implements Closeable {
+  private final class RunWriter {
     private final ByteBuffer block =
         ByteBuffer.allocate(READ_ENTRIES * RECORD_BYTES + Integer.BYTES);
-    private final OutputStream output;
+    private final Path path;
 
-    RunWriter(Path path) throws IOException {
-      this.output = Files.newOutputStream(path);
+    RunWriter(Path path) {
+      this.path = path;
     }
 
     void write(E entry) throws IOException {
-      this.block.putInt(codec.id(entry)).putInt(Float.floatToRawIntBits(codec.score(entry)));
+      this.block
+          .putInt(SpillQueue.this.codec.id(entry))
+          .putInt(Float.floatToRawIntBits(SpillQueue.this.codec.score(entry)));
       if (this.block.remaining() == Integer.BYTES) {
         flush();
       }
@@ -207,17 +312,14 @@ final class SpillQueue<E> extends AbstractQueue<E> {
       if (this.block.position() == 0) {
         return;
       }
-      workCheck.check();
+      SpillQueue.this.workCheck.check();
       var checksum = new CRC32C();
       checksum.update(this.block.array(), 0, this.block.position());
       this.block.putInt((int) checksum.getValue());
-      this.output.write(this.block.array(), 0, this.block.position());
+      try (var out = Files.newOutputStream(this.path, StandardOpenOption.APPEND)) {
+        out.write(this.block.array(), 0, this.block.position());
+      }
       this.block.clear();
-    }
-
-    @Override
-    public void close() throws IOException {
-      this.output.close();
     }
   }
 
@@ -246,12 +348,34 @@ final class SpillQueue<E> extends AbstractQueue<E> {
     int remaining;
     E head;
 
-    Run(Path path, int entries, int level) throws IOException {
+    final int entries;
+    boolean merging;
+
+    Run(Path path, int entries, int level, int consumed) throws IOException {
       this.path = path;
-      this.remaining = entries;
+      this.entries = entries;
       this.level = level;
+      int block = consumed / READ_ENTRIES;
+      this.offset = (long) block * (READ_ENTRIES * RECORD_BYTES + Integer.BYTES);
+      this.remaining = entries - block * READ_ENTRIES;
       this.buffer.limit(0);
       this.head = read();
+      int skip = consumed % READ_ENTRIES;
+      if (skip > 0) {
+        this.buffer.position(skip * RECORD_BYTES);
+        this.head = read();
+        this.remaining -= skip;
+      }
+    }
+
+    Run(Run source) {
+      this.path = source.path;
+      this.entries = source.entries;
+      this.level = source.level;
+      this.offset = source.offset;
+      this.remaining = source.remaining;
+      this.head = source.head;
+      this.buffer.put(source.buffer.duplicate()).flip();
     }
 
     void consume() throws IOException {
@@ -262,12 +386,12 @@ final class SpillQueue<E> extends AbstractQueue<E> {
 
     E read() throws IOException {
       if (!this.buffer.hasRemaining()) {
-        workCheck.check();
+        SpillQueue.this.workCheck.check();
         this.buffer.clear();
         int payload = Math.min(this.remaining, READ_ENTRIES) * RECORD_BYTES;
         this.buffer.limit(payload + Integer.BYTES);
         try (var in = FileChannel.open(this.path)) {
-          if (this.offset == 0 && in.size() != runBytes(this.remaining)) {
+          if (in.size() != runBytes(this.entries)) {
             throw new IOException("Invalid vector stream spill run size");
           }
           while (this.buffer.hasRemaining()) {
@@ -286,7 +410,8 @@ final class SpillQueue<E> extends AbstractQueue<E> {
         this.buffer.limit(payload);
         this.buffer.position(0);
       }
-      return codec.decode(this.buffer.getInt(), Float.intBitsToFloat(this.buffer.getInt()));
+      return SpillQueue.this.codec.decode(
+          this.buffer.getInt(), Float.intBitsToFloat(this.buffer.getInt()));
     }
   }
 }

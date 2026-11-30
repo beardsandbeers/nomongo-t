@@ -76,6 +76,81 @@ public class SpillQueueTest {
   }
 
   @Test
+  public void poll_duringLargeMerge_resumesAfterSeveralConsumedBlocks() throws Exception {
+    try (var storage =
+            new DeepStreamScratch(
+                this.temp.getRoot().toPath().resolve("scratch"), 1L << 24, 1L << 24);
+        var scope = storage.createScope()) {
+      var queue = new SpillQueue<>(ORDER, CODEC, () -> scope, () -> {}, 512);
+      var expected = new PriorityQueue<>(ORDER);
+      for (int id = 0; id < 8_448; id++) {
+        var entry = new Entry(id, id % 41);
+        queue.offer(entry);
+        expected.offer(entry);
+      }
+      queue.finishPilot(); // One 8192-record cold run, 256 resident.
+      for (int id = 8_448; id < 8_705; id++) {
+        var entry = new Entry(id, id % 41);
+        queue.offer(entry);
+        expected.offer(entry);
+      }
+      // The second spill starts an 8449-record merge. Pops drain multiple blocks of its
+      // inputs before publication; only the 256 resident records can come from elsewhere.
+      while (!expected.isEmpty()) {
+        assertThat(queue.peek()).isEqualTo(expected.peek());
+        assertThat(queue.remove()).isEqualTo(expected.remove());
+      }
+      assertThat(storage.reservedBytes()).isEqualTo(4096);
+    }
+  }
+
+  @Test
+  public void offer_memoryOnlyGrowth_reservesBeforeMutationAndReusesHighWaterMark()
+      throws Exception {
+    try (var memory = new DeepStreamMemory();
+        var other = new DeepStreamMemory()) {
+      var queue =
+          new SpillQueue<>(
+              ORDER,
+              CODEC,
+              () -> {
+                throw new AssertionError("Unexpected spill");
+              },
+              () -> {},
+              2,
+              memory);
+      queue.finishPilot();
+      for (int id = 0; id < 3; id++) {
+        queue.offer(new Entry(id, id));
+      }
+      long firstGrowth = memory.bytes();
+      assertThat(firstGrowth).isGreaterThan(0L);
+      other.reserve(DeepStreamMemory.LIMIT - firstGrowth);
+      queue.remove();
+      queue.offer(new Entry(3, 3));
+      assertThat(memory.bytes()).isEqualTo(firstGrowth);
+
+      var accepted =
+          new java.util.ArrayList<>(List.of(new Entry(0, 0), new Entry(1, 1), new Entry(3, 3)));
+      var error =
+          assertThrows(
+              UncheckedIOException.class,
+              () -> {
+                for (int id = 4; id < 8192; id++) {
+                  var entry = new Entry(id, id);
+                  queue.offer(entry);
+                  accepted.add(entry);
+                }
+              });
+      assertThat(error.getCause())
+          .isInstanceOf(com.xgen.mongot.index.query.VectorStreamResourceLimitException.class);
+      assertThat(queue.peek()).isEqualTo(accepted.getLast());
+      assertThat(queue.size()).isEqualTo(accepted.size());
+      assertThat(memory.bytes()).isEqualTo(firstGrowth);
+    }
+  }
+
+  @Test
   public void offer_deepBacklog_boundsForegroundWrites() throws Exception {
     int hotEntries = 512;
     // A generous per-operation ceiling in records. Grow the backlog to 64 hot queues.

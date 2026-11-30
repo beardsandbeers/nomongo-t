@@ -230,6 +230,57 @@ public class RankedVectorCursorTest {
   }
 
   @Test
+  public void poll_wideInInsideBooleanFilter_matchesIndependentUnion() throws Exception {
+    var terms = new ArrayList<BytesRef>();
+    for (int i = 0; i < 80; i++) {
+      terms.add(new BytesRef("0-absent-" + i));
+    }
+    terms.addAll(List.of(new BytesRef("1"), new BytesRef("2"), new BytesRef("z")));
+    var wide =
+        new IndexOrDocValuesQuery(
+            new TermInSetQuery("group", terms),
+            SortedSetDocValuesField.newSlowSetQuery("group", terms));
+    var filter =
+        new BooleanQuery.Builder()
+            .add(priceRange(), Occur.FILTER)
+            .add(wide, Occur.MUST_NOT)
+            .build();
+    var reference =
+        new BooleanQuery.Builder()
+            .add(priceRange(), Occur.FILTER)
+            .add(new TermQuery(new Term("group", "1")), Occur.MUST_NOT)
+            .add(new TermQuery(new Term("group", "2")), Occur.MUST_NOT)
+            .build();
+    var expected = exhaustive(reference);
+    assertThat(expected).isNotEmpty();
+    try (var cursor =
+        RankedVectorCursor.open(this.searcher, "v", TARGET, filter, openEndedOptions("true"))) {
+      assertThat(drain(cursor, 1, 3)).containsExactlyElementsIn(expected);
+    }
+  }
+
+  @Test
+  public void compile_wideInChecksDeadlineWhileSeekingAbsentTerms() {
+    var leaf = this.reader.leaves().getFirst().reader();
+    var local = new IndexSearcher(leaf);
+    var checks = new java.util.concurrent.atomic.AtomicInteger();
+    local.setTimeout(() -> checks.incrementAndGet() == 2);
+    // Between indexed terms "0" and "1". No matching postings can trigger cancellation.
+    var terms =
+        java.util.stream.IntStream.range(0, 1000)
+            .mapToObj(i -> new BytesRef("0-absent-" + i))
+            .toList();
+    try (var memory = new DeepStreamMemory()) {
+      assertThrows(
+          DeadlineExceededException.class,
+          () ->
+              CandidateFilter.compile(
+                  local, leaf.getContext(), new TermInSetQuery("group", terms), memory));
+      assertThat(memory.bytes()).isGreaterThan(0L);
+    }
+  }
+
+  @Test
   public void poll_deepNoPassingVectors_exhaustsWithoutFalseHits() throws Exception {
     var filter =
         new BooleanQuery.Builder()

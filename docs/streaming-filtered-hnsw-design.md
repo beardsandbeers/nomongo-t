@@ -188,7 +188,7 @@ A one-query check on the existing 1.13-million-product int8 leaves illustrates t
 
 ## Testing the filter during collection
 
-Give the filtered consumer one leaf-local operation that evaluates the compiled filter for a batch of candidate document IDs and returns a match mask over those positions. The cursor has no filter-specific branches. Sort candidate positions by leaf doc ID for forward-only iterators, then map the mask back to exploration order before collection. Obtain fresh iterators when a later batch moves backwards. Memory for predicate results scales with batch size.
+Give the filtered consumer one leaf-local operation that evaluates the compiled filter for a batch of candidate document IDs and returns a match mask over those positions. The cursor has no filter-specific branches. Sort candidate positions by leaf doc ID for forward-only iterators, then map the mask back to exploration order before collection. Obtain fresh iterators when a later batch moves backwards. Most predicates use batch-sized membership masks. Open-ended cursors reserve a leaf bitmap for large string IN predicates and reuse it across refills.
 
 | Filter | Candidate test using the existing index |
 | --- | --- |

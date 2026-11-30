@@ -1,6 +1,7 @@
 package com.xgen.mongot.index.lucene.streaming;
 
 import com.google.errorprone.annotations.Var;
+import com.xgen.mongot.index.query.DeadlineExceededException;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -8,6 +9,7 @@ import java.util.List;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.PostingsEnum;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.index.TermsEnum;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.BoostQuery;
@@ -24,6 +26,7 @@ import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.TermInSetQuery;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.FixedBitSet;
 import org.jetbrains.annotations.Nullable;
 
 /** Membership of an ascending batch of leaf-local IDs. Iterators are fresh for each batch. */
@@ -67,6 +70,15 @@ interface CandidateFilter {
 
   static CandidateFilter compile(
       IndexSearcher searcher, LeafReaderContext leaf, @Nullable Query query) throws IOException {
+    return compile(searcher, leaf, query, null);
+  }
+
+  static CandidateFilter compile(
+      IndexSearcher searcher,
+      LeafReaderContext leaf,
+      @Nullable Query query,
+      @Nullable DeepStreamMemory memory)
+      throws IOException {
     if (query == null || query instanceof MatchAllDocsQuery) {
       return ALL;
     }
@@ -74,24 +86,27 @@ interface CandidateFilter {
       return NONE;
     }
     if (query instanceof BoostQuery q) {
-      return compile(searcher, leaf, q.getQuery());
+      return compile(searcher, leaf, q.getQuery(), memory);
     }
     if (query instanceof ConstantScoreQuery q) {
-      return compile(searcher, leaf, q.getQuery());
+      return compile(searcher, leaf, q.getQuery(), memory);
     }
     if (query instanceof BooleanQuery q) {
-      return compound(searcher, leaf, q);
+      return compound(searcher, leaf, q, memory);
     }
     if (query instanceof IndexOrDocValuesQuery q) {
       if (q.getIndexQuery() instanceof PointRangeQuery) {
         return iterator(searcher, leaf, q.getRandomAccessQuery());
       }
-      return compile(searcher, leaf, q.getIndexQuery());
+      return compile(searcher, leaf, q.getIndexQuery(), memory);
     }
     if (query instanceof TermQuery || query instanceof FieldExistsQuery) {
       return iterator(searcher, leaf, query);
     }
     if (query instanceof TermInSetQuery terms) {
+      if (memory != null && terms.getTermsCount() > 16) {
+        return termSetMembership(searcher, leaf, terms, memory);
+      }
       var clauses = new ArrayList<CandidateFilter>();
       var it = terms.getBytesRefIterator();
       for (BytesRef term; (term = it.next()) != null; ) {
@@ -119,6 +134,52 @@ interface CandidateFilter {
         "Streaming does not support candidate membership for " + query);
   }
 
+  /** Keep one bit per document instead of retaining a Lucene weight for each term. */
+  private static CandidateFilter termSetMembership(
+      IndexSearcher searcher, LeafReaderContext leaf, TermInSetQuery query, DeepStreamMemory memory)
+      throws IOException {
+    var terms = leaf.reader().terms(query.getField());
+    if (terms == null) {
+      return NONE;
+    }
+    int maxDoc = leaf.reader().maxDoc();
+    memory.reserve(64L + Long.BYTES * (long) FixedBitSet.bits2words(maxDoc));
+    var members = new FixedBitSet(maxDoc);
+    var dictionary = terms.iterator();
+    var requested = query.getBytesRefIterator();
+    var timeout = searcher.getTimeout();
+    @Var PostingsEnum postings = null;
+    @Var BytesRef indexed = null;
+    @Var int work = 0;
+    for (BytesRef term; (term = requested.next()) != null; ) {
+      if ((work++ & 255) == 0 && timeout != null && timeout.shouldExit()) {
+        throw new DeadlineExceededException();
+      }
+      if (indexed == null || indexed.compareTo(term) < 0) {
+        if (dictionary.seekCeil(term) == TermsEnum.SeekStatus.END) {
+          break;
+        }
+        indexed = dictionary.term();
+      }
+      if (indexed.equals(term)) {
+        postings = dictionary.postings(postings, PostingsEnum.NONE);
+        for (int doc = postings.nextDoc();
+            doc != DocIdSetIterator.NO_MORE_DOCS;
+            doc = postings.nextDoc()) {
+          if ((work++ & 255) == 0 && timeout != null && timeout.shouldExit()) {
+            throw new DeadlineExceededException();
+          }
+          members.set(doc);
+        }
+      }
+    }
+    return (docs, matches) -> {
+      for (int i = 0; i < docs.length; i++) {
+        matches[i] = members.get(docs[i]);
+      }
+    };
+  }
+
   private static CandidateFilter iterator(IndexSearcher searcher, LeafReaderContext leaf, Query q)
       throws IOException {
     var weight = searcher.rewrite(q).createWeight(searcher, ScoreMode.COMPLETE_NO_SCORES, 1);
@@ -140,13 +201,17 @@ interface CandidateFilter {
   }
 
   private static CandidateFilter compound(
-      IndexSearcher searcher, LeafReaderContext leaf, BooleanQuery q) throws IOException {
+      IndexSearcher searcher,
+      LeafReaderContext leaf,
+      BooleanQuery q,
+      @Nullable DeepStreamMemory memory)
+      throws IOException {
     record Clause(BooleanClause.Occur occur, CandidateFilter filter) {}
 
     List<Clause> clauses = new ArrayList<>();
     @Var boolean required = false;
     for (var c : q) {
-      clauses.add(new Clause(c.occur(), compile(searcher, leaf, c.query())));
+      clauses.add(new Clause(c.occur(), compile(searcher, leaf, c.query(), memory)));
       required |= c.isRequired();
     }
     int minimum = Math.max(q.getMinimumNumberShouldMatch(), required ? 0 : 1);

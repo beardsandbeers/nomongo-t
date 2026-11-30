@@ -4,7 +4,6 @@ import com.google.errorprone.annotations.Var;
 import com.xgen.mongot.index.lucene.explain.knn.VectorSearchExplainer;
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.index.query.DeadlineExceededException;
-import com.xgen.mongot.index.query.VectorStreamResourceLimitException;
 import com.xgen.mongot.index.query.operators.StreamingOptions;
 import com.xgen.mongot.util.QueryCancellation;
 import java.io.Closeable;
@@ -26,7 +25,6 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.UnaryOperator;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.KnnVectorValues;
@@ -110,9 +108,8 @@ public final class RankedVectorCursor implements Closeable {
   private final Use use;
   private final @Nullable QueryTimeout timeout;
   private final StreamingOptions options;
-  private static final long DEEP_MEMORY_LIMIT = 256L << 20;
-  private static final AtomicLong DEEP_MEMORY = new AtomicLong();
-  private final long deepMemory;
+  private final DeepStreamMemory memory = new DeepStreamMemory();
+  private final boolean spillEnabled;
   private final int queueEntries;
   private @Nullable DeepStreamScratch.Scope scratch;
   private final AtomicInteger cached = new AtomicInteger();
@@ -356,6 +353,7 @@ public final class RankedVectorCursor implements Closeable {
     if (this.options.deep() && (this.plan == null || use == Use.FINITE_STAGE)) {
       throw new IllegalArgumentException("Deep vector search requires an open-ended cursor");
     }
+    this.spillEnabled = this.options.deep() && DeepStreamScratch.hasConfiguredRoot();
     this.queueEntries =
         this.options.deep()
             ? Math.clamp(Integer.getInteger("mongot.vectorStream.queueEntries", 8192), 16, 65536)
@@ -364,10 +362,9 @@ public final class RankedVectorCursor implements Closeable {
       this.reader.incRef();
     }
     try {
-      this.deepMemory =
-          this.options.deep()
-              ? reserveDeepMemory(Objects.requireNonNull(this.plan), field, encoding)
-              : 0;
+      if (this.options.deep()) {
+        reserveDeepMemory(Objects.requireNonNull(this.plan), field, encoding);
+      }
     } catch (IOException | RuntimeException | Error e) {
       if (this.use != Use.PAGED_STAGE) {
         this.reader.decRef();
@@ -375,16 +372,13 @@ public final class RankedVectorCursor implements Closeable {
       throw e;
     }
     try {
-      // The request searcher may have a thread-confined explain profiler.
-      var membershipSearcher = new IndexSearcher(this.reader);
-      membershipSearcher.setQueryCache(null);
-      membershipSearcher.setTimeout(
+      QueryTimeout membershipTimeout =
           () -> {
             if (this.options.deep()) {
               QueryCancellation.check();
             }
             return this.closeRequested || (this.timeout != null && this.timeout.shouldExit());
-          });
+          };
       var startupCancellation = this.options.deep() ? QueryCancellation.capture() : null;
       var tasks = new ArrayList<Callable<Leaf>>();
       for (var ctx : this.reader.leaves()) {
@@ -401,9 +395,20 @@ public final class RankedVectorCursor implements Closeable {
                   return null;
                 }
                 var vectors = vectorView.apply(original);
+                // Membership uses leaf-local IDs and no scores. Keep term weights local too,
+                // even when a small IN filter is compiled independently on hundreds of leaves.
+                var membershipSearcher = new IndexSearcher(ctx.reader());
+                membershipSearcher.setQueryCache(null);
+                membershipSearcher.setTimeout(membershipTimeout);
                 var state =
                     new Leaf(
-                        ctx, vectors, CandidateFilter.compile(membershipSearcher, ctx, filter));
+                        ctx,
+                        vectors,
+                        CandidateFilter.compile(
+                            membershipSearcher,
+                            ctx.reader().getContext(),
+                            filter,
+                            this.options.deep() ? this.memory : null));
                 if (state.filter == CandidateFilter.NONE) {
                   return state;
                 }
@@ -462,7 +467,7 @@ public final class RankedVectorCursor implements Closeable {
     }
   }
 
-  private long reserveDeepMemory(StreamPlan streamPlan, String field, VectorEncoding encoding)
+  private void reserveDeepMemory(StreamPlan streamPlan, String field, VectorEncoding encoding)
       throws IOException {
     if (streamPlan.initialScoreBudget() > StreamPlan.MAX_DEEP_STARTUP
         || streamPlan.lookaheadHits() > 10_240) {
@@ -471,6 +476,7 @@ public final class RankedVectorCursor implements Closeable {
     }
     // Include the warm-up's completed list and staging, both hot queues, run metadata and buffers.
     @Var long bytes = 256L * streamPlan.initialScoreBudget() + 128L * streamPlan.lookaheadHits();
+    @Var long hotEntries = 0;
     for (var ctx : this.reader.leaves()) {
       checkTime();
       var info = ctx.reader().getFieldInfos().fieldInfo(field);
@@ -483,24 +489,13 @@ public final class RankedVectorCursor implements Closeable {
               : ctx.reader().getFloatVectorValues(field);
       if (vectors != null && vectors.size() > 0) {
         int size = vectors.size();
+        hotEntries += Math.min(size, this.queueEntries);
         // Reserve the cursor bitmap as well as Lucene's transient pilot visited set and heaps.
-        bytes +=
-            16L * Math.ceilDiv(size, 64)
-                + 16L * streamPlan.pilotWidth()
-                + 160L * Math.min(size, this.queueEntries)
-                + (160L << 10);
+        bytes += 16L * Math.ceilDiv(size, 64) + 16L * streamPlan.pilotWidth() + (160L << 10);
       }
     }
-    long reservation = bytes;
-    @Var long previous = DEEP_MEMORY.get();
-    while (reservation <= DEEP_MEMORY_LIMIT - previous) {
-      long witness = DEEP_MEMORY.compareAndExchange(previous, previous + reservation);
-      if (witness == previous) {
-        return reservation;
-      }
-      previous = witness;
-    }
-    throw new VectorStreamResourceLimitException("Deep vector stream memory quota exceeded");
+    // A discovery can occupy both queues, but the explicit discovery limit is cursor-wide.
+    this.memory.reserve(bytes + 160L * Math.min(hotEntries, this.options.maxCachedNodes()));
   }
 
   private DeepStreamScratch.Scope spillScope() throws IOException {
@@ -510,7 +505,7 @@ public final class RankedVectorCursor implements Closeable {
         throw new IOException(
             "Configure mongot.vectorStream.scratchPath to spill deep vector queues");
       }
-      this.scratch = storage.createScope();
+      this.scratch = storage.createScope(this.memory);
     }
     return this.scratch;
   }
@@ -692,7 +687,7 @@ public final class RankedVectorCursor implements Closeable {
     doc.put("maxCachedNodes", new BsonInt32(this.options.maxCachedNodes()));
     doc.put("rescoreAll", BsonBoolean.valueOf(this.options.rescoreAll()));
     if (this.options.deep()) {
-      doc.put("reservedMemoryBytes", new BsonInt64(this.deepMemory));
+      doc.put("reservedMemoryBytes", new BsonInt64(this.memory.bytes()));
       doc.put("hotQueueEntriesPerLeaf", new BsonInt32(this.queueEntries));
     }
     if (execution) {
@@ -913,7 +908,7 @@ public final class RankedVectorCursor implements Closeable {
           this.scratch = null;
         }
       } finally {
-        DEEP_MEMORY.addAndGet(-this.deepMemory);
+        this.memory.close();
         if (this.use != Use.PAGED_STAGE) {
           this.reader.decRef();
         }
@@ -1053,20 +1048,24 @@ public final class RankedVectorCursor implements Closeable {
       int size = vectors.traversal().maxOrd();
       if (RankedVectorCursor.this.options.deep()) {
         this.seen = new FixedBitSet(size);
+        DeepStreamMemory ramGrowth =
+            RankedVectorCursor.this.spillEnabled ? null : RankedVectorCursor.this.memory;
         this.frontier =
             new SpillQueue<>(
                 NEXT,
                 NODE_CODEC,
                 RankedVectorCursor.this::spillScope,
                 RankedVectorCursor.this::checkTime,
-                RankedVectorCursor.this.queueEntries);
+                RankedVectorCursor.this.queueEntries,
+                ramGrowth);
         this.ready =
             new SpillQueue<>(
                 BEST,
                 HIT_CODEC,
                 RankedVectorCursor.this::spillScope,
                 RankedVectorCursor.this::checkTime,
-                RankedVectorCursor.this.queueEntries);
+                RankedVectorCursor.this.queueEntries,
+                ramGrowth);
       } else {
         this.seen = new SparseFixedBitSet(size);
         this.frontier = new PriorityQueue<>(NEXT);

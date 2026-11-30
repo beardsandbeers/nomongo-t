@@ -43,6 +43,10 @@ import org.jetbrains.annotations.Nullable;
 final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
     implements AutoCloseable {
   private static final long IDLE_NANOS = Duration.ofMinutes(2).toNanos();
+  private static final Status CURSOR_CANCELLED =
+      Status.CANCELLED.withDescription("Cursor was closed");
+  private static final Status GENERATION_RETIRED =
+      Status.NOT_FOUND.withDescription("Cursor generation was retired");
   private final StandaloneRuntime runtime;
   private final RpcDispatcher dispatcher;
   private final StandaloneJoinPlanner joinPlanner;
@@ -51,6 +55,7 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
 
   /** A stable callback for producers that retain it across RPCs, including counting workers. */
   private static final class CursorCancellation {
+    private volatile @Nullable Status termination;
     private volatile Context context = Context.current();
 
     private void activate(Context context) {
@@ -59,6 +64,10 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
     }
 
     private void check() {
+      Status reason = this.termination;
+      if (reason != null) {
+        throw reason.asRuntimeException();
+      }
       StandaloneJoinPlanner.checkCancellation(this.context);
     }
   }
@@ -324,12 +333,19 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
   }
 
   QueryResponse nextBatch(GetMoreRequest request) {
-    var lease = requireLease(request.getCursorId());
+    var lease = authorizedLease(request.getCursorId());
     synchronized (lease) {
       try (var scope = QueryCancellation.openScope(lease.cancellation::check)) {
         if (this.leases.get(request.getCursorId()) != lease) {
           throw Status.NOT_FOUND.withDescription("Cursor was closed").asRuntimeException();
         }
+        // A search can register after drop's invalidation pass. Check its pinned generation
+        // and dependencies before asking the producer for another batch.
+        if (lease.readLease.retired()
+            || !this.runtime.reads().isGenerationReady(lease.readLease.index().getGenerationId())) {
+          throw GENERATION_RETIRED.asRuntimeException();
+        }
+        lease.joinPlan.ifPresent(StandaloneJoinPlanner.Plan::verifyDependencies);
         lease.cancellation.activate(Context.current());
         lease.joinPlan.ifPresent(plan -> plan.activate(lease.cancellation::check));
         int size = batchSize(request.getBatchSize());
@@ -343,9 +359,7 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
         lease.cancellation.check();
         lease.joinPlan.ifPresent(StandaloneJoinPlanner.Plan::verifyDependencies);
         if (lease.readLease.retired()) {
-          throw Status.NOT_FOUND
-              .withDescription("Cursor generation was retired")
-              .asRuntimeException();
+          throw GENERATION_RETIRED.asRuntimeException();
         }
         lease.lastAccess = System.nanoTime();
         var response =
@@ -366,9 +380,7 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
   void discardCursor(long id) {
     var lease = this.leases.get(id);
     if (lease != null) {
-      synchronized (lease) {
-        release(id, lease);
-      }
+      cancelAndRelease(id, lease, CURSOR_CANCELLED);
     }
   }
 
@@ -378,15 +390,13 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
         request.getSerializedSize(),
         observer,
         () -> {
-          var lease = requireLease(request.getCursorId());
-          synchronized (lease) {
-            release(request.getCursorId(), lease);
-          }
+          var lease = authorizedLease(request.getCursorId());
+          cancelAndRelease(request.getCursorId(), lease, CURSOR_CANCELLED);
           return KillCursorResponse.getDefaultInstance();
         });
   }
 
-  private Lease requireLease(long id) {
+  private Lease authorizedLease(long id) {
     var lease = this.leases.get(id);
     if (lease == null
         || !lease.principal.equals(StandaloneAuthInterceptor.principal().name())
@@ -394,22 +404,6 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
       throw Status.NOT_FOUND
           .withDescription("Cursor does not exist for this principal")
           .asRuntimeException();
-    }
-    synchronized (lease) {
-      // A search already in progress can register its cursor after drop's invalidation pass.
-      // Consult the index catalog so that such a cursor cannot serve another batch.
-      try {
-        if (lease.readLease.retired()
-            || !this.runtime.reads().isGenerationReady(lease.readLease.index().getGenerationId())) {
-          throw Status.NOT_FOUND
-              .withDescription("Cursor generation was retired")
-              .asRuntimeException();
-        }
-        lease.joinPlan.ifPresent(StandaloneJoinPlanner.Plan::verifyDependencies);
-      } catch (io.grpc.StatusRuntimeException e) {
-        release(id, lease);
-        throw e;
-      }
     }
     return lease;
   }
@@ -419,9 +413,7 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
         (id, lease) -> {
           if (lease.index.equals(indexId)
               || lease.joinPlan.map(plan -> plan.dependsOn(indexId)).orElse(false)) {
-            synchronized (lease) {
-              release(id, lease);
-            }
+            cancelAndRelease(id, lease, GENERATION_RETIRED);
           }
         });
   }
@@ -431,9 +423,7 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
         (id, lease) -> {
           if (lease.generation.equals(generation)
               || lease.joinPlan.map(plan -> plan.dependsOnGeneration(generation)).orElse(false)) {
-            synchronized (lease) {
-              release(id, lease);
-            }
+            cancelAndRelease(id, lease, GENERATION_RETIRED);
           }
         });
   }
@@ -455,6 +445,12 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
             }
           }
         });
+  }
+
+  private void cancelAndRelease(long id, Lease lease, Status reason) {
+    // Signal work that holds the lease before waiting to release its reader and spill files.
+    lease.cancellation.termination = reason;
+    release(id, lease);
   }
 
   private void release(long id, Lease lease) {
@@ -556,6 +552,6 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
 
   @Override
   public void close() {
-    this.leases.forEach(this::release);
+    this.leases.forEach((id, lease) -> cancelAndRelease(id, lease, CURSOR_CANCELLED));
   }
 }

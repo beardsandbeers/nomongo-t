@@ -2362,19 +2362,7 @@ public class StandaloneGrpcServerTest {
                     .getBytes(java.nio.charset.StandardCharsets.US_ASCII)),
             java.util.Set.of(StandaloneConfig.Role.WRITE, StandaloneConfig.Role.QUERY),
             java.util.Set.of("507f1f77bcf86cd799439011"));
-    var config =
-        new StandaloneConfig(
-            base.dataPath(),
-            base.address(),
-            base.documentLimits(),
-            base.maxInFlightRequests(),
-            base.maxInFlightBytes(),
-            base.minFreeDiskBytes(),
-            base.commitInterval(),
-            base.refreshInterval(),
-            base.maxRpcDuration(),
-            base.tls(),
-            java.util.List.of(admin, writer, restricted));
+    var config = withPrincipals(base, List.of(admin, writer, restricted));
     try (var f = new Fixture(config, bearer("admin-token-012345678901234567890123456789"))) {
       String id = f.create("delete-auth");
       f.upsert(id, "{_id:'a',title:'coffee'}");
@@ -2428,6 +2416,22 @@ public class StandaloneGrpcServerTest {
       assertThat(f.docs.deleteByQuery(request).getMatchedCount()).isEqualTo(1);
       assertThat(f.stats(id).getDocumentCount()).isEqualTo(1);
     }
+  }
+
+  private static StandaloneConfig withPrincipals(
+      StandaloneConfig base, List<StandaloneConfig.Principal> principals) {
+    return new StandaloneConfig(
+        base.dataPath(),
+        base.address(),
+        base.documentLimits(),
+        base.maxInFlightRequests(),
+        base.maxInFlightBytes(),
+        base.minFreeDiskBytes(),
+        base.commitInterval(),
+        base.refreshInterval(),
+        base.maxRpcDuration(),
+        base.tls(),
+        principals);
   }
 
   private static io.grpc.Metadata bearer(String token) {
@@ -6142,7 +6146,22 @@ public class StandaloneGrpcServerTest {
     String queueProperty = "mongot.vectorStream.queueEntries";
     String previousScratch = System.setProperty(scratchProperty, root.toString());
     String previousQueue = System.setProperty(queueProperty, "16");
-    try (var f = new Fixture(data())) {
+    String owner = "cursor-owner-" + "a".repeat(32);
+    String peer = "cursor-peer-" + "b".repeat(32);
+    var principals =
+        List.of(owner, peer).stream()
+            .map(
+                token ->
+                    new StandaloneConfig.Principal(
+                        token.equals(owner) ? "owner" : "peer",
+                        com.xgen.mongot.standalone.catalog.LocalIndexCatalog.digest(
+                            token.getBytes(java.nio.charset.StandardCharsets.US_ASCII)),
+                        java.util.Set.of(StandaloneConfig.Role.values()),
+                        java.util.Set.of("*")))
+            .toList();
+    try (var f =
+        new Fixture(
+            withPrincipals(StandaloneConfig.development(data(), 0), principals), bearer(owner))) {
       var id =
           f.create(
               "spill-and-kill",
@@ -6163,9 +6182,20 @@ public class StandaloneGrpcServerTest {
         assertThat(paths.anyMatch(path -> path.getFileName().toString().endsWith(".bin"))).isTrue();
       }
 
+      // Another authenticated principal can query this index, but cannot signal this lease.
+      var other =
+          QueryServiceGrpc.newBlockingStub(f.channel)
+              .withInterceptors(
+                  io.grpc.stub.MetadataUtils.newAttachHeadersInterceptor(bearer(peer)));
+      var kill = KillCursorRequest.newBuilder().setCursorId(cursorId).build();
+      assertThat(
+              assertThrows(StatusRuntimeException.class, () -> other.killCursor(kill))
+                  .getStatus()
+                  .getCode())
+          .isEqualTo(Status.Code.NOT_FOUND);
       var more = GetMoreRequest.newBuilder().setCursorId(cursorId).setBatchSize(1).build();
       assertThat(f.queries.getMore(more).getCursorId()).isEqualTo(cursorId);
-      f.queries.killCursor(KillCursorRequest.newBuilder().setCursorId(cursorId).build());
+      f.queries.killCursor(kill);
 
       assertThat(f.hasOpenCursors(id)).isFalse();
       assertThat(
@@ -6372,6 +6402,9 @@ public class StandaloneGrpcServerTest {
             assertThrows(
                 java.util.concurrent.ExecutionException.class, () -> page.get(5, TimeUnit.SECONDS));
         assertThat(aborted.getCause()).isInstanceOf(StatusRuntimeException.class);
+        assertThat(((StatusRuntimeException) aborted.getCause()).getStatus().getCode())
+            .isEqualTo(
+                stop == CursorStop.NATIVE_KILL ? Status.Code.NOT_FOUND : Status.Code.CANCELLED);
         killed.get(5, TimeUnit.SECONDS);
       } finally {
         release.countDown();

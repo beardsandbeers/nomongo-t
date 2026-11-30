@@ -48,9 +48,13 @@ public final class DeepStreamScratch implements Closeable {
   private long pendingWriteBytes;
   private int slots;
 
+  static boolean hasConfiguredRoot() {
+    return System.getProperty(ROOT_PROPERTY) != null;
+  }
+
   /** Runs crash recovery for a configured root before opening a spill-enabled cursor. */
   public static synchronized void recoverConfiguredRoot() {
-    if (System.getProperty(ROOT_PROPERTY) == null) {
+    if (!hasConfiguredRoot()) {
       return;
     }
     startReaper();
@@ -205,11 +209,15 @@ public final class DeepStreamScratch implements Closeable {
     Files.delete(directory);
   }
 
-  synchronized Scope createScope() throws IOException {
+  Scope createScope() throws IOException {
+    return createScope(null);
+  }
+
+  synchronized Scope createScope(@Nullable DeepStreamMemory memory) throws IOException {
     reserve(BLOCK);
     try {
       var path = Files.createTempDirectory(this.root, "cursor-");
-      var scope = new Scope(path);
+      var scope = new Scope(path, memory);
       this.scopes.put(path, scope);
       return scope;
     } catch (IOException | RuntimeException e) {
@@ -266,13 +274,16 @@ public final class DeepStreamScratch implements Closeable {
 
   final class Scope implements Closeable {
     private final Path directory;
+    private final @Nullable DeepStreamMemory memory;
+    private int reservedRunSlots;
     private final Map<Path, RunCharge> files = new HashMap<>();
     private long bytes = BLOCK;
     private long peakBytes = BLOCK;
     private boolean closed;
     private boolean removed;
 
-    Scope(Path directory) {
+    Scope(Path directory, @Nullable DeepStreamMemory memory) {
+      this.memory = memory;
       this.directory = directory;
     }
 
@@ -282,15 +293,21 @@ public final class DeepStreamScratch implements Closeable {
         if (this.closed) {
           throw new IOException("Vector stream scratch cursor is closed");
         }
-        if (charge > cursorLimit - this.bytes || this.files.size() == MAX_CURSOR_FILES) {
+        if (charge > DeepStreamScratch.this.cursorLimit - this.bytes
+            || this.files.size() == MAX_CURSOR_FILES) {
           throw new VectorStreamResourceLimitException(
               "Vector stream cursor scratch quota exceeded");
+        }
+        if (this.memory != null && this.files.size() == this.reservedRunSlots) {
+          // A run can retain its block, a compaction reader snapshot, and writer staging.
+          this.memory.reserve(8192);
+          this.reservedRunSlots++;
         }
         reserve(charge);
         try {
           Path run = Files.createTempFile(this.directory, "run-", ".bin");
           this.files.put(run, new RunCharge(charge));
-          pendingWriteBytes += charge;
+          DeepStreamScratch.this.pendingWriteBytes += charge;
           this.bytes += charge;
           this.peakBytes = Math.max(this.peakBytes, this.bytes);
           return run;
@@ -304,7 +321,7 @@ public final class DeepStreamScratch implements Closeable {
     void written(Path file) {
       synchronized (DeepStreamScratch.this) {
         var charge = this.files.get(file);
-        pendingWriteBytes -= charge.bytes;
+        DeepStreamScratch.this.pendingWriteBytes -= charge.bytes;
         charge.writing = false;
       }
     }
@@ -329,7 +346,7 @@ public final class DeepStreamScratch implements Closeable {
     private void delete(Path file, RunCharge charge) throws IOException {
       Files.deleteIfExists(file);
       if (charge.writing) {
-        pendingWriteBytes -= charge.bytes;
+        DeepStreamScratch.this.pendingWriteBytes -= charge.bytes;
       }
       this.bytes -= charge.bytes;
       release(charge.bytes);
@@ -370,7 +387,7 @@ public final class DeepStreamScratch implements Closeable {
           this.closed = true;
           try {
             deleteRetired();
-            scopes.remove(this.directory);
+            DeepStreamScratch.this.scopes.remove(this.directory);
           } catch (IOException e) {
             LOG.log(
                 System.Logger.Level.WARNING, "Unable to remove vector stream cursor scratch", e);

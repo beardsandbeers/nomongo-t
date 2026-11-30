@@ -5,7 +5,6 @@ import static com.google.common.truth.Truth.assertWithMessage;
 
 import com.google.errorprone.annotations.Var;
 import com.xgen.mongot.index.query.VectorSearchQuery;
-import com.xgen.mongot.index.query.VectorStreamResourceLimitException;
 import com.xgen.mongot.index.query.operators.ApproximateVectorSearchCriteria;
 import com.xgen.mongot.index.query.operators.StreamingOptions;
 import java.lang.ref.Reference;
@@ -180,13 +179,10 @@ public class RankedVectorCursorResourceTest {
       @Var long reserved = 0;
       try {
         for (int i = 0; i < 6; i++) {
-          try {
-            var cursor = RankedVectorCursor.open(searcher, "v", TARGET, filter, config);
-            cursors.add(cursor);
-            reserved += cursor.explanation(false, false).getInt64("reservedMemoryBytes").getValue();
-          } catch (VectorStreamResourceLimitException full) {
-            break;
-          }
+          var cursor = RankedVectorCursor.open(searcher, "v", TARGET, filter, config);
+          cursors.add(cursor);
+          assertThat(cursor.poll(1, 4).hits()).hasSize(1);
+          reserved += cursor.explanation(false, false).getInt64("reservedMemoryBytes").getValue();
         }
         long retained = usedHeapAfterCollection() - before;
         assertThat(reserved).isAtMost(256L << 20);

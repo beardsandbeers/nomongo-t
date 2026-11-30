@@ -14,11 +14,13 @@ import com.xgen.mongot.trace.Tracing;
 import com.xgen.mongot.util.BsonUtils;
 import com.xgen.mongot.util.Bytes;
 import com.xgen.mongot.util.Check;
+import com.xgen.mongot.util.QueryCancellation;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.TraceFlags;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
 import org.bson.BsonArray;
 
 /** Responsible for returning MongotCursorResultInfo's. Associated with an id. */
@@ -34,6 +36,7 @@ class MongotCursor {
   @GuardedBy("this")
   private boolean closed;
 
+  private volatile boolean closeRequested;
   private int count;
 
   private final String traceId;
@@ -69,9 +72,18 @@ class MongotCursor {
       Bytes resultsSizeLimit, BatchCursorOptions queryCursorOptions)
       throws MongotCursorClosedException, IOException {
 
-    try (SpanGuard u = getOrCreateSpan()) {
+    Runnable upstream = QueryCancellation.capture();
+    try (var cancellation =
+            QueryCancellation.openScope(
+                () -> {
+                  if (this.closeRequested) {
+                    throw new CancellationException("Cursor was closed");
+                  }
+                  upstream.run();
+                });
+        SpanGuard u = getOrCreateSpan()) {
       u.getSpan().setAttribute("cursorId", this.id);
-      if (this.closed) {
+      if (this.closeRequested) {
         throw new MongotCursorClosedException(this.id);
       }
 
@@ -85,6 +97,11 @@ class MongotCursor {
 
       return new MongotCursorResultInfo(
           this.batchProducer.isExhausted(), nextBatch, Explain.collect(), this.namespace);
+    } catch (CancellationException e) {
+      if (this.closeRequested) {
+        throw new MongotCursorClosedException(this.id);
+      }
+      throw e;
     }
   }
 
@@ -158,6 +175,7 @@ class MongotCursor {
   }
 
   void close() throws IOException {
+    this.closeRequested = true;
     synchronized (this) { // https://github.com/mockito/mockito/issues/2970
       if (!this.closed) {
         this.batchProducer.close();
