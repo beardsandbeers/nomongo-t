@@ -3,6 +3,7 @@ package com.xgen.mongot.index.lucene.streaming;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
+import com.google.errorprone.annotations.Var;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
@@ -71,6 +72,83 @@ public class SpillQueueTest {
     }
     while (!reference.isEmpty()) {
       assertThat(queue.remove()).isEqualTo(reference.remove());
+    }
+  }
+
+  @Test
+  public void offer_deepBacklog_boundsForegroundWrites() throws Exception {
+    int hotEntries = 512;
+    // A generous per-operation ceiling in records. Grow the backlog to 64 hot queues.
+    // Count physical record encodings independently of the queue's own spill counters.
+    var writes = new java.util.concurrent.atomic.AtomicLong();
+    var countingCodec =
+        new SpillQueue.Codec<Entry>() {
+          @Override
+          public int id(Entry entry) {
+            writes.incrementAndGet();
+            return CODEC.id(entry);
+          }
+
+          @Override
+          public float score(Entry entry) {
+            return CODEC.score(entry);
+          }
+
+          @Override
+          public Entry decode(int id, float score) {
+            return CODEC.decode(id, score);
+          }
+        };
+    try (var storage =
+            new DeepStreamScratch(
+                this.temp.getRoot().toPath().resolve("scratch"), 1L << 24, 1L << 24);
+        var scope = storage.createScope()) {
+      var queue = new SpillQueue<>(ORDER, countingCodec, () -> scope, () -> {}, hotEntries);
+      queue.finishPilot();
+      @Var long peak = 0;
+      for (int i = 0; i < 64 * hotEntries; i++) {
+        long before = writes.get();
+        queue.offer(new Entry(i, i));
+        peak = Math.max(peak, writes.get() - before);
+      }
+
+      assertThat(writes.get()).isGreaterThan(0L);
+      assertThat(peak).isAtMost(8L * hotEntries);
+    }
+  }
+
+  @Test
+  public void offer_interruptedDuringMerge_releasesInputsAndPartialOutput() throws Exception {
+    Path root = this.temp.getRoot().toPath().resolve("scratch");
+    try (var storage = new DeepStreamScratch(root, 1L << 24, 1L << 24)) {
+      try (var scope = storage.createScope()) {
+        var queue =
+            new SpillQueue<>(
+                ORDER,
+                CODEC,
+                () -> scope,
+                () -> {
+                  // Two complete input runs and an output being written.
+                  try (var paths = Files.walk(root)) {
+                    if (paths.filter(path -> path.toString().endsWith(".bin")).count() == 3) {
+                      throw new java.io.InterruptedIOException("cancel compaction");
+                    }
+                  }
+                },
+                2);
+        queue.finishPilot();
+        for (int i = 0; i < 4; i++) {
+          queue.add(new Entry(i, i));
+        }
+
+        var error = assertThrows(UncheckedIOException.class, () -> queue.add(new Entry(4, 4)));
+        assertThat(error.getCause()).isInstanceOf(java.io.InterruptedIOException.class);
+      }
+      assertThat(storage.reservedBytes()).isEqualTo(0);
+      try (var files = Files.list(root)) {
+        assertThat(files.map(path -> path.getFileName().toString()).toList())
+            .containsExactly("owner.lock");
+      }
     }
   }
 

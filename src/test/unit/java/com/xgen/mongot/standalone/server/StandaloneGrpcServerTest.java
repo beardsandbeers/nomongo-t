@@ -93,6 +93,8 @@ import org.mockito.ArgumentMatchers;
 import org.mockito.Mockito;
 
 public class StandaloneGrpcServerTest {
+  // Spill ownership is process-wide, including across methods in this test JVM.
+  @org.junit.ClassRule public static final TemporaryFolder streamScratch = new TemporaryFolder();
   @Rule public final TemporaryFolder folder = new TemporaryFolder();
 
   private static void awaitFieldTypeMetrics(
@@ -6135,7 +6137,7 @@ public class StandaloneGrpcServerTest {
   @Test
   public void killCursor_openEndedStreamWithSpill_reclaimsScratch() throws Exception {
     Similarity.load();
-    Path root = this.folder.getRoot().toPath().resolve("vector-spill");
+    Path root = streamScratch.getRoot().toPath().resolve("vector-spill");
     String scratchProperty = "mongot.vectorStream.scratchPath";
     String queueProperty = "mongot.vectorStream.queueEntries";
     String previousScratch = System.setProperty(scratchProperty, root.toString());
@@ -6146,13 +6148,7 @@ public class StandaloneGrpcServerTest {
               "spill-and-kill",
               "{mappings:{dynamic:false,fields:{v:{type:'vector',"
                   + "numDimensions:2,similarity:'euclidean'}}}}");
-      var documents =
-          UpsertRequest.newBuilder()
-              .setIndexId(id)
-              .setWriteConcern(DocumentWriteConcern.DOCUMENT_WRITE_CONCERN_VISIBLE);
-      IntStream.range(0, 128)
-          .forEach(i -> documents.addDocumentsBson(bson("{_id:" + i + ",v:[" + (i + 1) + ",0]}")));
-      f.docs.upsert(documents.build());
+      upsertStreamVectors(f, id, 128);
       var request =
           QueryRequest.newBuilder()
               .setIndexId(id)
@@ -6184,6 +6180,290 @@ public class StandaloneGrpcServerTest {
     } finally {
       restoreSystemProperty(queueProperty, previousQueue);
       restoreSystemProperty(scratchProperty, previousScratch);
+    }
+  }
+
+  private static void upsertStreamVectors(Fixture f, String id, int size) {
+    var documents =
+        UpsertRequest.newBuilder()
+            .setIndexId(id)
+            .setWriteConcern(DocumentWriteConcern.DOCUMENT_WRITE_CONCERN_VISIBLE);
+    IntStream.range(0, size)
+        .forEach(i -> documents.addDocumentsBson(bson("{_id:" + i + ",v:[" + (i + 1) + ",0]}")));
+    f.docs.upsert(documents.build());
+  }
+
+  @Test
+  public void search_unconfiguredScratch_deliversPreviouslySupportedStream() throws Exception {
+    assertCompatibleStreamWithoutScratch(false);
+  }
+
+  @Test
+  public void vectorSearch_unconfiguredScratch_deliversPreviouslySupportedStream()
+      throws Exception {
+    assertCompatibleStreamWithoutScratch(true);
+  }
+
+  private void assertCompatibleStreamWithoutScratch(boolean vectorStage) throws Exception {
+    Similarity.load();
+    // Scale down only the hot-queue threshold for this transport fixture. The reader test
+    // crosses the actual production threshold. The old discovery budget fits all 512 vectors.
+    String capacityKey = "mongot.vectorStream.queueEntries";
+    String pathKey = "mongot.vectorStream.scratchPath";
+    String previousCapacity = System.setProperty(capacityKey, "16");
+    String previousPath = System.clearProperty(pathKey);
+    try (var f = new Fixture(data())) {
+      String id;
+      if (vectorStage) {
+        id =
+            f.catalog
+                .createIndex(
+                    CreateIndexRequest.newBuilder()
+                        .setName("upgrade-vector")
+                        .setType(IndexType.INDEX_TYPE_VECTOR_SEARCH)
+                        .setDefinitionBson(
+                            bson(
+                                "{fields:[{type:'vector',path:'v',numDimensions:2,"
+                                    + "similarity:'euclidean'}]}"))
+                        .build())
+                .getIndexId();
+        f.ready(id, 1);
+      } else {
+        id =
+            f.create(
+                "upgrade-search",
+                "{mappings:{dynamic:false,fields:{"
+                    + "v:{type:'vector',numDimensions:2,similarity:'euclidean'}}}}");
+      }
+      upsertStreamVectors(f, id, 512);
+      String criteria = "{path:'v',queryVector:[1,0],stream:true}";
+      var request =
+          QueryRequest.newBuilder()
+              .setIndexId(id)
+              .setBatchSize(31)
+              .setQueryBson(bson(vectorStage ? criteria : "{vectorSearch:" + criteria + "}"))
+              .build();
+      @Var var page = vectorStage ? f.queries.vectorSearch(request) : f.queries.search(request);
+      var ids = new ArrayList<Integer>();
+      for (int pages = 0; pages < 513; pages++) {
+        ids.addAll(hitIds(new RawBsonDocument(page.getBatchBson().toByteArray())));
+        if (page.getCursorId() == 0) {
+          break;
+        }
+        page =
+            f.queries.getMore(
+                GetMoreRequest.newBuilder()
+                    .setCursorId(page.getCursorId())
+                    .setBatchSize(31)
+                    .build());
+      }
+      assertThat(page.getCursorId()).isEqualTo(0);
+      assertThat(ids).containsExactlyElementsIn(IntStream.range(0, 512).boxed().toList());
+      assertThat(f.hasOpenCursors(id)).isFalse();
+    } finally {
+      restoreSystemProperty(pathKey, previousPath);
+      restoreSystemProperty(capacityKey, previousCapacity);
+    }
+  }
+
+  @Test
+  public void killCursor_activeSpillingGetMore_standaloneStopsBeforePageCompletes()
+      throws Exception {
+    assertActiveStop(CursorStop.KILL_RPC);
+  }
+
+  @Test
+  public void killCursor_activeSpillingGetMore_nativeManagerStopsBeforePageCompletes()
+      throws Exception {
+    assertActiveStop(CursorStop.NATIVE_KILL);
+  }
+
+  @Test
+  public void getMore_cancelledRpcWhileSpilling_releasesCursorAndScratch() throws Exception {
+    assertActiveStop(CursorStop.CANCEL_GET_MORE_RPC);
+  }
+
+  private enum CursorStop {
+    KILL_RPC,
+    NATIVE_KILL,
+    CANCEL_GET_MORE_RPC
+  }
+
+  private void assertActiveStop(CursorStop stop) throws Exception {
+    Similarity.load();
+    Path root = streamScratch.getRoot().toPath().resolve("vector-spill");
+    String pathKey = "mongot.vectorStream.scratchPath";
+    String capacityKey = "mongot.vectorStream.queueEntries";
+    String previousPath = System.setProperty(pathKey, root.toString());
+    String previousCapacity = System.setProperty(capacityKey, "16");
+    try (var f = new Fixture(data());
+        var clients = Executors.newFixedThreadPool(2);
+        var rpc = Context.current().withCancellation()) {
+      String id =
+          f.create(
+              "kill-active",
+              "{mappings:{dynamic:false,fields:{"
+                  + "v:{type:'vector',numDimensions:2,similarity:'euclidean'}}}}");
+      upsertStreamVectors(f, id, 512);
+      var slow = new AtomicBoolean();
+      var entered = new CountDownLatch(1);
+      var release = new CountDownLatch(1);
+      // Keep the real worker inside getMore, returning regularly from its reader callback
+      // so an interrupt, cursor-close flag, or transport cancellation can all be observed.
+      captureSnapshot(
+          f,
+          id,
+          (actual, observed) ->
+              Mockito.doAnswer(
+                      call -> {
+                        Runnable check = call.getArgument(0);
+                        actual.setCancellationCheck(
+                            () -> {
+                              if (slow.get()) {
+                                entered.countDown();
+                                try {
+                                  release.await(50, TimeUnit.MILLISECONDS);
+                                } catch (InterruptedException interrupted) {
+                                  Thread.currentThread().interrupt();
+                                }
+                              }
+                              check.run();
+                            });
+                        return null;
+                      })
+                  .when(observed)
+                  .setCancellationCheck(ArgumentMatchers.any()));
+      long cursorId =
+          f.queries
+              .search(
+                  QueryRequest.newBuilder()
+                      .setIndexId(id)
+                      .setBatchSize(1)
+                      .setQueryBson(
+                          bson(
+                              "{vectorSearch:{path:'v',queryVector:[1,0],"
+                                  + "stream:{initialScoreBudget:128,lookaheadHits:2,refillEvery:1}}}"))
+                      .build())
+              .getCursorId();
+      assertThat(cursorId).isNotEqualTo(0);
+      try (var paths = Files.walk(root)) {
+        assertThat(paths.anyMatch(path -> path.toString().endsWith(".bin"))).isTrue();
+      }
+      var more = GetMoreRequest.newBuilder().setCursorId(cursorId).setBatchSize(400).build();
+      slow.set(true);
+      try {
+        var page = clients.submit(() -> rpc.call(() -> f.queries.getMore(more)));
+        assertWithMessage("getMore reached the pinned reader")
+            .that(entered.await(5, TimeUnit.SECONDS))
+            .isTrue();
+        var killed =
+            clients.submit(
+                () -> {
+                  switch (stop) {
+                    case NATIVE_KILL -> f.runtime.cursors().killCursor(cursorId);
+                    case KILL_RPC ->
+                        f.queries.killCursor(
+                            KillCursorRequest.newBuilder().setCursorId(cursorId).build());
+                    case CANCEL_GET_MORE_RPC -> rpc.cancel(null);
+                  }
+                });
+
+        var aborted =
+            assertThrows(
+                java.util.concurrent.ExecutionException.class, () -> page.get(5, TimeUnit.SECONDS));
+        assertThat(aborted.getCause()).isInstanceOf(StatusRuntimeException.class);
+        killed.get(5, TimeUnit.SECONDS);
+      } finally {
+        release.countDown();
+      }
+      // Client-side RPC cancellation can be acknowledged before the server finishes unlinking.
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      while (f.hasOpenCursors(id) && System.nanoTime() < deadline) {
+        Thread.sleep(10);
+      }
+      assertThat(f.hasOpenCursors(id)).isFalse();
+      try (var files = Files.list(root)) {
+        assertThat(files.map(path -> path.getFileName().toString()).toList())
+            .containsExactly("owner.lock");
+      }
+    } finally {
+      restoreSystemProperty(pathKey, previousPath);
+      restoreSystemProperty(capacityKey, previousCapacity);
+    }
+  }
+
+  @Test
+  public void getMore_spilledCursorAcrossUpdateAndDelete_preservesSnapshotScores()
+      throws Exception {
+    Similarity.load();
+    Path root = streamScratch.getRoot().toPath().resolve("vector-spill");
+    String pathKey = "mongot.vectorStream.scratchPath";
+    String capacityKey = "mongot.vectorStream.queueEntries";
+    String previousPath = System.setProperty(pathKey, root.toString());
+    String previousCapacity = System.setProperty(capacityKey, "16");
+    try (var f = new Fixture(data())) {
+      String id =
+          f.create(
+              "spill-refresh",
+              "{mappings:{dynamic:false,fields:{"
+                  + "v:{type:'vector',numDimensions:2,similarity:'euclidean'}}}}");
+      upsertStreamVectors(f, id, 512);
+      @Var
+      var page =
+          f.queries.search(
+              QueryRequest.newBuilder()
+                  .setIndexId(id)
+                  .setBatchSize(1)
+                  .setQueryBson(
+                      bson("{vectorSearch:{path:'v',queryVector:[1,0],stream:{lookaheadHits:2}}}"))
+                  .build());
+      assertThat(page.getCursorId()).isNotEqualTo(0);
+      try (var paths = Files.walk(root)) {
+        assertThat(paths.anyMatch(path -> path.toString().endsWith(".bin"))).isTrue();
+      }
+      // Select two documents that definitely have not been returned in the first page.
+      var prefix = hitIds(new RawBsonDocument(page.getBatchBson().toByteArray()));
+      var pending = IntStream.range(0, 512).filter(n -> !prefix.contains(n)).limit(2).toArray();
+      f.upsert(id, "{_id:" + pending[0] + ",v:[-1000,0]}");
+      f.docs.delete(
+          DeleteRequest.newBuilder()
+              .setIndexId(id)
+              .addIdsBson(bson("{_id:" + pending[1] + "}"))
+              .setWriteConcern(DocumentWriteConcern.DOCUMENT_WRITE_CONCERN_VISIBLE)
+              .build());
+      f.upsert(id, "{_id:512,v:[1,0]}");
+
+      var seen = new ArrayList<Integer>();
+      var nextSizes = List.of(1, 31, 2, 97);
+      for (int poll = 0; poll < 513; poll++) {
+        var batch = new RawBsonDocument(page.getBatchBson().toByteArray());
+        for (var hit : batch.getArray("results")) {
+          var doc = hit.asDocument();
+          int original = doc.getNumber("_id").intValue();
+          seen.add(original);
+          float expected = 1f / (1 + original * original);
+          assertThat((float) doc.getNumber("$searchScore").doubleValue()).isEqualTo(expected);
+        }
+        if (page.getCursorId() == 0) {
+          break;
+        }
+        page =
+            f.queries.getMore(
+                GetMoreRequest.newBuilder()
+                    .setCursorId(page.getCursorId())
+                    .setBatchSize(nextSizes.get(poll % nextSizes.size()))
+                    .build());
+      }
+      assertThat(page.getCursorId()).isEqualTo(0);
+      assertThat(seen).containsExactlyElementsIn(IntStream.range(0, 512).boxed().toList());
+      assertThat(f.hasOpenCursors(id)).isFalse();
+      try (var files = Files.list(root)) {
+        assertThat(files.map(path -> path.getFileName().toString()).toList())
+            .containsExactly("owner.lock");
+      }
+    } finally {
+      restoreSystemProperty(pathKey, previousPath);
+      restoreSystemProperty(capacityKey, previousCapacity);
     }
   }
 

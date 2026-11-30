@@ -131,6 +131,56 @@ public class DeepStreamScratchTest {
     }
   }
 
+  @Test
+  public void open_linkInAbandonedScope_preservesTargetAndRecoversAfterLinkRemoval()
+      throws Exception {
+    Path root = this.temp.getRoot().toPath().resolve("scratch");
+    try (var owner = new DeepStreamScratch(root, QUOTA, QUOTA)) {
+      assertThat(owner.reservedBytes()).isEqualTo(0);
+    }
+    Path unrelated = Files.writeString(this.temp.newFile().toPath(), "keep");
+    Path abandoned = Files.createDirectory(root.resolve("cursor-7"));
+    Path link = Files.createSymbolicLink(abandoned.resolve("run-1.bin"), unrelated);
+
+    assertThrows(IOException.class, () -> new DeepStreamScratch(root, QUOTA, QUOTA));
+    assertThat(Files.readString(unrelated)).isEqualTo("keep");
+    assertThat(Files.isSymbolicLink(link)).isTrue();
+
+    Files.delete(link);
+    try (var recovered = new DeepStreamScratch(root, QUOTA, QUOTA);
+        var replacement = recovered.createScope()) {
+      assertThat(Files.exists(abandoned)).isFalse();
+      assertThat(Files.isRegularFile(replacement.createRun(8))).isTrue();
+    }
+  }
+
+  @Test
+  public void open_partiallyReclaimedScratch_finishesSweepAcrossAbandonedCursors()
+      throws Exception {
+    Path root = this.temp.getRoot().toPath().resolve("scratch");
+    try (var owner = new DeepStreamScratch(root, QUOTA, QUOTA)) {
+      assertThat(owner.reservedBytes()).isEqualTo(0);
+    }
+    // State visible after a writer dies and recovery itself stops between unlinks.
+    Files.createDirectory(root.resolve("cursor-1"));
+    Path partial = Files.createDirectory(root.resolve("cursor-2"));
+    Files.write(partial.resolve("run-7.bin"), new byte[] {1, 2, 3});
+    Path unopened = Files.createDirectory(root.resolve("cursor-3"));
+    Files.createFile(unopened.resolve("run-8.bin"));
+    Files.createFile(unopened.resolve("run-9.bin"));
+
+    try (var recovered = new DeepStreamScratch(root, QUOTA, QUOTA)) {
+      try (var files = Files.list(root)) {
+        assertThat(files.map(path -> path.getFileName().toString()).toList())
+            .containsExactly("owner.lock");
+      }
+      try (var fresh = recovered.createScope()) {
+        assertThat(Files.exists(fresh.createRun(4096))).isTrue();
+      }
+      assertThat(recovered.reservedBytes()).isEqualTo(0);
+    }
+  }
+
   public static final class Writer {
     public static void main(String[] args) throws Exception {
       var owner = new DeepStreamScratch(Path.of(args[0]), QUOTA, QUOTA);

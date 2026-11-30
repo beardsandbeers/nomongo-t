@@ -5,8 +5,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.BitSet;
+import java.util.SplittableRandom;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Executors;
+import org.HdrHistogram.Histogram;
 import org.apache.lucene.document.LongPoint;
 import org.apache.lucene.document.NumericDocValuesField;
 import org.apache.lucene.index.DirectoryReader;
@@ -82,8 +84,24 @@ public class DeepStreamOracle {
       int hits = 0;
       int pages = 0;
       long firstPage = 0;
+      var deepPollMicros = new Histogram(3);
+      Long seed = Long.getLong("oracle.pollSeed");
+      var schedule = seed == null ? null : new SplittableRandom(seed ^ index);
+      if (seed != null) {
+        System.err.printf("query=%d pollSeed=%d%n", index, seed);
+      }
       while (true) {
-        var page = cursor.poll(pageSize, workUnits);
+        int requestedHits = schedule == null ? pageSize : 1 + schedule.nextInt(pageSize);
+        int requestedWork = schedule == null ? workUnits : 1 + schedule.nextInt(workUnits);
+        boolean deep = cursor.cachedNodes() > 250000;
+        long pollStart = System.nanoTime();
+        var page = cursor.poll(requestedHits, requestedWork);
+        if (deep) {
+          deepPollMicros.recordValue((System.nanoTime() - pollStart) / 1000);
+        }
+        if (page.hits().size() > requestedHits) {
+          throw new AssertionError("Poll exceeded requested hit count at poll " + pages);
+        }
         pages++;
         if (!page.hits().isEmpty() && firstPage == 0) {
           firstPage = System.nanoTime() - started;
@@ -117,6 +135,17 @@ public class DeepStreamOracle {
       if (hits != expected || !truth.matches().isEmpty() || cursor.cachedNodes() <= 250000) {
         throw new AssertionError("Incomplete deep drain: " + hits + " of " + expected);
       }
+      var afterEnd = cursor.poll(1, 1);
+      if (!afterEnd.exhausted() || !afterEnd.hits().isEmpty()) {
+        throw new AssertionError("Cursor resumed after EOF");
+      }
+      System.out.printf(
+          "query=%d deepPolls=%d deepPollP95us=%d deepPollP99us=%d deepPollMaxUs=%d%n",
+          index,
+          deepPollMicros.getTotalCount(),
+          deepPollMicros.getValueAtPercentile(95),
+          deepPollMicros.getValueAtPercentile(99),
+          deepPollMicros.getMaxValue());
       System.out.printf(
           "query=%d matches=%d scored=%d polls=%d firstPageMs=%.1f drainSeconds=%.2f%n",
           index,

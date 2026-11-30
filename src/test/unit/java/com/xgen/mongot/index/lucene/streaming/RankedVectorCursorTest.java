@@ -42,6 +42,7 @@ import org.apache.lucene.document.Field;
 import org.apache.lucene.document.KnnFloatVectorField;
 import org.apache.lucene.document.LongPoint;
 import org.apache.lucene.document.NumericDocValuesField;
+import org.apache.lucene.document.SortedSetDocValuesField;
 import org.apache.lucene.document.StringField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexReader;
@@ -60,8 +61,10 @@ import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.KnnFloatVectorQuery;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.TermInSetQuery;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.store.ByteBuffersDirectory;
+import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.hnsw.HnswGraph;
 import org.bson.BsonDocument;
 import org.junit.After;
@@ -201,6 +204,29 @@ public class RankedVectorCursorTest {
 
     assertThat(expected).isNotEmpty();
     assertThat(this.reader.getRefCount()).isEqualTo(references);
+  }
+
+  @Test
+  public void poll_smallStringInFilter_admitsAndMatchesIndependentTermUnion() throws Exception {
+    var terms =
+        List.of(new BytesRef("1"), new BytesRef("2"), new BytesRef("1"), new BytesRef("absent"));
+    var filter =
+        new IndexOrDocValuesQuery(
+            new TermInSetQuery("group", terms),
+            SortedSetDocValuesField.newSlowSetQuery("group", terms));
+    // Includes matches from both vector-bearing leaves, a deleted match, missing vectors,
+    // and repeated terms. Charge-aware admission must still serve an ordinary small IN.
+    var union =
+        new BooleanQuery.Builder()
+            .add(new TermQuery(new Term("group", "1")), Occur.SHOULD)
+            .add(new TermQuery(new Term("group", "2")), Occur.SHOULD)
+            .build();
+    var expected = exhaustive(union);
+    try (var cursor =
+        RankedVectorCursor.open(this.searcher, "v", TARGET, filter, openEndedOptions("true"))) {
+      assertThat(expected).isNotEmpty();
+      assertThat(drain(cursor, 2, 3)).containsExactlyElementsIn(expected);
+    }
   }
 
   @Test

@@ -10,6 +10,8 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
+import com.xgen.mongot.cursor.batch.ConstantBatchSizeStrategy;
+import com.xgen.mongot.cursor.batch.QueryCursorOptions;
 import com.xgen.mongot.index.IndexMetricsUpdater;
 import com.xgen.mongot.index.MeteredVectorIndexReader;
 import com.xgen.mongot.index.ReaderClosedException;
@@ -17,7 +19,9 @@ import com.xgen.mongot.index.query.DeadlineExceededException;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.MaterializedVectorSearchQuery;
 import com.xgen.mongot.index.query.QueryExecutionContext;
+import com.xgen.mongot.index.query.QueryOptimizationFlags;
 import com.xgen.mongot.index.query.VectorSearchQuery;
+import com.xgen.mongot.index.query.VectorStreamResourceLimitException;
 import com.xgen.mongot.util.FieldPath;
 import com.xgen.mongot.util.bson.Vector;
 import com.xgen.mongot.util.concurrent.Executors;
@@ -456,6 +460,49 @@ public class MultiLuceneVectorIndexReaderTest {
           TEST_QUERY_DEFINITION, TEST_QUERY_DEFINITION.criteria().queryVector().get());
 
   private static final QueryExecutionContext EMPTY_CONTEXT = QueryExecutionContext.empty();
+
+  @Test
+  public void query_deepAdmissionFailsOnLaterPartition_closesEarlierProducers() throws Exception {
+    var first = mock(LuceneVectorIndexReader.class);
+    var second = mock(LuceneVectorIndexReader.class);
+    var third = mock(LuceneVectorIndexReader.class);
+    var unopened = mock(LuceneVectorIndexReader.class);
+    var readers =
+        new MultiLuceneVectorIndexReader(
+            List.of(first, second, third, unopened),
+            mock(IndexMetricsUpdater.QueryingMetricsUpdater.class),
+            Optional.empty());
+    var request =
+        VectorSearchQuery.fromBson(
+            org.bson.BsonDocument.parse("{index:'vec',path:'v',queryVector:[1.0],stream:true}"));
+    var query =
+        new MaterializedVectorSearchQuery(request, request.criteria().queryVector().orElseThrow());
+    var options = QueryCursorOptions.empty();
+    var batches = new ConstantBatchSizeStrategy(1);
+    var left = mock(LuceneSearchBatchProducer.class);
+    var right = mock(LuceneSearchBatchProducer.class);
+    var quota = new VectorStreamResourceLimitException("third partition exceeded quota");
+    Mockito.when(first.openStream(query, EMPTY_CONTEXT, options, batches, 0)).thenReturn(left);
+    Mockito.when(second.openStream(query, EMPTY_CONTEXT, options, batches, 1)).thenReturn(right);
+    Mockito.when(third.openStream(query, EMPTY_CONTEXT, options, batches, 2)).thenThrow(quota);
+    Mockito.doThrow(new IOException("first producer failed during close")).when(left).close();
+
+    var failure =
+        Assert.assertThrows(
+            VectorStreamResourceLimitException.class,
+            () ->
+                readers.query(
+                    query,
+                    EMPTY_CONTEXT,
+                    options,
+                    batches,
+                    QueryOptimizationFlags.DEFAULT_OPTIONS));
+
+    Assert.assertSame(quota, failure);
+    verify(left).close();
+    verify(right).close();
+    Mockito.verifyNoInteractions(unopened);
+  }
 
   @Test
   public void testGetNumEmbeddedRootDocuments_sumsAcrossPartitions() throws Exception {
