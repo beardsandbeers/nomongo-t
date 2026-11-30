@@ -7,11 +7,13 @@ import com.google.errorprone.annotations.Var;
 import com.xgen.mongot.index.query.VectorSearchQuery;
 import com.xgen.mongot.index.query.operators.ApproximateVectorSearchCriteria;
 import com.xgen.mongot.index.query.operators.StreamingOptions;
+import java.io.IOException;
 import java.lang.ref.Reference;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 import org.apache.lucene.document.Document;
@@ -24,19 +26,45 @@ import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.MultiReader;
+import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.search.IndexOrDocValuesQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.TermInSetQuery;
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.util.BytesRef;
 import org.bson.BsonDocument;
-import org.junit.Rule;
+import org.junit.AfterClass;
+import org.junit.BeforeClass;
+import org.junit.ClassRule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
 
 public class RankedVectorCursorResourceTest {
   private static final float[] TARGET = {1, 0};
-  @Rule public final TemporaryFolder temp = new TemporaryFolder();
+  @ClassRule public static final TemporaryFolder temp = new TemporaryFolder();
+  private static final int FANOUT_LEAF_SIZE = 8192;
+  private static final ByteBuffersDirectory fanoutDirectory = new ByteBuffersDirectory();
+  private static DirectoryReader beforeMerge;
+  private static DirectoryReader afterMerge;
+
+  @BeforeClass
+  public static void buildFanoutReaders() throws Exception {
+    try (var writer = new IndexWriter(fanoutDirectory, new IndexWriterConfig())) {
+      addVectors(writer, FANOUT_LEAF_SIZE, new BytesRef("label-0"));
+      writer.commit();
+      addVectors(writer, FANOUT_LEAF_SIZE, new BytesRef("label-0"));
+      beforeMerge = DirectoryReader.open(writer);
+      writer.forceMerge(1);
+      afterMerge = DirectoryReader.open(writer);
+    }
+  }
+
+  @AfterClass
+  public static void closeFanoutReaders() throws IOException {
+    org.apache.lucene.util.IOUtils.close(beforeMerge, afterMerge, fanoutDirectory);
+  }
 
   private static StreamingOptions options(String stream) throws Exception {
     var query =
@@ -46,14 +74,23 @@ public class RankedVectorCursorResourceTest {
   }
 
   private static void indexVectors(ByteBuffersDirectory directory, int count) throws Exception {
+    indexVectors(directory, count, new BytesRef("label-0"));
+  }
+
+  private static void indexVectors(ByteBuffersDirectory directory, int count, BytesRef brand)
+      throws Exception {
     try (var writer = new IndexWriter(directory, new IndexWriterConfig())) {
-      for (int i = 0; i < count; i++) {
-        var doc = new Document();
-        doc.add(new KnnFloatVectorField("v", new float[] {i, 0}));
-        doc.add(new StringField("brand", "label-0", Field.Store.NO));
-        writer.addDocument(doc);
-      }
+      addVectors(writer, count, brand);
       writer.forceMerge(1);
+    }
+  }
+
+  private static void addVectors(IndexWriter writer, int count, BytesRef brand) throws IOException {
+    for (int i = 0; i < count; i++) {
+      var doc = new Document();
+      doc.add(new KnnFloatVectorField("v", new float[] {i, 0}));
+      doc.add(new StringField("brand", brand, Field.Store.NO));
+      writer.addDocument(doc);
     }
   }
 
@@ -94,25 +131,72 @@ public class RankedVectorCursorResourceTest {
 
   @Test
   public void open_oneDiscoveryAcrossManyLeaves_admitsAndReturnsOneHit() throws Exception {
+    assertThat(assertFirstPageAcrossManyLeaves("{maxCachedNodes:1}", true)).isEqualTo(1);
+  }
+
+  @Test
+  public void open_defaultAcrossManyLeavesWithScratch_returnsFirstPage() throws Exception {
+    assertFirstPageAcrossManyLeaves("true", true);
+  }
+
+  @Test
+  public void open_defaultAcrossManyLeavesWithoutScratch_returnsFirstPage() throws Exception {
+    assertFirstPageAcrossManyLeaves("true", false);
+  }
+
+  @Test
+  public void open_oneStartupDiscoveryAcrossManyLeavesWithScratch_returnsFirstPage()
+      throws Exception {
+    assertFirstPageAcrossManyLeaves("{initialScoreBudget:1}", true);
+  }
+
+  @Test
+  public void open_oneStartupDiscoveryAcrossManyLeavesWithoutScratch_returnsFirstPage()
+      throws Exception {
+    assertFirstPageAcrossManyLeaves("{initialScoreBudget:1}", false);
+  }
+
+  private static int assertFirstPageAcrossManyLeaves(String stream, boolean scratch)
+      throws Exception {
     String key = "mongot.vectorStream.scratchPath";
-    String previousPath =
-        System.setProperty(key, this.temp.getRoot().toPath().resolve("scratch").toString());
-    try (var dir = new ByteBuffersDirectory()) {
-      indexVectors(dir, 8192);
-      try (var leaf = DirectoryReader.open(dir)) {
-        var children = new IndexReader[200];
-        Arrays.fill(children, leaf);
-        try (var reader = new MultiReader(children, false);
-            var cursor =
-                RankedVectorCursor.open(
-                    new IndexSearcher(reader), "v", TARGET, null, options("{maxCachedNodes:1}"))) {
-          assertThat(cursor.poll(1, 1).hits()).hasSize(1);
-          assertThat(cursor.cachedNodes()).isEqualTo(1);
-        }
-      }
+    String previousPath = System.getProperty(key);
+    // Merging changes only the segment layout. Repeat each snapshot to exercise per-leaf
+    // allocations at production queue sizes with the same 1,638,400 logical vectors.
+    try (var compact = repeatReader(afterMerge, 100);
+        var fragmented = repeatReader(beforeMerge, 100)) {
+      restoreProperty(key, scratch ? temp.getRoot().toPath().resolve("scratch").toString() : null);
+      assertThat(compact.maxDoc()).isEqualTo(fragmented.maxDoc());
+      assertThat(compact.leaves()).hasSize(100);
+      assertThat(fragmented.leaves()).hasSize(200);
+      var query = new StreamingKnnQuery.Floats("v", TARGET, 1, null, options(stream));
+      assertFirstHit(compact, query);
+      return assertFirstHit(fragmented, query);
     } finally {
       restoreProperty(key, previousPath);
     }
+  }
+
+  private static int assertFirstHit(IndexReader reader, StreamingKnnQuery.Floats query)
+      throws IOException {
+    try (var cursor = query.openOnPinnedReader(new IndexSearcher(reader))) {
+      var hits = cursor.poll(1, 1).hits();
+
+      assertThat(hits).hasSize(1);
+      var hit = hits.getFirst();
+      assertThat(hit.doc()).isAtLeast(0);
+      assertThat(hit.doc()).isLessThan(reader.maxDoc());
+      assertThat(hit.score())
+          .isEqualTo(
+              VectorSimilarityFunction.EUCLIDEAN.compare(
+                  TARGET, new float[] {hit.doc() % FANOUT_LEAF_SIZE, 0}));
+      return cursor.cachedNodes();
+    }
+  }
+
+  private static MultiReader repeatReader(IndexReader reader, int count) throws IOException {
+    var children = new IndexReader[count];
+    Arrays.fill(children, reader);
+    return new MultiReader(children, false);
   }
 
   private static void restoreProperty(String key, String value) {
@@ -127,15 +211,14 @@ public class RankedVectorCursorResourceTest {
   public void open_concurrentLargeInFilters_reservationsCoverRetainedHeap() throws Exception {
     // Separate heap, serial full GC, and a shared prebuilt query isolate retained cursor state
     // from unrelated tests and from transient BSON parsing / term construction.
-    Path output = this.temp.newFile().toPath();
+    Path output = temp.newFile().toPath();
     var process =
         new ProcessBuilder(
                 Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "--enable-preview",
                 "-Xmx512m",
                 "-XX:+UseSerialGC",
-                "-Dmongot.vectorStream.scratchPath="
-                    + this.temp.getRoot().toPath().resolve("scratch"),
+                "-Dmongot.vectorStream.scratchPath=" + temp.getRoot().toPath().resolve("scratch"),
                 "-cp",
                 System.getProperty("java.class.path"),
                 org.junit.runner.JUnitCore.class.getName(),
@@ -152,33 +235,59 @@ public class RankedVectorCursorResourceTest {
     }
   }
 
+  @RunWith(Parameterized.class)
   public static final class FilterHeapProbe {
+    @Parameterized.Parameters(
+        name = "{0} terms, {1} three-byte prefix characters, {2} leaves, {3} cursors")
+    public static List<Object[]> shapes() {
+      return List.of(
+          new Object[] {100_000, 0, 2, 6},
+          new Object[] {16, 0, 16, 8},
+          new Object[] {15, 7200, 16, 8},
+          new Object[] {16, 7200, 16, 8},
+          new Object[] {17, 7200, 16, 8});
+    }
+
+    @Parameterized.Parameter(0)
+    public int termCount;
+
+    @Parameterized.Parameter(1)
+    public int prefixLength;
+
+    @Parameterized.Parameter(2)
+    public int leaves;
+
+    @Parameterized.Parameter(3)
+    public int cursorCount;
+
     @Test
-    public void open_largeSharedPredicate_keepsAdmittedStateWithinReservations() throws Exception {
+    public void open_sharedPredicate_keepsAdmittedStateWithinReservations() throws Exception {
+      String prefix = "漢".repeat(this.prefixLength) + "label-";
+      var terms =
+          IntStream.range(0, this.termCount).mapToObj(i -> new BytesRef(prefix + i)).toList();
       try (var dir = new ByteBuffersDirectory()) {
-        indexVectors(dir, 32);
+        indexVectors(dir, 32, terms.getFirst());
         try (var leaf = DirectoryReader.open(dir);
-            var reader = new MultiReader(new IndexReader[] {leaf, leaf}, false)) {
-          checkHeap(new IndexSearcher(reader));
+            var reader = repeatReader(leaf, this.leaves)) {
+          checkHeap(new IndexSearcher(reader), terms);
         }
       }
     }
 
-    private static void checkHeap(IndexSearcher searcher) throws Exception {
-      var terms = IntStream.range(0, 100_000).mapToObj(i -> new BytesRef("label-" + i)).toList();
+    private void checkHeap(IndexSearcher searcher, List<BytesRef> terms) throws Exception {
       var filter =
           new IndexOrDocValuesQuery(
               new TermInSetQuery("brand", terms),
               SortedSetDocValuesField.newSlowSetQuery("brand", terms));
       var config = options("{initialScoreBudget:1,lookaheadHits:1}");
-      try (var warm = RankedVectorCursor.open(searcher, "v", TARGET, null, config)) {
+      try (var warm = RankedVectorCursor.open(searcher, "v", TARGET, filter, config)) {
         assertThat(warm.poll(1, 4).hits()).hasSize(1);
       }
       var cursors = new ArrayList<RankedVectorCursor>();
       long before = usedHeapAfterCollection();
       @Var long reserved = 0;
       try {
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < this.cursorCount; i++) {
           var cursor = RankedVectorCursor.open(searcher, "v", TARGET, filter, config);
           cursors.add(cursor);
           assertThat(cursor.poll(1, 4).hits()).hasSize(1);
@@ -186,9 +295,15 @@ public class RankedVectorCursorResourceTest {
         }
         long retained = usedHeapAfterCollection() - before;
         assertThat(reserved).isAtMost(256L << 20);
-        // Allow class initialization / VM noise. The reproduced gap was hundreds of MiB.
+        // Allow a fixed margin for VM noise, independent of terms, leaves and cursors.
         assertWithMessage(
-                "live cursors=%s, reserved=%s, retained=%s", cursors.size(), reserved, retained)
+                "terms=%s, first term bytes=%s, leaves=%s, cursors=%s, reserved=%s, retained=%s",
+                terms.size(),
+                terms.getFirst().length,
+                this.leaves,
+                cursors.size(),
+                reserved,
+                retained)
             .that(retained)
             .isAtMost(reserved + (8L << 20));
       } finally {

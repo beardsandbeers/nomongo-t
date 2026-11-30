@@ -48,6 +48,7 @@ import com.xgen.mongot.standalone.grpc.IndexUpdateMode;
 import com.xgen.mongot.standalone.grpc.KillCursorRequest;
 import com.xgen.mongot.standalone.grpc.ListIndexesRequest;
 import com.xgen.mongot.standalone.grpc.QueryRequest;
+import com.xgen.mongot.standalone.grpc.QueryResponse;
 import com.xgen.mongot.standalone.grpc.QueryServiceGrpc;
 import com.xgen.mongot.standalone.grpc.SearchMetaRequest;
 import com.xgen.mongot.standalone.grpc.StatsCollectionState;
@@ -74,6 +75,7 @@ import java.util.Optional;
 import java.util.TreeMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -6313,77 +6315,136 @@ public class StandaloneGrpcServerTest {
     assertActiveStop(CursorStop.CANCEL_GET_MORE_RPC);
   }
 
+  @Test
+  public void killCursor_getMoreHoldsLastAdmissionSlot_stopsPageAndReleasesScratch()
+      throws Exception {
+    assertActiveStop(CursorStop.KILL_RPC, 1, 1);
+  }
+
+  @Test
+  public void killCursor_allEightWorkersPagingWithAdmissionAvailable_stopsOnlyTarget()
+      throws Exception {
+    assertActiveStop(CursorStop.KILL_RPC, 9, 8);
+  }
+
+  @Test
+  public void getMore_cancelOneOfEightActivePages_otherCursorsContinue() throws Exception {
+    assertActiveStop(CursorStop.CANCEL_GET_MORE_RPC, 9, 8);
+  }
+
+  @Test
+  public void getMore_cancelledRpcHoldingLastAdmissionSlot_releasesCursorAndScratch()
+      throws Exception {
+    assertActiveStop(CursorStop.CANCEL_GET_MORE_RPC, 1, 1);
+  }
+
+  @Test
+  public void killIndexCursors_activeSpillingGetMore_stopsBeforePageCompletes() throws Exception {
+    assertActiveStop(CursorStop.NATIVE_INDEX_KILL);
+  }
+
+  @Test
+  public void getMore_generationRetiredWhileSpilling_reportsMissingCursor() throws Exception {
+    assertActiveStop(CursorStop.GENERATION_RETIRED);
+  }
+
+  @Test
+  public void getMore_readLeaseInvalidatedWhileSpilling_reportsMissingCursor() throws Exception {
+    assertActiveStop(CursorStop.READ_LEASE_INVALIDATED);
+  }
+
   private enum CursorStop {
-    KILL_RPC,
-    NATIVE_KILL,
-    CANCEL_GET_MORE_RPC
+    KILL_RPC(Status.Code.CANCELLED),
+    NATIVE_KILL(Status.Code.NOT_FOUND),
+    CANCEL_GET_MORE_RPC(Status.Code.CANCELLED),
+    NATIVE_INDEX_KILL(Status.Code.NOT_FOUND),
+    GENERATION_RETIRED(Status.Code.NOT_FOUND),
+    READ_LEASE_INVALIDATED(Status.Code.NOT_FOUND);
+
+    final Status.Code expectedStatus;
+
+    CursorStop(Status.Code expectedStatus) {
+      this.expectedStatus = expectedStatus;
+    }
   }
 
   private void assertActiveStop(CursorStop stop) throws Exception {
+    assertActiveStop(stop, StandaloneConfig.development(data(), 0), 1);
+  }
+
+  private void assertActiveStop(CursorStop stop, int maxInFlightRequests, int activePages)
+      throws Exception {
+    var base = StandaloneConfig.development(data(), 0);
+    assertActiveStop(
+        stop,
+        new StandaloneConfig(
+            base.dataPath(),
+            base.address(),
+            base.documentLimits(),
+            maxInFlightRequests,
+            base.maxInFlightBytes(),
+            base.minFreeDiskBytes(),
+            base.commitInterval(),
+            base.refreshInterval(),
+            base.maxRpcDuration(),
+            base.tls(),
+            base.principals()),
+        activePages);
+  }
+
+  private void assertActiveStop(CursorStop stop, StandaloneConfig config, int activePages)
+      throws Exception {
     Similarity.load();
     Path root = streamScratch.getRoot().toPath().resolve("vector-spill");
     String pathKey = "mongot.vectorStream.scratchPath";
     String capacityKey = "mongot.vectorStream.queueEntries";
     String previousPath = System.setProperty(pathKey, root.toString());
     String previousCapacity = System.setProperty(capacityKey, "16");
-    try (var f = new Fixture(data());
-        var clients = Executors.newFixedThreadPool(2);
+    try (var f = new Fixture(config);
+        var clients = Executors.newFixedThreadPool(activePages + 1);
         var rpc = Context.current().withCancellation()) {
       String id =
           f.create(
               "kill-active",
               "{mappings:{dynamic:false,fields:{"
                   + "v:{type:'vector',numDimensions:2,similarity:'euclidean'}}}}");
+      f.awaitRpcDelivery();
       upsertStreamVectors(f, id, 512);
+      f.awaitRpcDelivery();
       var slow = new AtomicBoolean();
-      var entered = new CountDownLatch(1);
+      var entered = new CountDownLatch(activePages);
       var release = new CountDownLatch(1);
-      // Keep the real worker inside getMore, returning regularly from its reader callback
-      // so an interrupt, cursor-close flag, or transport cancellation can all be observed.
-      captureSnapshot(
-          f,
-          id,
-          (actual, observed) ->
-              Mockito.doAnswer(
-                      call -> {
-                        Runnable check = call.getArgument(0);
-                        actual.setCancellationCheck(
-                            () -> {
-                              if (slow.get()) {
-                                entered.countDown();
-                                try {
-                                  release.await(50, TimeUnit.MILLISECONDS);
-                                } catch (InterruptedException interrupted) {
-                                  Thread.currentThread().interrupt();
-                                }
-                              }
-                              check.run();
-                            });
-                        return null;
-                      })
-                  .when(observed)
-                  .setCancellationCheck(ArgumentMatchers.any()));
-      long cursorId =
-          f.queries
-              .search(
-                  QueryRequest.newBuilder()
-                      .setIndexId(id)
-                      .setBatchSize(1)
-                      .setQueryBson(
-                          bson(
-                              "{vectorSearch:{path:'v',queryVector:[1,0],"
-                                  + "stream:{initialScoreBudget:128,lookaheadHits:2,refillEvery:1}}}"))
-                      .build())
-              .getCursorId();
+      slowStreamPages(f, id, slow, entered, release);
+      var search =
+          QueryRequest.newBuilder()
+              .setIndexId(id)
+              .setBatchSize(1)
+              .setQueryBson(
+                  bson(
+                      "{vectorSearch:{path:'v',queryVector:[1,0],"
+                          + "stream:{initialScoreBudget:128,lookaheadHits:2,refillEvery:1}}}"))
+              .build();
+      var firstPage = f.queries.search(search);
+      long cursorId = firstPage.getCursorId();
+      f.awaitRpcDelivery();
       assertThat(cursorId).isNotEqualTo(0);
       try (var paths = Files.walk(root)) {
         assertThat(paths.anyMatch(path -> path.toString().endsWith(".bin"))).isTrue();
       }
       var more = GetMoreRequest.newBuilder().setCursorId(cursorId).setBatchSize(400).build();
+      var peerCursors = new ArrayList<Long>();
+      for (int i = 1; i < activePages; i++) {
+        peerCursors.add(f.queries.search(search).getCursorId());
+      }
+      var peerPages = new ArrayList<Future<QueryResponse>>();
       slow.set(true);
       try {
         var page = clients.submit(() -> rpc.call(() -> f.queries.getMore(more)));
-        assertWithMessage("getMore reached the pinned reader")
+        for (long peer : peerCursors) {
+          peerPages.add(
+              clients.submit(() -> f.queries.getMore(more.toBuilder().setCursorId(peer).build())));
+        }
+        assertWithMessage("all %s getMore requests reached their pinned readers", activePages)
             .that(entered.await(5, TimeUnit.SECONDS))
             .isTrue();
         var killed =
@@ -6391,6 +6452,18 @@ public class StandaloneGrpcServerTest {
                 () -> {
                   switch (stop) {
                     case NATIVE_KILL -> f.runtime.cursors().killCursor(cursorId);
+                    case NATIVE_INDEX_KILL ->
+                        f.runtime
+                            .cursors()
+                            .killIndexCursors(
+                                f.runtime
+                                    .liveIndexes()
+                                    .getIndexById(new org.bson.types.ObjectId(id))
+                                    .orElseThrow()
+                                    .getGenerationId());
+                    case GENERATION_RETIRED ->
+                        f.server.generationRetired(firstPage.getGenerationId());
+                    case READ_LEASE_INVALIDATED -> f.runtime.reads().invalidate(id);
                     case KILL_RPC ->
                         f.queries.killCursor(
                             KillCursorRequest.newBuilder().setCursorId(cursorId).build());
@@ -6398,16 +6471,33 @@ public class StandaloneGrpcServerTest {
                   }
                 });
 
+        try {
+          killed.get(5, TimeUnit.SECONDS);
+        } catch (java.util.concurrent.TimeoutException timeout) {
+          throw new AssertionError(
+              stop
+                  + " did not complete with "
+                  + activePages
+                  + " active getMore requests and "
+                  + config.maxInFlightRequests()
+                  + " admission slots",
+              timeout);
+        }
         var aborted =
             assertThrows(
                 java.util.concurrent.ExecutionException.class, () -> page.get(5, TimeUnit.SECONDS));
         assertThat(aborted.getCause()).isInstanceOf(StatusRuntimeException.class);
         assertThat(((StatusRuntimeException) aborted.getCause()).getStatus().getCode())
-            .isEqualTo(
-                stop == CursorStop.NATIVE_KILL ? Status.Code.NOT_FOUND : Status.Code.CANCELLED);
-        killed.get(5, TimeUnit.SECONDS);
+            .isEqualTo(stop.expectedStatus);
       } finally {
         release.countDown();
+      }
+      for (int i = 0; i < peerCursors.size(); i++) {
+        var next = peerPages.get(i).get(5, TimeUnit.SECONDS);
+        assertThat(next.getCursorId()).isEqualTo(peerCursors.get(i));
+        assertThat(hitIds(new RawBsonDocument(next.getBatchBson().toByteArray()))).isNotEmpty();
+        f.queries.killCursor(
+            KillCursorRequest.newBuilder().setCursorId(next.getCursorId()).build());
       }
       // Client-side RPC cancellation can be acknowledged before the server finishes unlinking.
       long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
@@ -6415,6 +6505,12 @@ public class StandaloneGrpcServerTest {
         Thread.sleep(10);
       }
       assertThat(f.hasOpenCursors(id)).isFalse();
+      f.awaitRpcDelivery();
+      assertThat(
+              assertThrows(StatusRuntimeException.class, () -> f.queries.getMore(more))
+                  .getStatus()
+                  .getCode())
+          .isEqualTo(Status.Code.NOT_FOUND);
       try (var files = Files.list(root)) {
         assertThat(files.map(path -> path.getFileName().toString()).toList())
             .containsExactly("owner.lock");
@@ -6423,6 +6519,40 @@ public class StandaloneGrpcServerTest {
       restoreSystemProperty(pathKey, previousPath);
       restoreSystemProperty(capacityKey, previousCapacity);
     }
+  }
+
+  private static void slowStreamPages(
+      Fixture f, String id, AtomicBoolean slow, CountDownLatch entered, CountDownLatch release)
+      throws Exception {
+    captureSnapshot(
+        f,
+        id,
+        (actual, observed) -> {
+          var firstCheck = new AtomicBoolean(true);
+          Mockito.doAnswer(
+                  call -> {
+                    Runnable check = call.getArgument(0);
+                    actual.setCancellationCheck(
+                        () -> {
+                          if (slow.get()) {
+                            if (firstCheck.getAndSet(false)) {
+                              entered.countDown();
+                            }
+                            // Yield to the real reader periodically so it can observe each
+                            // cancellation path.
+                            try {
+                              release.await(50, TimeUnit.MILLISECONDS);
+                            } catch (InterruptedException interrupted) {
+                              Thread.currentThread().interrupt();
+                            }
+                          }
+                          check.run();
+                        });
+                    return null;
+                  })
+              .when(observed)
+              .setCancellationCheck(ArgumentMatchers.any());
+        });
   }
 
   @Test

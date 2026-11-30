@@ -24,6 +24,7 @@ import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.index.query.QueryOptimizationFlags;
 import com.xgen.mongot.index.status.IndexStatus;
 import com.xgen.mongot.util.FutureUtils;
+import com.xgen.mongot.util.QueryCancellation;
 import com.xgen.mongot.util.concurrent.OneShotSingleThreadExecutor;
 import com.xgen.testing.mongot.cursor.batch.BatchCursorOptionsBuilder;
 import com.xgen.testing.mongot.mock.index.BatchProducer;
@@ -384,6 +385,74 @@ public class IndexCursorManagerImplTest {
     // idleCursor was not used since idleTime, so it is idle
     assertCursorDoesNotExist(cursorId);
     Assert.assertEquals(List.of(cursorId), killed);
+  }
+
+  @Test
+  public void killIdleCursorsSince_getMoreSpansCutoff_reapsOnlyIdleSibling() throws Exception {
+    assertSweepReapsOnlyIdleSibling(true);
+  }
+
+  @Test
+  public void killIdleCursorsSince_getMoreStartsAfterCutoff_reapsOnlyIdleSibling()
+      throws Exception {
+    assertSweepReapsOnlyIdleSibling(false);
+  }
+
+  private void assertSweepReapsOnlyIdleSibling(boolean pageSpansCutoff) throws Exception {
+    var idle = createCursor();
+    var beforePage = Instant.now();
+    var result = BatchProducer.mockSearchResultBatchProducer();
+    var reader = mockIndexReader();
+    when(this.index.getReader()).thenReturn(reader);
+    when(reader.query(any(), any(), any(), any())).thenReturn(result);
+    var active = createCursor();
+    var entered = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    doAnswer(
+            call -> {
+              entered.countDown();
+              while (!release.await(20, TimeUnit.MILLISECONDS)) {
+                QueryCancellation.check();
+              }
+              return call.callRealMethod();
+            })
+        .when(result.searchBatchProducer)
+        .execute(any(), any());
+
+    try (var workers = Executors.newFixedThreadPool(2)) {
+      try {
+        var page =
+            workers.submit(
+                () ->
+                    this.manager.getNextBatch(
+                        active,
+                        CursorConfig.DEFAULT_BSON_SIZE_SOFT_LIMIT,
+                        BatchCursorOptionsBuilder.empty()));
+        Truth.assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        var since = pageSpansCutoff ? Instant.now() : beforePage;
+        var sweep = workers.submit(() -> this.manager.killIdleCursorsSince(since));
+        var killed = sweep.get(5, TimeUnit.SECONDS);
+        release.countDown();
+
+        Truth.assertThat(killed).containsExactly(idle);
+        Truth.assertThat(page.get(5, TimeUnit.SECONDS).batch.asArray())
+            .hasSize(BatchProducer.MOCK_BATCH_SIZE);
+        assertCursorDoesNotExist(idle);
+        Truth.assertThat(
+                this.manager
+                    .getNextBatch(
+                        active,
+                        CursorConfig.DEFAULT_BSON_SIZE_SOFT_LIMIT,
+                        BatchCursorOptionsBuilder.empty())
+                    .batch
+                    .asArray())
+            .hasSize(BatchProducer.MOCK_BATCH_SIZE);
+      } finally {
+        release.countDown();
+      }
+    } finally {
+      this.manager.killAll();
+    }
   }
 
   @Test

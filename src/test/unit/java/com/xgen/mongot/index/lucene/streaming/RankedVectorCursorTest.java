@@ -1,6 +1,7 @@
 package com.xgen.mongot.index.lucene.streaming;
 
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.truth.Truth.assertWithMessage;
 import static org.junit.Assert.assertThrows;
 
 import com.xgen.mongot.featureflag.FeatureFlags;
@@ -226,6 +227,37 @@ public class RankedVectorCursorTest {
         RankedVectorCursor.open(this.searcher, "v", TARGET, filter, openEndedOptions("true"))) {
       assertThat(expected).isNotEmpty();
       assertThat(drain(cursor, 2, 3)).containsExactlyElementsIn(expected);
+    }
+  }
+
+  @Test
+  public void poll_equivalentInFiltersAcrossTermCutoff_preserveIdsAndScores() throws Exception {
+    var union =
+        new BooleanQuery.Builder()
+            .add(new TermQuery(new Term("group", "1")), Occur.SHOULD)
+            .add(new TermQuery(new Term("group", "2")), Occur.SHOULD)
+            .build();
+    var expected = exhaustive(union);
+    assertThat(expected).isNotEmpty();
+
+    // Padding with absent terms changes the execution path without changing the answer.
+    // The duplicate exercises the distinction between supplied terms and unique terms.
+    for (int uniqueCount : List.of(15, 16, 17)) {
+      var terms = new ArrayList<>(List.of(new BytesRef("2"), new BytesRef("1"), new BytesRef("2")));
+      for (int i = 2; i < uniqueCount; i++) {
+        terms.add(new BytesRef("absent-" + i));
+      }
+      var filter =
+          new IndexOrDocValuesQuery(
+              new TermInSetQuery("group", terms),
+              SortedSetDocValuesField.newSlowSetQuery("group", terms));
+      try (var cursor =
+          RankedVectorCursor.open(this.searcher, "v", TARGET, filter, openEndedOptions("true"))) {
+        assertWithMessage("%s distinct terms", uniqueCount)
+            .that(drain(cursor, 1, 3))
+            .containsExactlyElementsIn(expected);
+        assertThat(cursor.poll(1, 1).exhausted()).isTrue();
+      }
     }
   }
 
