@@ -209,9 +209,18 @@ interface CandidateFilter {
       throws IOException {
     record Clause(BooleanClause.Occur occur, CandidateFilter filter) {}
 
-    List<Clause> clauses = new ArrayList<>();
+    // Each child retains a clause, a membership predicate and potentially a leaf-local weight.
+    // Charge before constructing them; nested Boolean queries charge their own children.
+    if (memory != null) {
+      memory.reserve(512L * q.clauses().size());
+    }
+    List<Clause> clauses = new ArrayList<>(q.clauses().size());
     @Var boolean required = false;
+    var timeout = searcher.getTimeout();
     for (var c : q) {
+      if ((clauses.size() & 255) == 0 && timeout != null && timeout.shouldExit()) {
+        throw new DeadlineExceededException();
+      }
       clauses.add(new Clause(c.occur(), compile(searcher, leaf, c.query(), memory)));
       required |= c.isRequired();
     }

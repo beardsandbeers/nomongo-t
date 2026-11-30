@@ -87,13 +87,9 @@ final class RpcDispatcher implements AutoCloseable {
     return this.work.inFlight() + this.cursorKills.inFlight();
   }
 
-  <T> void killCursor(long size, StreamObserver<T> observer, Supplier<T> action) {
-    async(
-        this.cursorKills,
-        size,
-        observer,
-        () -> CompletableFuture.completedFuture(action.get()),
-        unused -> {});
+  <T> void killCursor(
+      long size, StreamObserver<T> observer, Supplier<CompletableFuture<T>> action) {
+    async(this.cursorKills, size, observer, action, unused -> {});
   }
 
   <T> void unary(long size, StreamObserver<T> observer, Supplier<T> action) {

@@ -2,12 +2,12 @@ package com.xgen.mongot.cursor;
 
 import static com.xgen.mongot.util.Check.checkState;
 
+import com.google.common.util.concurrent.Striped;
 import com.xgen.mongot.catalog.IndexCatalog;
 import com.xgen.mongot.catalog.InitializedIndexCatalog;
 import com.xgen.mongot.cursor.batch.BatchCursorOptions;
 import com.xgen.mongot.cursor.batch.QueryCursorOptions;
 import com.xgen.mongot.index.IndexUnavailableException;
-import com.xgen.mongot.index.InitializedIndex;
 import com.xgen.mongot.index.ReaderClosedException;
 import com.xgen.mongot.index.lucene.explain.tracing.ExplainQueryState;
 import com.xgen.mongot.index.query.InvalidQueryException;
@@ -29,13 +29,17 @@ import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -58,6 +62,11 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
   private final ConcurrentHashMap<GenerationId, IndexCursorManager> indexManagers;
 
   private final ConcurrentHashMap<Long, IndexCursorManager> cursorToIndex;
+  // Opens on a generation can run concurrently. Retirement waits for their IDs to be published
+  // without taking the process-wide write lock or blocking pages on unrelated indexes.
+  private final Striped<ReadWriteLock> registrations = Striped.lazyWeakReadWriteLock(1024);
+  // A detached manager remains owned by shutdown until its in-flight producers have closed.
+  private final Set<IndexCursorManager> retiring = ConcurrentHashMap.newKeySet();
 
   private java.util.function.Predicate<org.bson.types.ObjectId> namespaceAccess = id -> true;
 
@@ -157,36 +166,26 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
           IndexUnavailableException,
           InterruptedException,
           ReaderClosedException {
-    // Lock the MongotCursorManagerImpl from dropping index cursors while we construct ours.
-    // This relies on higher level owners of the MongotCursorManagerImpl removing indexes from
-    // the shared IndexCatalog prior to calling MongotCursorManager::killIndexCursors.
-    try (var ignored = LockGuard.with(this.sharedLock)) {
+    try (var ignored = LockGuard.with(this.sharedLock);
+        var registration = new RegistrationLock()) {
       ensureOpen("newCursor");
-
-      // Validate the input and return the proper cursor (either an actual cursor over the index, or
-      // an empty cursor if the index doesn't exist), or throw a validation exception if
-      // appropriate.
-      IndexCursorManager indexManager =
-          provideIndexManager(
+      var manager =
+          resolveIndexManager(
+              registration,
               databaseName,
               collectionName,
               collectionUuid,
               viewName,
               cursorQuery.getQuery(),
               searchEnvoyMetadata);
-
-      // if another thread is in killIndexCursors right now, the index should not be available, and
-      // so we would throw or use an empty cursor.
-      SearchCursorInfo cursorInfo =
-          indexManager.createCursor(
+      var cursor =
+          manager.createCursor(
               NamespaceBuilder.build(databaseName, collectionName, viewName),
               cursorQuery,
               queryCursorOptions,
               queryOptimizationFlags);
-
-      this.cursorToIndex.put(cursorInfo.cursorId, indexManager);
-
-      return cursorInfo;
+      this.cursorToIndex.put(cursor.cursorId, manager);
+      return cursor;
     }
   }
 
@@ -201,7 +200,8 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
           IndexUnavailableException,
           InterruptedException,
           ReaderClosedException {
-    try (var ignored = LockGuard.with(this.sharedLock)) {
+    try (var ignored = LockGuard.with(this.sharedLock);
+        var registration = LockGuard.with(this.registrations.get(generationId).readLock())) {
       ensureOpen("newCursor");
       var generation =
           this.indexCatalog
@@ -260,33 +260,28 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
       QueryOptimizationFlags queryOptimizationFlags,
       Optional<SearchEnvoyMetadata> searchEnvoyMetadata)
       throws IOException, InvalidQueryException, IndexUnavailableException, InterruptedException {
-    // Lock the MongotCursorManagerImpl from dropping index cursors while we construct ours.
-    // This relies on higher level owners of the MongotCursorManagerImpl removing indexes from
-    // the shared IndexCatalog prior to calling MongotCursorManager::killIndexCursors.
-    try (var ignored = LockGuard.with(this.sharedLock)) {
+    try (var ignored = LockGuard.with(this.sharedLock);
+        var registration = new RegistrationLock()) {
       ensureOpen("newCursor");
-
-      // Validate the input and return the proper cursors (either actual cursors over the index, or
-      // empty cursor if the index doesn't exist), or throw a validation exception if
-      // appropriate.
-      IndexCursorManager indexManager =
-          provideIndexManager(
-              databaseName, collectionName, collectionUuid, viewName, query, searchEnvoyMetadata);
-
-      // if another thread is in killIndexCursors right now, the index should not be available, and
-      // so we would throw or use an empty cursor.
-      IntermediateSearchCursorInfo cursorInfo =
-          indexManager.createIntermediateCursors(
+      var manager =
+          resolveIndexManager(
+              registration,
+              databaseName,
+              collectionName,
+              collectionUuid,
+              viewName,
+              query,
+              searchEnvoyMetadata);
+      var cursors =
+          manager.createIntermediateCursors(
               NamespaceBuilder.build(databaseName, collectionName, viewName),
               query,
               intermediateVersion,
               queryCursorOptions,
               queryOptimizationFlags);
-
-      this.cursorToIndex.put(cursorInfo.searchCursorId, indexManager);
-      this.cursorToIndex.put(cursorInfo.metaCursorId, indexManager);
-
-      return cursorInfo;
+      this.cursorToIndex.put(cursors.searchCursorId, manager);
+      this.cursorToIndex.put(cursors.metaCursorId, manager);
+      return cursors;
     }
   }
 
@@ -294,35 +289,32 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
   public MongotCursorResultInfo getNextBatch(
       long cursorId, Bytes resultsSizeLimit, BatchCursorOptions queryCursorOptions)
       throws MongotCursorNotFoundException, IOException {
-    try (var ignored = LockGuard.with(this.sharedLock)) {
-      ensureOpen("getNextBatch");
-
-      IndexCursorManager indexManager =
-          getIndexManager(cursorId).orElseThrow(() -> new MongotCursorNotFoundException(cursorId));
-      // It's possible that after retrieving the cursor, but before getting the next batch,
-      // doKillCursor was called on the cursor. If this happens, cursor::getNextBatch will throw a
-      // MongotCursorClosedException. From the point of view of the cursor manager, this is
-      // equivalent to the cursor no longer existing, so catch it and rethrow it as a
-      // MongotCursorNotFoundException.
-      // Note that this relies on the fact that MongotCursor::getNextBatch and
-      // MongotCursor::close are both synchronized.
-      MongotCursorResultInfo batch;
-      try {
-        batch = indexManager.getNextBatch(cursorId, resultsSizeLimit, queryCursorOptions);
-      } catch (IOException | RuntimeException | Error e) {
-        if (indexManager.shouldCloseOnBatchFailure(cursorId)) {
-          try {
-            killCursor(cursorId);
-          } catch (RuntimeException | Error cleanupFailure) {
-            e.addSuppressed(cleanupFailure);
-          }
+    IndexCursorManager indexManager = lookupOpenCursor(cursorId, "getNextBatch");
+    MongotCursorResultInfo batch;
+    try {
+      batch = indexManager.getNextBatch(cursorId, resultsSizeLimit, queryCursorOptions);
+    } catch (IOException | RuntimeException | Error e) {
+      if (indexManager.shouldCloseOnBatchFailure(cursorId)) {
+        try {
+          killCursor(cursorId);
+        } catch (RuntimeException | Error cleanupFailure) {
+          e.addSuppressed(cleanupFailure);
         }
-        throw e;
       }
+      throw e;
+    }
+    checkCursorExhausted(batch, cursorId);
+    return batch;
+  }
 
-      checkCursorExhausted(batch, cursorId);
-
-      return batch;
+  // The per-index registry and cursor handle concurrent closure. Holding the process registry
+  // lock while waiting for the producer would prevent shutdown from signalling that producer.
+  private IndexCursorManager lookupOpenCursor(long cursorId, String operation)
+      throws MongotCursorNotFoundException {
+    try (var ignored = LockGuard.with(this.sharedLock)) {
+      ensureOpen(operation);
+      return getIndexManager(cursorId)
+          .orElseThrow(() -> new MongotCursorNotFoundException(cursorId));
     }
   }
 
@@ -342,13 +334,7 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
   @Override
   public Optional<ExplainQueryState> getExplainQueryState(long cursorId)
       throws MongotCursorNotFoundException {
-    try (LockGuard ignored = LockGuard.with(this.sharedLock)) {
-      ensureOpen("getExplainQueryState");
-      IndexCursorManager indexManager =
-          getIndexManager(cursorId).orElseThrow(() -> new MongotCursorNotFoundException(cursorId));
-
-      return indexManager.getExplainQueryState(cursorId);
-    }
+    return lookupOpenCursor(cursorId, "getExplainQueryState").getExplainQueryState(cursorId);
   }
 
   /**
@@ -365,14 +351,10 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
 
   @Override
   public void killCursor(long cursorId) {
-    try (var ignored = LockGuard.with(this.sharedLock)) {
-      IndexCursorManager indexManager =
-          this.getIndexManager(cursorId).orElse(this.nullIndexManager);
-
-      indexManager.killCursor(cursorId);
-      this.cursorToIndex.remove(cursorId);
-      this.directCursorIds.remove(cursorId);
-    }
+    IndexCursorManager manager = getIndexManager(cursorId).orElse(this.nullIndexManager);
+    manager.killCursor(cursorId);
+    this.cursorToIndex.remove(cursorId, manager);
+    this.directCursorIds.remove(cursorId);
   }
 
   private void killIdleCursors(Duration cursorIdleTime) {
@@ -410,21 +392,23 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
    */
   @Override
   public void killIndexCursors(GenerationId indexGenerationId) {
-    try (var ignored = LockGuard.with(this.sharedLock)) {
+    IndexCursorManager manager;
+    try (var ignored = LockGuard.with(this.sharedLock);
+        var registration = LockGuard.with(this.registrations.get(indexGenerationId).writeLock())) {
       ensureOpen("killIndexCursors");
-      Optional<IndexCursorManager> optionalManager = getIndexManager(indexGenerationId);
-
-      if (optionalManager.isEmpty()) {
+      manager = this.indexManagers.remove(indexGenerationId);
+      if (manager == null) {
         return;
       }
-
-      IndexCursorManager indexManager = optionalManager.get();
-      this.indexManagers.remove(indexGenerationId);
-      // we do not prevent threads from creating cursors on this indexManager, we rely on
-      // indexManager.killAll() to be properly synchronized.
-      Collection<Long> killedIds = indexManager.killAll();
+      this.retiring.add(manager);
+    }
+    try {
+      manager.requestCloseAll();
+      Collection<Long> killedIds = manager.killAll();
       killedIds.forEach(this.cursorToIndex::remove);
       killedIds.forEach(this.directCursorIds::remove);
+    } finally {
+      this.retiring.remove(manager);
     }
   }
 
@@ -435,9 +419,11 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
     Executors.shutdownOrFail(this.idleCursorKiller);
 
     try (var ignored = LockGuard.with(this.exclusiveLock)) {
-      for (IndexCursorManager manager : this.indexManagers.values()) {
-        manager.killAll();
-      }
+      var managers = new HashSet<>(this.indexManagers.values());
+      managers.addAll(this.retiring);
+      managers.forEach(IndexCursorManager::requestCloseAll);
+      managers.forEach(IndexCursorManager::killAll);
+      this.nullIndexManager.killAll();
 
       this.cursorToIndex.clear();
       this.directCursorIds.clear();
@@ -460,58 +446,74 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
     return Optional.ofNullable(this.indexManagers.get(id));
   }
 
-  private IndexCursorManager provideIndexManager(
-      String databaseName,
-      String collectionName,
-      UUID collectionUuid,
-      Optional<String> viewName,
+  /** Keeps the resolved generation locked until the caller has published every cursor ID. */
+  private static final class RegistrationLock implements AutoCloseable {
+    private @Nullable Lock lock;
+
+    void acquire(Lock lock) {
+      lock.lock();
+      this.lock = lock;
+    }
+
+    @Override
+    public void close() {
+      if (this.lock != null) {
+        this.lock.unlock();
+        this.lock = null;
+      }
+    }
+  }
+
+  private IndexCursorManager resolveIndexManager(
+      RegistrationLock registration,
+      String database,
+      String collection,
+      UUID uuid,
+      Optional<String> view,
       Query query,
-      Optional<SearchEnvoyMetadata> searchEnvoyMetadata)
-      throws InvalidQueryException {
-    if (searchEnvoyMetadata.isPresent() && searchEnvoyMetadata.get().getRoutedFromAnotherShard()) {
+      Optional<SearchEnvoyMetadata> metadata) {
+    if (metadata.isPresent() && metadata.get().getRoutedFromAnotherShard()) {
       LOG.atTrace()
-          .addKeyValue("searchEnvoyMetadata", searchEnvoyMetadata.get())
+          .addKeyValue("searchEnvoyMetadata", metadata.get())
           .log("Use NullIndexManager because of SearchEnvoyMetadata");
       return this.nullIndexManager;
     }
-
-    // first find the proper index to service the query
-    Optional<InitializedIndex> optionalInitializedIndex =
-        this.indexCatalog
-            .getIndex(databaseName, collectionUuid, viewName, query.index())
-            .filter(index -> this.namespaceAccess.test(index.getDefinition().getIndexId()))
-            .flatMap(
-                indexGeneration -> {
-                  var initializedIndex =
-                      this.initializedIndexCatalog.getIndex(indexGeneration.getGenerationId());
-                  if (initializedIndex.isEmpty()) {
-                    this.metrics
-                        .counter(
-                            "uninitializedIndexCursorRequests",
-                            Tags.of(
-                                "indexStatus",
-                                indexGeneration.getIndex().getStatus().getStatusCode().name()))
-                        .increment();
-                  }
-                  return initializedIndex;
-                });
-
-    if (optionalInitializedIndex.isEmpty()) {
-      // the index does not exist, use empty cursors then. The result is not cached, so when this
-      // index does get created, we will answer queries correctly.
-      LOG.atWarn()
-          .addKeyValue("databaseName", databaseName)
-          .addKeyValue("collectionName", collectionName)
-          .log("No index in catalog");
-      return this.nullIndexManager;
+    while (true) {
+      var candidate =
+          this.indexCatalog
+              .getIndex(database, uuid, view, query.index())
+              .filter(index -> this.namespaceAccess.test(index.getDefinition().getIndexId()));
+      if (candidate.isEmpty()) {
+        break;
+      }
+      var generation = candidate.get();
+      var id = generation.getGenerationId();
+      registration.acquire(this.registrations.get(id).readLock());
+      // If a swap beat registration, resolve the namespace on its new generation.
+      if (this.indexCatalog
+          .getIndex(database, uuid, view, query.index())
+          .filter(live -> live.getGenerationId().equals(id))
+          .isEmpty()) {
+        registration.close();
+        continue;
+      }
+      var initialized = this.initializedIndexCatalog.getIndex(id);
+      if (initialized.isPresent()) {
+        return this.indexManagers.computeIfAbsent(
+            id, unused -> new IndexCursorManagerImpl(initialized.get(), this.cursorFactory));
+      }
+      this.metrics
+          .counter(
+              "uninitializedIndexCursorRequests",
+              Tags.of("indexStatus", generation.getIndex().getStatus().getStatusCode().name()))
+          .increment();
+      break;
     }
-
-    InitializedIndex index = optionalInitializedIndex.get();
-    // this method can be called by multiple threads, so we rely on the concurrent hash map to
-    // instantiate one index manager atomically.
-    GenerationId id = index.getGenerationId();
-    return this.indexManagers.computeIfAbsent(
-        id, ignored -> new IndexCursorManagerImpl(index, this.cursorFactory));
+    LOG.atWarn()
+        .addKeyValue("databaseName", database)
+        .addKeyValue("collectionName", collection)
+        .log("No index in catalog");
+    return this.nullIndexManager;
   }
 
   private void checkCursorExhausted(MongotCursorResultInfo batch, long cursorId) {

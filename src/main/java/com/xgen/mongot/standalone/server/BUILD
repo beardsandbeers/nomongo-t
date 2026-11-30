@@ -47,6 +47,7 @@ java_library(
         "//src/main/java/com/xgen/mongot/util",
         "//src/main/java/com/xgen/mongot/util/bson",
         "//src/main/java/com/xgen/mongot/util/bson/parser",
+        "//src/main/java/com/xgen/mongot/util/concurrent",
         "//src/main/java/com/xgen/mongot/util/regex",
         "//src/proto/standalone/v1:standalone_java",
         "@com_google_protobuf//:protobuf_java",

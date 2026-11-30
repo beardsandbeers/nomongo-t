@@ -375,8 +375,10 @@ public class StandaloneJoinsTest {
       var published = new CountDownLatch(2);
       Future<?> sweep;
 
-      // Hold the same monitor as an active GetMore, then refresh its timestamp at batch completion.
-      synchronized (lease) {
+      // A sweep skips the lease while a page owns it. A later sweep sees the refreshed timestamp.
+      var pageLock = (java.util.concurrent.locks.ReentrantLock) fieldValue(lease, "pageLock");
+      pageLock.lock();
+      try {
         sweep =
             sweeper.submit(
                 () -> {
@@ -395,10 +397,13 @@ public class StandaloneJoinsTest {
               }
             });
         assertThat(published.await(5, TimeUnit.SECONDS)).isTrue();
-        assertThat(sweep.isDone()).isFalse();
+        sweep.get(5, TimeUnit.SECONDS);
+        assertThat(leases.containsKey(cursor)).isTrue();
         lastAccess.setLong(lease, System.nanoTime());
+      } finally {
+        pageLock.unlock();
       }
-      sweep.get(5, TimeUnit.SECONDS);
+      queries.expireIdle();
       assertThat(leases.containsKey(cursor)).isTrue();
     }
   }

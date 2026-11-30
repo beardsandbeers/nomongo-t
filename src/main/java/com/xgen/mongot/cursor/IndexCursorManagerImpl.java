@@ -205,6 +205,11 @@ class IndexCursorManagerImpl implements IndexCursorManager {
     }
   }
 
+  @Override
+  public void requestCloseAll() {
+    this.cursorAndStats.values().forEach(entry -> entry.cursor().requestClose());
+  }
+
   /**
    * Note that it is possible to create new cursors right after this method is called, so we rely on
    * higher level synchronization to make the index unavailable prior to calling this method. Note

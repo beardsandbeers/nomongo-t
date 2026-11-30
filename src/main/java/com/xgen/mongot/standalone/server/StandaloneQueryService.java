@@ -27,16 +27,19 @@ import com.xgen.mongot.standalone.grpc.SearchMetaResponse;
 import com.xgen.mongot.standalone.runtime.StandaloneRuntime;
 import com.xgen.mongot.util.Bytes;
 import com.xgen.mongot.util.QueryCancellation;
+import com.xgen.mongot.util.concurrent.LockGuard;
 import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Predicate;
 import org.bson.BsonDocument;
 import org.jetbrains.annotations.Nullable;
 
@@ -56,7 +59,7 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
 
   /** A stable callback for producers that retain it across RPCs, including counting workers. */
   private static final class CursorCancellation {
-    private final AtomicReference<Status> termination = new AtomicReference<>();
+    private volatile @Nullable Status termination;
     private volatile Context context = Context.current();
 
     private void activate(Context context) {
@@ -65,7 +68,7 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
     }
 
     private void check() {
-      Status reason = this.termination.get();
+      Status reason = this.termination;
       if (reason != null) {
         throw reason.asRuntimeException();
       }
@@ -80,6 +83,9 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
     private final com.xgen.mongot.config.manager.GenerationReadLeases.Lease readLease;
     private final Optional<StandaloneJoinPlanner.Plan> joinPlan;
     private final CursorCancellation cancellation;
+    private final ReentrantLock pageLock = new ReentrantLock();
+    // Guarded by cancellation, independently of the lock held by an active page.
+    @Nullable private CompletableFuture<Void> cleanup;
     @Nullable private StandaloneQueryBatch pending;
     private volatile long lastAccess = System.nanoTime();
 
@@ -128,9 +134,7 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
   private void abandoned(QueryResponse response) {
     var lease = this.leases.get(response.getCursorId());
     if (lease != null) {
-      synchronized (lease) {
-        release(response.getCursorId(), lease);
-      }
+      cancelAndRelease(response.getCursorId(), lease, CURSOR_CANCELLED).join();
     }
   }
 
@@ -182,17 +186,22 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
       @Var CursorQuery query;
       if (vector) {
         rejectUnusedBindings(request);
-        var parsed = VectorSearchQuery.fromBson(expression);
+        var materialized =
+            this.runtime.materializeVectorQuery(VectorSearchQuery.fromBson(expression), definition);
         var deadline =
             Optional.ofNullable(Context.current().getDeadline())
                 .map(
                     value ->
                         System.currentTimeMillis()
                             + Math.max(0, value.timeRemaining(TimeUnit.MILLISECONDS)));
+        // Open-ended traversal checks the active RPC through its QueryCancellation scope,
+        // including on pilot workers. An absolute opening deadline would expire every later page.
         query =
             new CursorQuery.Vector(
-                this.runtime.materializeVectorQuery(parsed, definition),
-                QueryExecutionContext.withDeadline(deadline));
+                materialized,
+                materialized.materializedCriteria().isUnboundedStream()
+                    ? QueryExecutionContext.empty()
+                    : QueryExecutionContext.withDeadline(deadline));
       } else {
         @Var
         var parsed =
@@ -270,11 +279,11 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
                 readLease,
                 Optional.ofNullable(joinPlan),
                 cancellation);
-        synchronized (lease) {
+        try (var registration = LockGuard.with(lease.pageLock)) {
           lease.pending = batch.hasBufferedHits() ? batch : null;
           this.leases.put(cursorId, lease);
           // Transfer cleanup ownership before callbacks can run or registration can fail.
-          // The same monitor keeps retirement from closing the plan during registration.
+          // The page lock keeps retirement from closing the plan during registration.
           cursorLease = lease;
           long registeredId = cursorId;
           Runnable retired = () -> cancelAndRelease(registeredId, lease, GENERATION_RETIRED);
@@ -336,7 +345,7 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
 
   QueryResponse nextBatch(GetMoreRequest request) {
     var lease = authorizedLease(request.getCursorId());
-    synchronized (lease) {
+    try (var page = LockGuard.with(lease.pageLock)) {
       try (var scope = QueryCancellation.openScope(lease.cancellation::check)) {
         if (this.leases.get(request.getCursorId()) != lease) {
           throw Status.NOT_FOUND.withDescription("Cursor was closed").asRuntimeException();
@@ -386,8 +395,8 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
         observer,
         () -> {
           var lease = authorizedLease(request.getCursorId());
-          cancelAndRelease(request.getCursorId(), lease, CURSOR_CANCELLED);
-          return KillCursorResponse.getDefaultInstance();
+          return cancelAndRelease(request.getCursorId(), lease, CURSOR_CANCELLED)
+              .thenApply(unused -> KillCursorResponse.getDefaultInstance());
         });
   }
 
@@ -404,60 +413,76 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
   }
 
   void indexDropped(String indexId) {
-    this.leases.forEach(
-        (id, lease) -> {
-          if (lease.index.equals(indexId)
-              || lease.joinPlan.map(plan -> plan.dependsOn(indexId)).orElse(false)) {
-            cancelAndRelease(id, lease, GENERATION_RETIRED);
-          }
-        });
+    cancelMatching(
+        lease ->
+            lease.index.equals(indexId)
+                || lease.joinPlan.map(plan -> plan.dependsOn(indexId)).orElse(false),
+        GENERATION_RETIRED);
   }
 
   void generationRetired(String generation) {
-    this.leases.forEach(
-        (id, lease) -> {
-          if (lease.generation.equals(generation)
-              || lease.joinPlan.map(plan -> plan.dependsOnGeneration(generation)).orElse(false)) {
-            cancelAndRelease(id, lease, GENERATION_RETIRED);
-          }
-        });
+    cancelMatching(
+        lease ->
+            lease.generation.equals(generation)
+                || lease.joinPlan.map(plan -> plan.dependsOnGeneration(generation)).orElse(false),
+        GENERATION_RETIRED);
+  }
+
+  private void cancelMatching(Predicate<Lease> matches, Status reason) {
+    var pending =
+        this.leases.entrySet().stream()
+            .filter(entry -> matches.test(entry.getValue()))
+            .map(entry -> cancelAndRelease(entry.getKey(), entry.getValue(), reason))
+            .toArray(CompletableFuture<?>[]::new);
+    CompletableFuture.allOf(pending).join();
   }
 
   void expireIdle() {
     long cutoff = System.nanoTime() - IDLE_NANOS;
     this.leases.forEach(
         (id, lease) -> {
-          if (lease.lastAccess < cutoff
-              || lease.readLease.retired()
-              || !this.runtime.cursors().isDirectCursor(id)) {
-            synchronized (lease) {
-              if (lease.lastAccess < cutoff
-                  || lease.readLease.retired()
-                  || ((lease.pending == null || !lease.pending.engineExhausted())
-                      && !this.runtime.cursors().isDirectCursor(id))) {
-                release(id, lease);
-              }
+          if (!lease.pageLock.tryLock()) {
+            return;
+          }
+          try (var ignored = LockGuard.withLocked(lease.pageLock)) {
+            if (lease.lastAccess < cutoff
+                || lease.readLease.retired()
+                || ((lease.pending == null || !lease.pending.engineExhausted())
+                    && !this.runtime.cursors().isDirectCursor(id))) {
+              release(id, lease);
             }
           }
         });
   }
 
-  private void cancelAndRelease(long id, Lease lease, Status reason) {
-    // Signal work that holds the lease before waiting to release its reader and spill files.
-    lease.cancellation.termination.compareAndSet(null, reason);
-    release(id, lease);
+  private CompletableFuture<Void> cancelAndRelease(long id, Lease lease, Status reason) {
+    // A kill worker or generation notification must be free to signal the next cursor even
+    // while this producer unwinds. All callers share one cleanup task per admitted lease.
+    synchronized (lease.cancellation) {
+      if (lease.cleanup == null) {
+        lease.cancellation.termination = reason;
+        lease.cleanup =
+            CompletableFuture.runAsync(() -> release(id, lease), Thread::startVirtualThread);
+      }
+      return lease.cleanup;
+    }
   }
 
   private void release(long id, Lease lease) {
-    synchronized (lease) {
-      if (this.leases.remove(id, lease)) {
+    try (var ignored = LockGuard.with(lease.pageLock)) {
+      if (this.leases.get(id) != lease) {
+        return;
+      }
+      try {
+        this.runtime.cursors().killCursor(id);
+      } finally {
         try {
-          this.runtime.cursors().killCursor(id);
+          lease.joinPlan.ifPresent(StandaloneQueryService::closeJoinPlan);
         } finally {
           try {
-            lease.joinPlan.ifPresent(StandaloneQueryService::closeJoinPlan);
-          } finally {
             lease.readLease.close();
+          } finally {
+            this.leases.remove(id, lease);
             this.capacity.release();
           }
         }
@@ -547,6 +572,6 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
 
   @Override
   public void close() {
-    this.leases.forEach((id, lease) -> cancelAndRelease(id, lease, CURSOR_CANCELLED));
+    cancelMatching(lease -> true, CURSOR_CANCELLED);
   }
 }

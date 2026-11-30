@@ -54,6 +54,7 @@ java_library(
         "@maven//:io_micrometer_micrometer_core",
         "@maven//:io_opentelemetry_opentelemetry_api",
         "@maven//:org_apache_commons_commons_lang3",
+        "@maven//:org_jetbrains_annotations",
         "@maven//:org_mongodb_bson",
         "@maven//:org_slf4j_slf4j_api",
     ],

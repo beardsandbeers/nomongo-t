@@ -118,11 +118,11 @@ public class RpcDispatcherTest {
       try {
         for (int i = 0; i < count; i++) {
           var response = new Response<String>();
-          dispatcher.killCursor(size, response, release::join);
+          dispatcher.killCursor(size, response, () -> release);
           accepted.add(response);
         }
         var excess = new Response<String>();
-        dispatcher.killCursor(1, excess, () -> "over quota");
+        dispatcher.killCursor(1, excess, () -> CompletableFuture.completedFuture("over quota"));
         var error =
             assertThrows(ExecutionException.class, () -> excess.result.get(5, TimeUnit.SECONDS));
         assertThat(Status.fromThrowable(error.getCause()).getCode())
@@ -139,7 +139,7 @@ public class RpcDispatcherTest {
       }
       awaitAdmissionRelease(dispatcher);
       var next = new Response<String>();
-      dispatcher.killCursor(size, next, () -> "reused");
+      dispatcher.killCursor(size, next, () -> CompletableFuture.completedFuture("reused"));
       assertThat(next.result.get(5, TimeUnit.SECONDS)).isEqualTo("reused");
     }
   }

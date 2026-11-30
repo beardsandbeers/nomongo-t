@@ -63,6 +63,9 @@ interface IndexCursorManager {
     return false;
   }
 
+  /** Signal active pages without waiting for any producer to finish closing. */
+  void requestCloseAll();
+
   Collection<Long> killAll();
 
   boolean hasOpenCursors();

@@ -91,6 +91,11 @@ class NullIndexCursorManager implements IndexCursorManager {
   }
 
   @Override
+  public void requestCloseAll() {
+    // Empty cursors have no producer work to interrupt.
+  }
+
+  @Override
   public Collection<Long> killAll() {
     // This method will only be called when CursorManager is shutting down (and is unreachable from
     // killIndexCursors(). The cursors here are empty, so we don't need to actually close them.

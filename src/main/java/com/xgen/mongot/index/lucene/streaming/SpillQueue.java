@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Iterator;
 import java.util.PriorityQueue;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.CRC32C;
 import org.jetbrains.annotations.Nullable;
 
@@ -21,6 +22,9 @@ final class SpillQueue<E> extends AbstractQueue<E> {
   static final int MEMORY_ONLY = Integer.MAX_VALUE;
   private static final int RECORD_BYTES = 8;
   private static final int READ_ENTRIES = 256;
+  private static final int BLOCK_BYTES = READ_ENTRIES * RECORD_BYTES + Integer.BYTES;
+  // Runs are never resumed across processes. Identity stays with the cursor, outside the file.
+  private static final AtomicLong NEXT_RUN_ID = new AtomicLong();
 
   // Advance every busy level faster than new records arrive, without finishing a large run in one
   // queue operation. With int-sized queues the number of binary levels is bounded as well.
@@ -177,7 +181,7 @@ final class SpillQueue<E> extends AbstractQueue<E> {
     scope.written(path);
     this.spilled += count;
     this.spillRecords += count;
-    addRun(new Run(path, count, 0, 0));
+    addRun(new Run(writer, count, 0, 0));
   }
 
   private final class Level {
@@ -263,7 +267,7 @@ final class SpillQueue<E> extends AbstractQueue<E> {
           // Pops from either input always consume a prefix of their sorted union. Seek straight
           // to the first unconsumed entry, including when that prefix spans many checksum blocks.
           int consumed = this.count - (this.left.remaining + this.right.remaining);
-          var merged = new Run(this.path, this.count, this.left.level + 1, consumed);
+          var merged = new Run(this.output, this.count, this.left.level + 1, consumed);
           SpillQueue.this.heads.remove(this.left);
           SpillQueue.this.heads.remove(this.right);
           retireInputs();
@@ -284,9 +288,18 @@ final class SpillQueue<E> extends AbstractQueue<E> {
     return (long) count * RECORD_BYTES + (long) Math.ceilDiv(count, READ_ENTRIES) * Integer.BYTES;
   }
 
+  private static int blockChecksum(long runId, int block, byte[] payload, int length) {
+    var checksum = new CRC32C();
+    checksum.update(
+        ByteBuffer.allocate(Long.BYTES + Integer.BYTES).putLong(runId).putInt(block).array());
+    checksum.update(payload, 0, length);
+    return (int) checksum.getValue();
+  }
+
   private final class RunWriter {
-    private final ByteBuffer block =
-        ByteBuffer.allocate(READ_ENTRIES * RECORD_BYTES + Integer.BYTES);
+    private final long runId = NEXT_RUN_ID.getAndIncrement();
+    private int blockNumber;
+    private final ByteBuffer block = ByteBuffer.allocate(BLOCK_BYTES);
     private final Path path;
 
     RunWriter(Path path) {
@@ -307,9 +320,8 @@ final class SpillQueue<E> extends AbstractQueue<E> {
         return;
       }
       SpillQueue.this.workCheck.check();
-      var checksum = new CRC32C();
-      checksum.update(this.block.array(), 0, this.block.position());
-      this.block.putInt((int) checksum.getValue());
+      this.block.putInt(
+          blockChecksum(this.runId, this.blockNumber++, this.block.array(), this.block.position()));
       try (var out = Files.newOutputStream(this.path, StandardOpenOption.APPEND)) {
         out.write(this.block.array(), 0, this.block.position());
       }
@@ -335,9 +347,10 @@ final class SpillQueue<E> extends AbstractQueue<E> {
   }
 
   private final class Run {
+    final long runId;
     final Path path;
     final int level;
-    final ByteBuffer buffer = ByteBuffer.allocate(READ_ENTRIES * RECORD_BYTES + Integer.BYTES);
+    final ByteBuffer buffer = ByteBuffer.allocate(BLOCK_BYTES);
     long offset;
     int remaining;
     E head;
@@ -345,12 +358,13 @@ final class SpillQueue<E> extends AbstractQueue<E> {
     final int entries;
     boolean merging;
 
-    Run(Path path, int entries, int level, int consumed) throws IOException {
-      this.path = path;
+    Run(RunWriter writer, int entries, int level, int consumed) throws IOException {
+      this.runId = writer.runId;
+      this.path = writer.path;
       this.entries = entries;
       this.level = level;
       int block = consumed / READ_ENTRIES;
-      this.offset = (long) block * (READ_ENTRIES * RECORD_BYTES + Integer.BYTES);
+      this.offset = (long) block * BLOCK_BYTES;
       this.remaining = entries - block * READ_ENTRIES;
       this.buffer.limit(0);
       this.head = read();
@@ -363,6 +377,7 @@ final class SpillQueue<E> extends AbstractQueue<E> {
     }
 
     Run(Run source) {
+      this.runId = source.runId;
       this.path = source.path;
       this.entries = source.entries;
       this.level = source.level;
@@ -382,6 +397,7 @@ final class SpillQueue<E> extends AbstractQueue<E> {
       if (!this.buffer.hasRemaining()) {
         SpillQueue.this.workCheck.check();
         this.buffer.clear();
+        int block = (int) (this.offset / BLOCK_BYTES);
         int payload = Math.min(this.remaining, READ_ENTRIES) * RECORD_BYTES;
         this.buffer.limit(payload + Integer.BYTES);
         try (var in = FileChannel.open(this.path)) {
@@ -396,9 +412,8 @@ final class SpillQueue<E> extends AbstractQueue<E> {
             this.offset += read;
           }
         }
-        var checksum = new CRC32C();
-        checksum.update(this.buffer.array(), 0, payload);
-        if (this.buffer.getInt(payload) != (int) checksum.getValue()) {
+        if (this.buffer.getInt(payload)
+            != blockChecksum(this.runId, block, this.buffer.array(), payload)) {
           throw new IOException("Invalid vector stream spill block checksum");
         }
         this.buffer.limit(payload);

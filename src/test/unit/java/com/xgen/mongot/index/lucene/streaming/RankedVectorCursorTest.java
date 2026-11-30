@@ -313,6 +313,26 @@ public class RankedVectorCursorTest {
   }
 
   @Test
+  public void compile_wideBooleanHonorsDeadlineWhileBuildingClauses() {
+    var leaf = this.reader.leaves().getFirst();
+    var local = new IndexSearcher(leaf.reader());
+    var checks = new java.util.concurrent.atomic.AtomicInteger();
+    local.setTimeout(() -> checks.incrementAndGet() >= 2);
+    var filter = new BooleanQuery.Builder();
+    for (int i = 0; i < 512; i++) {
+      filter.add(MatchAllDocsQuery.INSTANCE, Occur.SHOULD);
+    }
+    var memory = new DeepStreamMemory();
+    try (memory) {
+      assertThrows(
+          DeadlineExceededException.class,
+          () -> CandidateFilter.compile(local, leaf, filter.build(), memory));
+      assertThat(memory.bytes()).isGreaterThan(0L);
+    }
+    assertThat(memory.bytes()).isEqualTo(0L);
+  }
+
+  @Test
   public void poll_deepNoPassingVectors_exhaustsWithoutFalseHits() throws Exception {
     var filter =
         new BooleanQuery.Builder()

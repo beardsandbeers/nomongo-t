@@ -264,6 +264,67 @@ public class MongotCursorManagerImplTest {
   }
 
   @Test
+  public void newCursor_generationSwapsAfterNamespaceLookup_registersOnReplacement()
+      throws Exception {
+    assertNamespaceSwap(true);
+  }
+
+  @Test
+  public void newCursor_namespaceReassignedWhileOldIndexIsLive_registersOnReplacement()
+      throws Exception {
+    assertNamespaceSwap(false);
+  }
+
+  private static void assertNamespaceSwap(boolean sameIndexId) throws Exception {
+    var original = mockIndexGeneration();
+    var replacement =
+        sameIndexId
+            ? mockIndexGeneration(GenerationIdBuilder.incrementUser(original.getGenerationId()))
+            : mockIndexGeneration(new ObjectId());
+    var swap = new AtomicBoolean(true);
+    var catalog =
+        new DefaultIndexCatalog() {
+          @Override
+          public Optional<IndexGeneration> getIndex(
+              String database, UUID uuid, Optional<String> view, String name) {
+            var result = super.getIndex(database, uuid, view, name);
+            if (swap.getAndSet(false)) {
+              addIndex(replacement);
+            }
+            return result;
+          }
+        };
+    catalog.addIndex(original);
+    var initialized = new InitializedIndexCatalog();
+    initialized.addIndex(mockInitializedIndex(original));
+    initialized.addIndex(mockInitializedIndex(replacement));
+    var manager =
+        new MongotCursorManagerImpl(
+            catalog,
+            initialized,
+            mock(NamedScheduledExecutorService.class),
+            new MetricsFactory("test", new SimpleMeterRegistry()),
+            CursorIdSupplier.createDefault());
+
+    var cursor =
+        manager.newCursor(
+            MOCK_INDEX_DATABASE_NAME,
+            MOCK_INDEX_LAST_OBSERVED_COLLECTION_NAME,
+            MOCK_INDEX_COLLECTION_UUID,
+            Optional.empty(),
+            mockQuery(),
+            QueryCursorOptions.empty(),
+            QueryOptimizationFlags.DEFAULT_OPTIONS,
+            Optional.empty());
+    try {
+      assertThat(manager.hasOpenCursors(original.getGenerationId())).isFalse();
+      assertThat(manager.hasOpenCursors(replacement.getGenerationId())).isTrue();
+    } finally {
+      manager.killCursor(cursor.cursorId);
+    }
+  }
+
+  @Test
   public void newCursor_generationRetiredDuringNativeOpen_leavesNoCursorOnRetiredIndex()
       throws Exception {
     assertRetirementDuringOpen(false);
