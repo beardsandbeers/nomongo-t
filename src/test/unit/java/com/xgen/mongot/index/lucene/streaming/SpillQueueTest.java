@@ -1,6 +1,7 @@
 package com.xgen.mongot.index.lucene.streaming;
 
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.truth.Truth.assertWithMessage;
 import static org.junit.Assert.assertThrows;
 
 import com.google.errorprone.annotations.Var;
@@ -13,6 +14,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.PriorityQueue;
 import java.util.Random;
+import java.util.concurrent.TimeUnit;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -340,6 +342,167 @@ public class SpillQueueTest {
       }
 
       assertThat(storage.reservedBytes()).isEqualTo(0L);
+    }
+  }
+
+  @Test
+  public void poll_misplacedChecksummedBlock_neverEmitsAnIncorrectHit() throws Exception {
+    Path root = this.temp.getRoot().toPath().resolve("scratch");
+    try (var storage = new DeepStreamScratch(root, 1L << 24, 1L << 24)) {
+      try (var scope = storage.createScope()) {
+        var queue = new SpillQueue<>(ORDER, CODEC, () -> scope, () -> {}, 512);
+        int count = 1280;
+        for (int id = 0; id < count; id++) {
+          queue.offer(new Entry(id, count - id));
+        }
+        queue.finishPilot();
+        // 256 hot records and one four-block run. Copy a complete cold block, CRC included.
+        var run = onlyRun(root);
+        byte[] contents = Files.readAllBytes(run);
+        int blockBytes = 256 * (Integer.BYTES + Float.BYTES) + Integer.BYTES;
+        assertThat(contents.length).isEqualTo(4 * blockBytes);
+        System.arraycopy(contents, blockBytes, contents, 2 * blockBytes, blockBytes);
+        Files.write(run, contents);
+        assertIntactPrefixOrReadFailure(queue, count);
+      }
+      assertThat(storage.reservedBytes()).isEqualTo(0);
+    }
+  }
+
+  @Test
+  public void poll_sameLengthRunFromOtherCursor_neverEmitsTheOtherCursorsHits() throws Exception {
+    Path root = this.temp.getRoot().toPath().resolve("scratch");
+    try (var storage = new DeepStreamScratch(root, 1L << 24, 1L << 24)) {
+      try (var first = storage.createScope();
+          var second = storage.createScope()) {
+        var damaged = new SpillQueue<>(ORDER, CODEC, () -> first, () -> {}, 512);
+        var donor = new SpillQueue<>(ORDER, CODEC, () -> second, () -> {}, 512);
+        int count = 1280;
+        for (int id = 0; id < count; id++) {
+          damaged.offer(new Entry(id, count - id));
+          donor.offer(new Entry(count + id, count - id));
+        }
+        damaged.finishPilot();
+        Path target = onlyRun(root);
+        donor.finishPilot();
+        try (var paths = Files.walk(root)) {
+          var source =
+              paths
+                  .filter(path -> !path.equals(target) && path.toString().endsWith(".bin"))
+                  .findFirst()
+                  .orElseThrow();
+          assertThat(Files.size(source)).isEqualTo(Files.size(target));
+          Files.copy(source, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+        try {
+          assertIntactPrefixOrReadFailure(damaged, count);
+        } finally {
+          for (int id = 0; id < count; id++) {
+            assertThat(donor.poll()).isEqualTo(new Entry(count + id, count - id));
+          }
+          assertThat(donor.poll()).isNull();
+        }
+      }
+      assertThat(storage.reservedBytes()).isEqualTo(0);
+    }
+  }
+
+  private static void assertIntactPrefixOrReadFailure(SpillQueue<Entry> queue, int count) {
+    try {
+      for (int id = 0; id < count; id++) {
+        assertThat(queue.poll()).isEqualTo(new Entry(id, count - id));
+      }
+      assertThat(queue.poll()).isNull();
+    } catch (UncheckedIOException detectedCorruption) {
+      // A terminal storage error is also a valid outcome; every previously returned hit
+      // has already been checked against the intact sequence.
+      assertThat(detectedCorruption.getCause()).isNotNull();
+    }
+  }
+
+  @Test
+  public void open_killedDuringIncrementalMerge_reclaimsAllRunsBeforeNextCursor() throws Exception {
+    Path root = this.temp.getRoot().toPath().resolve("scratch");
+    Path ready = this.temp.getRoot().toPath().resolve("merge-started");
+    Path log = this.temp.newFile().toPath();
+    var writer =
+        new ProcessBuilder(
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "--enable-preview",
+                "-cp",
+                System.getProperty("java.class.path"),
+                MergingWriter.class.getName(),
+                root.toString(),
+                ready.toString())
+            .redirectErrorStream(true)
+            .redirectOutput(log.toFile())
+            .start();
+    try {
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+      while (!Files.exists(ready) && writer.isAlive() && System.nanoTime() < deadline) {
+        writer.waitFor(20, TimeUnit.MILLISECONDS);
+      }
+      assertWithMessage("child process output: %s", Files.readString(log))
+          .that(Files.exists(ready))
+          .isTrue();
+      // A replacement process must leave all three live files intact.
+      assertThrows(IOException.class, () -> new DeepStreamScratch(root, 1L << 24, 1L << 24));
+      try (var files = Files.walk(root)) {
+        assertThat(files.filter(path -> path.toString().endsWith(".bin")).count()).isEqualTo(3);
+      }
+    } finally {
+      writer.destroyForcibly();
+      assertThat(writer.waitFor(5, TimeUnit.SECONDS)).isTrue();
+    }
+
+    try (var recovered = new DeepStreamScratch(root, 1L << 24, 1L << 24)) {
+      try (var paths = Files.list(root)) {
+        assertThat(paths.map(path -> path.getFileName().toString()).toList())
+            .containsExactly("owner.lock");
+      }
+      try (var scope = recovered.createScope()) {
+        var queue = new SpillQueue<>(ORDER, CODEC, () -> scope, () -> {}, 8);
+        queue.finishPilot();
+        compareToReference(queue);
+      }
+      assertThat(recovered.reservedBytes()).isEqualTo(0);
+    }
+  }
+
+  public static final class MergingWriter {
+    public static void main(String[] args) throws Exception {
+      Path root = Path.of(args[0]);
+      try (var owner = new DeepStreamScratch(root, 1L << 24, 1L << 24);
+          var scope = owner.createScope()) {
+        var queue =
+            new SpillQueue<>(
+                ORDER,
+                CODEC,
+                () -> scope,
+                () -> {
+                  try (var paths = Files.walk(root)) {
+                    var runs = paths.filter(path -> path.toString().endsWith(".bin")).toList();
+                    if (runs.size() == 3
+                        && Files.size(runs.get(0)) > 0
+                        && Files.size(runs.get(1)) > 0
+                        && Files.size(runs.get(2)) > 0) {
+                      // Both inputs still exist and the output has flushed at least one block.
+                      Files.createFile(Path.of(args[1]));
+                      System.in.read();
+                      throw new IOException("Parent closed crash fixture input");
+                    }
+                  }
+                },
+                512);
+        for (int id = 0; id < 1280; id++) {
+          queue.offer(new Entry(id, id));
+        }
+        queue.finishPilot();
+        for (int id = 1280; id < 2000; id++) {
+          queue.offer(new Entry(id, id));
+        }
+        throw new AssertionError("Expected a partially written compaction");
+      }
     }
   }
 

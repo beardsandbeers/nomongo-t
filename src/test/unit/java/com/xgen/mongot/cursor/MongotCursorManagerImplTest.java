@@ -13,6 +13,7 @@ import static com.xgen.testing.mongot.mock.index.SearchIndex.mockInitializedInde
 import static com.xgen.testing.mongot.mock.index.query.Query.mockBadIndexNameQuery;
 import static com.xgen.testing.mongot.mock.index.query.Query.mockQuery;
 import static com.xgen.testing.mongot.mock.index.query.Query.simpleQueryBuilder;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 
 import com.google.errorprone.annotations.Var;
@@ -34,6 +35,7 @@ import com.xgen.mongot.index.version.IndexFormatVersion;
 import com.xgen.mongot.metrics.MetricsFactory;
 import com.xgen.mongot.searchenvoy.grpc.SearchEnvoyMetadata;
 import com.xgen.mongot.util.Bytes;
+import com.xgen.mongot.util.QueryCancellation;
 import com.xgen.mongot.util.concurrent.NamedScheduledExecutorService;
 import com.xgen.mongot.util.functionalinterfaces.CheckedConsumer;
 import com.xgen.testing.TestUtils;
@@ -57,6 +59,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -215,9 +219,10 @@ public class MongotCursorManagerImplTest {
         cursorId, CursorConfig.DEFAULT_BSON_SIZE_SOFT_LIMIT, QueryCursorOptions.empty());
   }
 
-  @Test
-  public void getNextBatch_deepVectorIoFailure_closesProducerAndUnregistersCursor()
-      throws Exception {
+  private record DeepCursor(
+      MongotCursorManagerImpl manager, long id, com.xgen.mongot.index.BatchProducer producer) {}
+
+  private static DeepCursor openDeepCursor(NamedScheduledExecutorService sweeper) throws Exception {
     var generation = mockIndexGeneration();
     var catalog = new DefaultIndexCatalog();
     catalog.addIndex(generation);
@@ -234,17 +239,11 @@ public class MongotCursorManagerImplTest {
         .thenReturn(
             new com.xgen.mongot.index.SearchIndexReader.SearchProducerAndMetaResults(
                 producer, com.xgen.mongot.index.MetaResults.EMPTY));
-    var failure = new IOException("Injected spill read failure");
-    var bytes = CursorConfig.DEFAULT_BSON_SIZE_SOFT_LIMIT;
-    var options = QueryCursorOptions.empty();
-    org.mockito.Mockito.when(producer.getNextBatch(bytes))
-        .thenReturn(new org.bson.BsonArray())
-        .thenThrow(failure);
     var manager =
         new MongotCursorManagerImpl(
             catalog,
             initialized,
-            mock(NamedScheduledExecutorService.class),
+            sweeper,
             new MetricsFactory("test", new SimpleMeterRegistry()),
             CursorIdSupplier.createDefault());
     var query =
@@ -257,10 +256,171 @@ public class MongotCursorManagerImplTest {
                 MOCK_INDEX_COLLECTION_UUID,
                 Optional.empty(),
                 query,
-                options,
+                QueryCursorOptions.empty(),
                 QueryOptimizationFlags.DEFAULT_OPTIONS,
                 Optional.empty())
             .cursorId;
+    return new DeepCursor(manager, cursorId, producer);
+  }
+
+  @Test
+  public void newCursor_generationRetiredDuringNativeOpen_leavesNoCursorOnRetiredIndex()
+      throws Exception {
+    assertRetirementDuringOpen(false);
+  }
+
+  @Test
+  public void newCursor_generationRetiredDuringPinnedOpen_leavesNoCursorOnRetiredIndex()
+      throws Exception {
+    assertRetirementDuringOpen(true);
+  }
+
+  private static void assertRetirementDuringOpen(boolean pinned) throws Exception {
+    var generation = mockIndexGeneration();
+    var generationId = generation.getGenerationId();
+    var catalog = new DefaultIndexCatalog();
+    catalog.addIndex(generation);
+    var lookedUp = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var initialized =
+        new InitializedIndexCatalog() {
+          @Override
+          public Optional<InitializedIndex> getIndex(GenerationId id) {
+            var result = super.getIndex(id);
+            if (result.isPresent()) {
+              lookedUp.countDown();
+              try {
+                assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+              } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(interrupted);
+              }
+            }
+            return result;
+          }
+        };
+    initialized.addIndex(mockInitializedIndex(generation));
+    var manager =
+        new MongotCursorManagerImpl(
+            catalog,
+            initialized,
+            mock(NamedScheduledExecutorService.class),
+            new MetricsFactory("test", new SimpleMeterRegistry()),
+            CursorIdSupplier.createDefault());
+    var options = QueryCursorOptions.empty();
+    var flags = QueryOptimizationFlags.DEFAULT_OPTIONS;
+    var query =
+        new CursorQuery.Search(
+            com.xgen.mongot.index.query.SearchQuery.fromBson(
+                org.bson.BsonDocument.parse(
+                    "{vectorSearch:{path:'v',queryVector:[1.0],stream:true}}")));
+
+    try (var workers = Executors.newFixedThreadPool(2)) {
+      var opening =
+          workers.submit(
+              () ->
+                  pinned
+                      ? manager.newCursor(generationId, query, options, flags)
+                      : manager.newCursor(
+                          MOCK_INDEX_DATABASE_NAME,
+                          MOCK_INDEX_LAST_OBSERVED_COLLECTION_NAME,
+                          MOCK_INDEX_COLLECTION_UUID,
+                          Optional.empty(),
+                          query,
+                          options,
+                          flags,
+                          Optional.empty()));
+      try {
+        assertThat(lookedUp.await(5, TimeUnit.SECONDS)).isTrue();
+        // Honor killIndexCursors' precondition: unpublish the generation before retiring it.
+        catalog.removeIndex(generationId.indexId);
+        initialized.removeIndex(generationId);
+        var retiring = workers.submit(() -> manager.killIndexCursors(generationId));
+        try {
+          retiring.get(1, TimeUnit.SECONDS);
+        } catch (java.util.concurrent.TimeoutException serializedWithOpening) {
+          // A manager may also serialize retirement with in-flight registration.
+        } finally {
+          release.countDown();
+        }
+        retiring.get(5, TimeUnit.SECONDS);
+        try {
+          var cursor = opening.get(5, TimeUnit.SECONDS);
+          try {
+            assertThat(manager.hasOpenCursors(generationId)).isFalse();
+            if (pinned) {
+              assertThat(manager.isDirectCursor(cursor.cursorId)).isFalse();
+            }
+          } finally {
+            manager.killCursor(cursor.cursorId);
+          }
+        } catch (ExecutionException rejected) {
+          assertThat(rejected.getCause())
+              .isInstanceOf(com.xgen.mongot.index.IndexUnavailableException.class);
+          assertThat(manager.hasOpenCursors(generationId)).isFalse();
+        }
+      } finally {
+        release.countDown();
+      }
+    }
+  }
+
+  @Test
+  public void close_activeDeepGetMore_signalsProducerBeforeWaitingForShutdown() throws Exception {
+    var cursor =
+        openDeepCursor(
+            com.xgen.mongot.util.concurrent.Executors.singleThreadScheduledExecutor(
+                "cursor-shutdown-test", new SimpleMeterRegistry()));
+    var entered = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    org.mockito.Mockito.doAnswer(
+            call -> {
+              entered.countDown();
+              while (!release.await(20, TimeUnit.MILLISECONDS)) {
+                QueryCancellation.check();
+              }
+              return null;
+            })
+        .when(cursor.producer())
+        .execute(any(), any());
+
+    try (var workers = Executors.newFixedThreadPool(2)) {
+      var page =
+          workers.submit(
+              () ->
+                  cursor
+                      .manager()
+                      .getNextBatch(
+                          cursor.id(),
+                          CursorConfig.DEFAULT_BSON_SIZE_SOFT_LIMIT,
+                          QueryCursorOptions.empty()));
+      try {
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        var shutdown = workers.submit(cursor.manager()::close);
+        shutdown.get(3, TimeUnit.SECONDS);
+        var failure =
+            Assert.assertThrows(ExecutionException.class, () -> page.get(3, TimeUnit.SECONDS));
+        assertThat(failure.getCause()).isInstanceOf(MongotCursorNotFoundException.class);
+        org.mockito.Mockito.verify(cursor.producer()).close();
+      } finally {
+        release.countDown();
+      }
+    }
+  }
+
+  @Test
+  public void getNextBatch_deepVectorIoFailure_closesProducerAndUnregistersCursor()
+      throws Exception {
+    var cursor = openDeepCursor(mock(NamedScheduledExecutorService.class));
+    var manager = cursor.manager();
+    var producer = cursor.producer();
+    long cursorId = cursor.id();
+    var failure = new IOException("Injected spill read failure");
+    var bytes = CursorConfig.DEFAULT_BSON_SIZE_SOFT_LIMIT;
+    var options = QueryCursorOptions.empty();
+    org.mockito.Mockito.when(producer.getNextBatch(bytes))
+        .thenReturn(new org.bson.BsonArray())
+        .thenThrow(failure);
     manager.getNextBatch(cursorId, bytes, options);
 
     var actual =

@@ -26,10 +26,15 @@ import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.MultiReader;
+import org.apache.lucene.index.Term;
 import org.apache.lucene.index.VectorSimilarityFunction;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.IndexOrDocValuesQuery;
 import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermInSetQuery;
+import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.util.BytesRef;
 import org.bson.BsonDocument;
@@ -208,7 +213,7 @@ public class RankedVectorCursorResourceTest {
   }
 
   @Test
-  public void open_concurrentLargeInFilters_reservationsCoverRetainedHeap() throws Exception {
+  public void open_concurrentWideFilters_reservationsCoverRetainedHeap() throws Exception {
     // Separate heap, serial full GC, and a shared prebuilt query isolate retained cursor state
     // from unrelated tests and from transient BSON parsing / term construction.
     Path output = temp.newFile().toPath();
@@ -237,15 +242,22 @@ public class RankedVectorCursorResourceTest {
 
   @RunWith(Parameterized.class)
   public static final class FilterHeapProbe {
+    public enum FilterForm {
+      IN,
+      DISJUNCTION
+    }
+
     @Parameterized.Parameters(
-        name = "{0} terms, {1} three-byte prefix characters, {2} leaves, {3} cursors")
+        name = "{4}, {0} terms, {1} three-byte prefix characters, {2} leaves, {3} cursors")
     public static List<Object[]> shapes() {
       return List.of(
-          new Object[] {100_000, 0, 2, 6},
-          new Object[] {16, 0, 16, 8},
-          new Object[] {15, 7200, 16, 8},
-          new Object[] {16, 7200, 16, 8},
-          new Object[] {17, 7200, 16, 8});
+          new Object[] {100_000, 0, 2, 6, FilterForm.IN},
+          new Object[] {16, 0, 16, 8, FilterForm.IN},
+          new Object[] {15, 7200, 16, 8, FilterForm.IN},
+          new Object[] {16, 7200, 16, 8, FilterForm.IN},
+          new Object[] {17, 7200, 16, 8, FilterForm.IN},
+          new Object[] {1024, 0, 16, 8, FilterForm.DISJUNCTION},
+          new Object[] {4096, 0, 16, 8, FilterForm.DISJUNCTION});
     }
 
     @Parameterized.Parameter(0)
@@ -259,6 +271,9 @@ public class RankedVectorCursorResourceTest {
 
     @Parameterized.Parameter(3)
     public int cursorCount;
+
+    @Parameterized.Parameter(4)
+    public FilterForm form;
 
     @Test
     public void open_sharedPredicate_keepsAdmittedStateWithinReservations() throws Exception {
@@ -275,10 +290,31 @@ public class RankedVectorCursorResourceTest {
     }
 
     private void checkHeap(IndexSearcher searcher, List<BytesRef> terms) throws Exception {
-      var filter =
-          new IndexOrDocValuesQuery(
-              new TermInSetQuery("brand", terms),
-              SortedSetDocValuesField.newSlowSetQuery("brand", terms));
+      int originalLimit = IndexSearcher.getMaxClauseCount();
+      try {
+        Query filter;
+        if (this.form == FilterForm.IN) {
+          filter =
+              new IndexOrDocValuesQuery(
+                  new TermInSetQuery("brand", terms),
+                  SortedSetDocValuesField.newSlowSetQuery("brand", terms));
+        } else {
+          // The server supports an explicit maxClauseLimit above Lucene's default of 1024.
+          IndexSearcher.setMaxClauseCount(Math.max(originalLimit, terms.size()));
+          var disjunction = new BooleanQuery.Builder();
+          for (var term : terms) {
+            disjunction.add(new TermQuery(new Term("brand", term)), BooleanClause.Occur.SHOULD);
+          }
+          filter = disjunction.build();
+        }
+        measureRetainedState(searcher, terms, filter);
+      } finally {
+        IndexSearcher.setMaxClauseCount(originalLimit);
+      }
+    }
+
+    private void measureRetainedState(IndexSearcher searcher, List<BytesRef> terms, Query filter)
+        throws Exception {
       var config = options("{initialScoreBudget:1,lookaheadHits:1}");
       try (var warm = RankedVectorCursor.open(searcher, "v", TARGET, filter, config)) {
         assertThat(warm.poll(1, 4).hits()).hasSize(1);
@@ -288,7 +324,15 @@ public class RankedVectorCursorResourceTest {
       @Var long reserved = 0;
       try {
         for (int i = 0; i < this.cursorCount; i++) {
-          var cursor = RankedVectorCursor.open(searcher, "v", TARGET, filter, config);
+          RankedVectorCursor cursor;
+          try {
+            cursor = RankedVectorCursor.open(searcher, "v", TARGET, filter, config);
+          } catch (com.xgen.mongot.index.query.VectorStreamResourceLimitException limited) {
+            if (this.form != FilterForm.DISJUNCTION || cursors.isEmpty()) {
+              throw limited;
+            }
+            break;
+          }
           cursors.add(cursor);
           assertThat(cursor.poll(1, 4).hits()).hasSize(1);
           reserved += cursor.explanation(false, false).getInt64("reservedMemoryBytes").getValue();

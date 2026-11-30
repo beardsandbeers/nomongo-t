@@ -68,6 +68,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -6269,28 +6270,7 @@ public class StandaloneGrpcServerTest {
     String previousCapacity = System.setProperty(capacityKey, "16");
     String previousPath = System.clearProperty(pathKey);
     try (var f = new Fixture(data())) {
-      String id;
-      if (vectorStage) {
-        id =
-            f.catalog
-                .createIndex(
-                    CreateIndexRequest.newBuilder()
-                        .setName("upgrade-vector")
-                        .setType(IndexType.INDEX_TYPE_VECTOR_SEARCH)
-                        .setDefinitionBson(
-                            bson(
-                                "{fields:[{type:'vector',path:'v',numDimensions:2,"
-                                    + "similarity:'euclidean'}]}"))
-                        .build())
-                .getIndexId();
-        f.ready(id, 1);
-      } else {
-        id =
-            f.create(
-                "upgrade-search",
-                "{mappings:{dynamic:false,fields:{"
-                    + "v:{type:'vector',numDimensions:2,similarity:'euclidean'}}}}");
-      }
+      String id = createStreamIndex(f, vectorStage, 1);
       upsertStreamVectors(f, id, 512);
       String criteria = "{path:'v',queryVector:[1,0],stream:true}";
       var request =
@@ -6319,6 +6299,459 @@ public class StandaloneGrpcServerTest {
     } finally {
       restoreSystemProperty(pathKey, previousPath);
       restoreSystemProperty(capacityKey, previousCapacity);
+    }
+  }
+
+  private static String createStreamIndex(Fixture f, boolean vectorStage, int partitions)
+      throws Exception {
+    if (!vectorStage) {
+      return f.create(
+          "stream-search",
+          "{numPartitions:"
+              + partitions
+              + ",mappings:{dynamic:false,fields:{v:{type:'vector',numDimensions:2,"
+              + "similarity:'euclidean'}}}}");
+    }
+    var id =
+        f.catalog
+            .createIndex(
+                CreateIndexRequest.newBuilder()
+                    .setName("stream-vector")
+                    .setType(IndexType.INDEX_TYPE_VECTOR_SEARCH)
+                    .setDefinitionBson(
+                        bson(
+                            "{numPartitions:"
+                                + partitions
+                                + ",fields:[{type:'vector',path:'v',numDimensions:2,"
+                                + "similarity:'euclidean'}]}"))
+                    .build())
+            .getIndexId();
+    f.ready(id, 1);
+    return id;
+  }
+
+  private static QueryRequest streamRequest(String id, boolean vectorStage, String options) {
+    String criteria = "{path:'v',queryVector:[1,0],stream:" + options + "}";
+    return QueryRequest.newBuilder()
+        .setIndexId(id)
+        .setBatchSize(1)
+        .setQueryBson(bson(vectorStage ? criteria : "{vectorSearch:" + criteria + "}"))
+        .build();
+  }
+
+  @Test
+  public void getMore_vectorSearchAfterOpeningRpcDeadline_drainsWithFreshDeadline()
+      throws Exception {
+    assertResumeAfterDeadline(true, 1);
+  }
+
+  @Test
+  public void getMore_partitionedVectorSearchAfterOpeningRpcDeadline_drainsWithFreshDeadline()
+      throws Exception {
+    assertResumeAfterDeadline(true, 2);
+  }
+
+  @Test
+  public void getMore_partitionedSearchOperatorAfterOpeningRpcDeadline_drainsWithFreshDeadline()
+      throws Exception {
+    assertResumeAfterDeadline(false, 2);
+  }
+
+  private void assertResumeAfterDeadline(boolean vectorStage, int partitions) throws Exception {
+    Similarity.load();
+    try (var f = new Fixture(data())) {
+      String id = createStreamIndex(f, vectorStage, partitions);
+      upsertStreamVectors(f, id, 512);
+      var request = streamRequest(id, vectorStage, "{initialScoreBudget:4,lookaheadHits:2}");
+      var deadline = io.grpc.Deadline.after(2, TimeUnit.SECONDS);
+      var opener = f.queries.withDeadline(deadline);
+      var first = vectorStage ? opener.vectorSearch(request) : opener.search(request);
+      assertThat(first.getCursorId()).isNotEqualTo(0);
+      // The first RPC has completed successfully. Only its deadline expires between pages.
+      TimeUnit.NANOSECONDS.sleep(
+          Math.max(0, deadline.timeRemaining(TimeUnit.NANOSECONDS))
+              + TimeUnit.MILLISECONDS.toNanos(20));
+      assertThat(deadline.isExpired()).isTrue();
+
+      assertCompleteStream(f, vectorStage, first, 512, 53);
+      assertThat(f.hasOpenCursors(id)).isFalse();
+    }
+  }
+
+  private record SpillSettings(Path root, String previousPath, String previousCapacity)
+      implements AutoCloseable {
+    private static SpillSettings open(int queueEntries) {
+      Path root = streamScratch.getRoot().toPath().resolve("vector-spill");
+      return new SpillSettings(
+          root,
+          System.setProperty("mongot.vectorStream.scratchPath", root.toString()),
+          System.setProperty("mongot.vectorStream.queueEntries", Integer.toString(queueEntries)));
+    }
+
+    private List<Path> runs() throws Exception {
+      try (var files = Files.walk(this.root)) {
+        return files.filter(file -> file.toString().endsWith(".bin")).toList();
+      }
+    }
+
+    private void assertClean() throws Exception {
+      try (var files = Files.list(this.root)) {
+        assertThat(files.map(file -> file.getFileName().toString()).toList())
+            .containsExactly("owner.lock");
+      }
+    }
+
+    @Override
+    public void close() {
+      restoreSystemProperty("mongot.vectorStream.scratchPath", this.previousPath);
+      restoreSystemProperty("mongot.vectorStream.queueEntries", this.previousCapacity);
+    }
+  }
+
+  private static GetMoreRequest streamPage(long cursor, int batchSize) {
+    return GetMoreRequest.newBuilder().setCursorId(cursor).setBatchSize(batchSize).build();
+  }
+
+  private static void assertCompleteStream(
+      Fixture f, boolean vectorStage, QueryResponse first, int count, int batchSize) {
+    var seen = new BitSet(count);
+    String score = vectorStage ? "$vectorSearchScore" : "$searchScore";
+    @Var var page = first;
+    for (int i = 0; i <= count; i++) {
+      var batch = new RawBsonDocument(page.getBatchBson().toByteArray());
+      for (var hit : batch.getArray("results")) {
+        var doc = hit.asDocument();
+        int id = doc.getNumber("_id").intValue();
+        assertThat(id).isAtLeast(0);
+        assertThat(id).isLessThan(count);
+        assertWithMessage("duplicate document %s", id).that(seen.get(id)).isFalse();
+        seen.set(id);
+        float squaredDistance = (float) id * id;
+        assertThat((float) doc.getNumber(score).doubleValue())
+            .isEqualTo(1f / (1 + squaredDistance));
+      }
+      if (page.getCursorId() == 0) {
+        break;
+      }
+      page =
+          f.queries
+              .withDeadlineAfter(5, TimeUnit.SECONDS)
+              .getMore(streamPage(page.getCursorId(), batchSize));
+    }
+    assertThat(page.getCursorId()).isEqualTo(0);
+    assertThat(seen.cardinality()).isEqualTo(count);
+  }
+
+  @Test
+  public void getMore_singleVectorPartitionBeyondLegacyCap_drainsEveryIdAndScoreOverRpc()
+      throws Exception {
+    Similarity.load();
+    try (var spill = SpillSettings.open(512);
+        var f = new Fixture(data())) {
+      String id = createStreamIndex(f, true, 1);
+      // The former cap applied per reader. Keep all vectors on a single partition.
+      int count = 250_017;
+      f.upsertMany(id, count, i -> "{_id:" + i + ",v:[" + (i + 1) + ",0]}");
+      f.stats(id);
+      var first = f.queries.vectorSearch(streamRequest(id, true, "true"));
+      assertThat(spill.runs()).isNotEmpty();
+
+      assertCompleteStream(f, true, first, count, 997);
+
+      assertThat(f.hasOpenCursors(id)).isFalse();
+      spill.assertClean();
+    }
+  }
+
+  @Test
+  public void getMore_damagedSpillInSearchOperator_retiresOnlyFailedCursor() throws Exception {
+    assertDamagedSpillIsIsolated(false);
+  }
+
+  @Test
+  public void getMore_damagedSpillInVectorStage_retiresOnlyFailedCursor() throws Exception {
+    assertDamagedSpillIsIsolated(true);
+  }
+
+  private void assertDamagedSpillIsIsolated(boolean vectorStage) throws Exception {
+    Similarity.load();
+    try (var spill = SpillSettings.open(512);
+        var f = new Fixture(data())) {
+      String id = createStreamIndex(f, vectorStage, 2);
+      int count = 6000;
+      f.upsertMany(id, count, i -> "{_id:" + i + ",v:[" + (i + 1) + ",0]}");
+      f.stats(id); // Refresh both partitions before pinning either snapshot.
+      var request = streamRequest(id, vectorStage, "{initialScoreBudget:4096,lookaheadHits:2}");
+      var damaged = vectorStage ? f.queries.vectorSearch(request) : f.queries.search(request);
+      var damagedRuns = spill.runs();
+      var coldRuns = new ArrayList<Path>();
+      for (Path run : damagedRuns) {
+        // The first 256 entries are already cached. Damage a run that needs another read.
+        if (Files.size(run) > 256 * (Integer.BYTES + Float.BYTES) + Integer.BYTES) {
+          coldRuns.add(run);
+        }
+      }
+      assertThat(coldRuns).isNotEmpty();
+      var survivor = vectorStage ? f.queries.vectorSearch(request) : f.queries.search(request);
+      assertThat(spill.runs().size()).isGreaterThan(damagedRuns.size());
+      for (Path run : coldRuns) {
+        Files.write(run, new byte[0]);
+      }
+
+      var more = streamPage(damaged.getCursorId(), 31);
+      var failure =
+          assertThrows(
+              StatusRuntimeException.class,
+              () -> {
+                for (int i = 0; i <= count; i++) {
+                  var page = f.queries.getMore(more);
+                  assertThat(page.getCursorId()).isEqualTo(damaged.getCursorId());
+                }
+              });
+      assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+      assertThat(
+              assertThrows(StatusRuntimeException.class, () -> f.queries.getMore(more))
+                  .getStatus()
+                  .getCode())
+          .isEqualTo(Status.Code.NOT_FOUND);
+      assertThat(damagedRuns.stream().anyMatch(Files::exists)).isFalse();
+
+      assertCompleteStream(f, vectorStage, survivor, count, 73);
+      assertThat(f.hasOpenCursors(id)).isFalse();
+      spill.assertClean();
+    }
+  }
+
+  @Test
+  public void vectorSearch_sharedMemoryPressureAcrossStages_rejectsThenReusesCapacity()
+      throws Exception {
+    Similarity.load();
+    try (var spill = SpillSettings.open(16);
+        var f = new Fixture(data())) {
+      String search = createStreamIndex(f, false, 1);
+      String vector = createStreamIndex(f, true, 2);
+      upsertStreamVectors(f, search, 512);
+      upsertStreamVectors(f, vector, 512);
+      String options = "{initialScoreBudget:65536,lookaheadHits:2}";
+      var request = streamRequest(search, false, options);
+      var vectorRequest = streamRequest(vector, true, options);
+      var held = new ArrayList<QueryResponse>();
+      var pressure =
+          assertThrows(
+              StatusRuntimeException.class,
+              () -> {
+                for (int i = 0; i < 32; i++) {
+                  var first = f.queries.search(request);
+                  assertThat(first.getCursorId()).isNotEqualTo(0);
+                  held.add(first);
+                }
+              });
+      assertThat(pressure.getStatus().getCode()).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+      assertThat(held.size()).isGreaterThan(2);
+      // Free one reader's reservation. The partitioned stage must unwind any partial open
+      // when only one of its two readers can fit.
+      f.queries.killCursor(
+          KillCursorRequest.newBuilder().setCursorId(held.removeLast().getCursorId()).build());
+      var rejected =
+          assertThrows(StatusRuntimeException.class, () -> f.queries.vectorSearch(vectorRequest));
+      assertThat(rejected.getStatus().getCode()).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+      assertThat(f.hasOpenCursors(vector)).isFalse();
+      var retry = f.queries.search(request);
+      assertCompleteStream(f, false, retry, 512, 97);
+      var survivor = held.removeLast();
+      for (var cursor : held) {
+        f.queries.killCursor(
+            KillCursorRequest.newBuilder().setCursorId(cursor.getCursorId()).build());
+      }
+      assertCompleteStream(f, false, survivor, 512, 39);
+      assertCompleteStream(f, true, f.queries.vectorSearch(vectorRequest), 512, 63);
+      assertThat(f.hasOpenCursors(search)).isFalse();
+      assertThat(f.hasOpenCursors(vector)).isFalse();
+      spill.assertClean();
+    }
+  }
+
+  @Test
+  public void expireIdle_activeDeepPageDoesNotBlockSweepOfIdleSiblings() throws Exception {
+    Similarity.load();
+    try (var spill = SpillSettings.open(16);
+        var f = new Fixture(data());
+        var workers = Executors.newFixedThreadPool(2)) {
+      String id = createStreamIndex(f, false, 1);
+      upsertStreamVectors(f, id, 512);
+      var slow = new AtomicBoolean();
+      var entered = new CountDownLatch(1);
+      var release = new CountDownLatch(1);
+      slowStreamPages(f, id, slow, entered, release);
+      var request = streamRequest(id, false, "{initialScoreBudget:128,lookaheadHits:2}");
+      long first = f.queries.search(request).getCursorId();
+      long second = f.queries.search(request).getCursorId();
+      assertThat(spill.runs()).isNotEmpty();
+      var field = StandaloneGrpcServer.class.getDeclaredField("queries");
+      field.setAccessible(true);
+      var service = (StandaloneQueryService) field.get(f.server);
+      var leases = StandaloneQueryService.class.getDeclaredField("leases");
+      leases.setAccessible(true);
+      var registry = (Map<?, ?>) leases.get(service);
+      assertThat(registry.keySet()).containsExactly(first, second);
+      // Make the sweep encounter the active page before the idle sibling on every run.
+      long active = (Long) registry.keySet().iterator().next();
+      long idle = active == first ? second : first;
+      slow.set(true);
+      var page = workers.submit(() -> f.queries.getMore(streamPage(active, 400)));
+      try {
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        // Advance only the inactivity clock, after the active page has acquired its lease.
+        for (long cursor : List.of(active, idle)) {
+          var lease = registry.get(cursor);
+          var access = lease.getClass().getDeclaredField("lastAccess");
+          access.setAccessible(true);
+          access.setLong(lease, System.nanoTime() - Duration.ofMinutes(3).toNanos());
+        }
+        workers.submit(service::expireIdle).get(3, TimeUnit.SECONDS);
+        assertThat(f.runtime.cursors().isDirectCursor(active)).isTrue();
+        assertThat(f.runtime.cursors().isDirectCursor(idle)).isFalse();
+      } finally {
+        release.countDown();
+      }
+      assertThat(page.get(5, TimeUnit.SECONDS).getCursorId()).isEqualTo(active);
+      f.queries.killCursor(KillCursorRequest.newBuilder().setCursorId(active).build());
+      assertThat(f.hasOpenCursors(id)).isFalse();
+      spill.assertClean();
+    }
+  }
+
+  @Test
+  public void killCursor_slowCancellationOfOnePage_doesNotBlockSignallingAnother()
+      throws Exception {
+    assertIndependentCancellation(CursorStop.KILL_RPC);
+  }
+
+  @Test
+  public void generationRetired_slowCancellationOfOnePage_doesNotBlockSignallingAnother()
+      throws Exception {
+    assertIndependentCancellation(CursorStop.GENERATION_RETIRED);
+  }
+
+  @Test
+  public void invalidateReads_slowCancellationOfOnePage_doesNotBlockSignallingAnother()
+      throws Exception {
+    assertIndependentCancellation(CursorStop.READ_LEASE_INVALIDATED);
+  }
+
+  private void assertIndependentCancellation(CursorStop stop) throws Exception {
+    Similarity.load();
+    try (var spill = SpillSettings.open(16);
+        var f = new Fixture(data());
+        var workers = Executors.newFixedThreadPool(4)) {
+      String id = createStreamIndex(f, false, 1);
+      upsertStreamVectors(f, id, 512);
+      var firstCancellation = new AtomicBoolean(true);
+      var paging = new AtomicBoolean();
+      var bothActive = new CountDownLatch(2);
+      var firstStopping = new CountDownLatch(1);
+      var secondStopping = new CountDownLatch(1);
+      var release = new CountDownLatch(1);
+      captureSnapshot(
+          f,
+          id,
+          (actual, observed) -> {
+            var entered = new AtomicBoolean();
+            Mockito.doAnswer(
+                    call -> {
+                      Runnable check = call.getArgument(0);
+                      actual.setCancellationCheck(
+                          () -> {
+                            if (paging.get() && entered.compareAndSet(false, true)) {
+                              bothActive.countDown();
+                              try {
+                                while (!release.await(20, TimeUnit.MILLISECONDS)) {
+                                  check.run();
+                                }
+                              } catch (StatusRuntimeException stopped) {
+                                if (firstCancellation.getAndSet(false)) {
+                                  firstStopping.countDown();
+                                  // Model a producer that has observed cancellation but is slow to
+                                  // unwind.
+                                  awaitRelease(release);
+                                } else {
+                                  secondStopping.countDown();
+                                }
+                                throw stopped;
+                              } catch (InterruptedException interrupted) {
+                                Thread.currentThread().interrupt();
+                                throw new AssertionError(interrupted);
+                              }
+                            }
+                            check.run();
+                          });
+                      return null;
+                    })
+                .when(observed)
+                .setCancellationCheck(ArgumentMatchers.any());
+          });
+      var request = streamRequest(id, false, "{initialScoreBudget:128,lookaheadHits:2}");
+      var firstResult = f.queries.search(request);
+      long first = firstResult.getCursorId();
+      long second = f.queries.search(request).getCursorId();
+      assertThat(spill.runs()).isNotEmpty();
+      paging.set(true);
+      var firstPage = workers.submit(() -> f.queries.getMore(streamPage(first, 400)));
+      var secondPage = workers.submit(() -> f.queries.getMore(streamPage(second, 400)));
+      try {
+        assertThat(bothActive.await(5, TimeUnit.SECONDS)).isTrue();
+        var stops = new ArrayList<Future<?>>();
+        stops.add(
+            workers.submit(
+                () -> {
+                  switch (stop) {
+                    case KILL_RPC ->
+                        f.queries.killCursor(
+                            KillCursorRequest.newBuilder().setCursorId(first).build());
+                    case GENERATION_RETIRED ->
+                        f.server.generationRetired(firstResult.getGenerationId());
+                    case READ_LEASE_INVALIDATED -> f.runtime.reads().invalidate(id);
+                    default -> throw new AssertionError(stop);
+                  }
+                }));
+        assertWithMessage("first reader observed %s", stop)
+            .that(firstStopping.await(5, TimeUnit.SECONDS))
+            .isTrue();
+        if (stop == CursorStop.KILL_RPC) {
+          stops.add(
+              workers.submit(
+                  () ->
+                      f.queries.killCursor(
+                          KillCursorRequest.newBuilder().setCursorId(second).build())));
+        }
+        assertWithMessage("second reader must observe %s while the first is unwinding", stop)
+            .that(secondStopping.await(3, TimeUnit.SECONDS))
+            .isTrue();
+        release.countDown();
+        for (var stopping : stops) {
+          stopping.get(5, TimeUnit.SECONDS);
+        }
+        for (var page : List.of(firstPage, secondPage)) {
+          var e =
+              assertThrows(
+                  java.util.concurrent.ExecutionException.class,
+                  () -> page.get(5, TimeUnit.SECONDS));
+          assertThat(Status.fromThrowable(e.getCause()).getCode()).isEqualTo(stop.expectedStatus);
+        }
+      } finally {
+        release.countDown();
+      }
+      assertThat(f.hasOpenCursors(id)).isFalse();
+      spill.assertClean();
+    }
+  }
+
+  private static void awaitRelease(CountDownLatch release) {
+    try {
+      assertThat(release.await(15, TimeUnit.SECONDS)).isTrue();
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new AssertionError(interrupted);
     }
   }
 

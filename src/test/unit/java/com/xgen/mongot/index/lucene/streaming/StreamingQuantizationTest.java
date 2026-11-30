@@ -8,7 +8,9 @@ import com.xgen.mongot.index.lucene.vector.HnswWriteParams;
 import com.xgen.mongot.index.lucene.vector.NativeHnswScalarQuantizedVectorsFormat;
 import com.xgen.mongot.index.query.VectorSearchQuery;
 import com.xgen.mongot.index.query.operators.ApproximateVectorSearchCriteria;
+import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Random;
@@ -16,17 +18,24 @@ import org.apache.lucene.codecs.KnnVectorsFormat;
 import org.apache.lucene.codecs.lucene104.Lucene104Codec;
 import org.apache.lucene.codecs.lucene99.Lucene99HnswVectorsFormat;
 import org.apache.lucene.document.Document;
+import org.apache.lucene.document.Field;
 import org.apache.lucene.document.KnnByteVectorField;
 import org.apache.lucene.document.KnnFloatVectorField;
+import org.apache.lucene.document.StringField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.NoMergePolicy;
+import org.apache.lucene.index.Term;
 import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.util.VectorUtil;
 import org.bson.BsonDocument;
+import org.junit.ClassRule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
@@ -75,21 +84,147 @@ public class StreamingQuantizationTest {
     };
   }
 
+  private boolean usesBytes() {
+    return this.format == Format.INT8
+        || this.format == Format.BIT
+        || this.format == Format.BINARY_INT8;
+  }
+
+  private static final int QUERY_ID = 54;
+
+  private float expectedScore(byte[][] bytes, float[][] floats, int doc) {
+    if (this.format == Format.BIT) {
+      return 1f
+          - (float) VectorUtil.xorBitCount(bytes[QUERY_ID], bytes[doc])
+              / (Byte.SIZE * bytes[doc].length);
+    }
+    return usesBytes()
+        ? this.metric.compare(bytes[QUERY_ID], bytes[doc])
+        : this.metric.compare(floats[QUERY_ID], floats[doc]);
+  }
+
+  private Lucene104Codec codec() {
+    var vectorFormat = vectorsFormat();
+    return new Lucene104Codec() {
+      @Override
+      public KnnVectorsFormat getKnnVectorsFormatForField(String field) {
+        return vectorFormat;
+      }
+    };
+  }
+
+  @ClassRule public static final TemporaryFolder scratch = new TemporaryFolder();
+
+  @Test
+  public void poll_forcedSpillAcrossSegments_matchesAllLiveFilteredIdsAndRetainedScores()
+      throws Exception {
+    int count = 384;
+    byte[][] bytes = new byte[count][32];
+    float[][] floats = new float[count][32];
+    var random = new Random(47591);
+    var eligible = new BitSet(count);
+    var root = scratch.getRoot().toPath().resolve("runs");
+    String oldRoot = System.setProperty("mongot.vectorStream.scratchPath", root.toString());
+    String oldCapacity = System.setProperty("mongot.vectorStream.queueEntries", "16");
+    try (var directory = new ByteBuffersDirectory()) {
+      try (var writer =
+          new IndexWriter(
+              directory,
+              new IndexWriterConfig().setCodec(codec()).setMergePolicy(NoMergePolicy.INSTANCE))) {
+        for (int id = 0; id < count; id++) {
+          random.nextBytes(bytes[id]);
+          if (id % 7 == 0) {
+            bytes[id] = bytes[0].clone();
+          }
+          for (int d = 0; d < floats[id].length; d++) {
+            floats[id][d] = bytes[id][d] / 128f;
+          }
+          if (this.metric == VectorSimilarityFunction.DOT_PRODUCT) {
+            VectorUtil.l2normalize(floats[id]);
+          }
+          var doc = new Document();
+          doc.add(new StringField("id", Integer.toString(id), Field.Store.NO));
+          if (id % 5 != 0) {
+            doc.add(new StringField("group", "eligible", Field.Store.NO));
+          }
+          if (id % 13 != 0) {
+            doc.add(
+                usesBytes()
+                    ? new KnnByteVectorField("v", bytes[id], this.metric)
+                    : new KnnFloatVectorField("v", floats[id], this.metric));
+          }
+          eligible.set(id, id % 5 != 0 && id % 13 != 0 && id % 17 != 0);
+          writer.addDocument(doc);
+          if (id == count / 2 - 1) {
+            writer.commit();
+          }
+        }
+        for (int id = 0; id < count; id += 17) {
+          writer.deleteDocuments(new Term("id", Integer.toString(id)));
+        }
+      }
+      var options =
+          ((ApproximateVectorSearchCriteria)
+                  VectorSearchQuery.fromBson(
+                          BsonDocument.parse(
+                              "{path:'v',index:'idx',queryVector:[1],"
+                                  + "stream:{initialScoreBudget:128,lookaheadHits:3}}"))
+                      .criteria())
+              .streaming()
+              .orElseThrow();
+      var filter = new TermQuery(new Term("group", "eligible"));
+      var seen = new BitSet(count);
+      try (var reader = DirectoryReader.open(directory);
+          var cursor =
+              usesBytes()
+                  ? new StreamingKnnQuery.Bytes("v", bytes[QUERY_ID], 16, filter, options)
+                      .openOnPinnedReader(new IndexSearcher(reader))
+                  : new StreamingKnnQuery.Floats("v", floats[QUERY_ID], 16, filter, options)
+                      .openOnPinnedReader(new IndexSearcher(reader))) {
+        assertThat(reader.leaves()).hasSize(2);
+        for (int i = 0; i < count * 4; i++) {
+          int pageSize = 1 + random.nextInt(19);
+          var page = cursor.poll(pageSize, 1 + random.nextInt(13));
+          assertThat(page.hits().size()).isAtMost(pageSize);
+          for (var hit : page.hits()) {
+            int id = hit.doc();
+            assertThat(eligible.get(id)).isTrue();
+            assertThat(seen.get(id)).isFalse();
+            seen.set(id);
+            assertThat(hit.score()).isWithin(1e-6f).of(expectedScore(bytes, floats, id));
+          }
+          if (page.exhausted()) {
+            break;
+          }
+        }
+        assertThat(seen).isEqualTo(eligible);
+        assertThat(cursor.poll(1, 1)).isEqualTo(new RankedVectorCursor.Batch(List.of(), true));
+        assertThat(cursor.explanation(true, false).getInt64("peakScratchBytes").getValue())
+            .isGreaterThan(4096);
+      }
+      try (var files = Files.list(root)) {
+        assertThat(files.map(file -> file.getFileName().toString()).toList())
+            .containsExactly("owner.lock");
+      }
+    } finally {
+      restore("mongot.vectorStream.scratchPath", oldRoot);
+      restore("mongot.vectorStream.queueEntries", oldCapacity);
+    }
+  }
+
+  private static void restore(String key, String value) {
+    if (value == null) {
+      System.clearProperty(key);
+    } else {
+      System.setProperty(key, value);
+    }
+  }
+
   @Test
   public void stream_quantizedOrRawGraph_usesCorrectRetainedScoreAndStageCandidates()
       throws Exception {
-    boolean bytes =
-        this.format == Format.INT8
-            || this.format == Format.BIT
-            || this.format == Format.BINARY_INT8;
-    var vectorFormat = vectorsFormat();
-    var codec =
-        new Lucene104Codec() {
-          @Override
-          public KnnVectorsFormat getKnnVectorsFormatForField(String field) {
-            return vectorFormat;
-          }
-        };
+    boolean bytes = usesBytes();
+    var codec = codec();
     var random = new Random(917);
     byte[][] b = new byte[128][32];
     float[][] f = new float[128][32];
@@ -123,8 +258,8 @@ public class StreamingQuantizationTest {
         var searcher = new IndexSearcher(reader);
         try (var c =
             bytes
-                ? RankedVectorCursor.open(searcher, "v", b[54], null, options)
-                : RankedVectorCursor.open(searcher, "v", f[54], null, options)) {
+                ? RankedVectorCursor.open(searcher, "v", b[QUERY_ID], null, options)
+                : RankedVectorCursor.open(searcher, "v", f[QUERY_ID], null, options)) {
           assertThat(c.cachedNodes()).isAtMost(96);
           var segment = c.explanation(true, false).getArray("segments").get(0).asDocument();
           String policy =
@@ -136,19 +271,13 @@ public class StreamingQuantizationTest {
           var batch = c.poll(4, 32);
           assertThat(batch.hits()).hasSize(4);
           for (var hit : batch.hits()) {
-            float expected =
-                this.format == Format.BIT
-                    ? 1f - VectorUtil.xorBitCount(b[54], b[hit.doc()]) / 256f
-                    : bytes
-                        ? this.metric.compare(b[54], b[hit.doc()])
-                        : this.metric.compare(f[54], f[hit.doc()]);
-            assertThat(hit.score()).isWithin(1e-6f).of(expected);
+            assertThat(hit.score()).isWithin(1e-6f).of(expectedScore(b, f, hit.doc()));
           }
         }
         var query =
             bytes
-                ? new StreamingKnnQuery.Bytes("v", b[54], 32, null, options)
-                : new StreamingKnnQuery.Floats("v", f[54], 32, null, options);
+                ? new StreamingKnnQuery.Bytes("v", b[QUERY_ID], 32, null, options)
+                : new StreamingKnnQuery.Floats("v", f[QUERY_ID], 32, null, options);
         assertThat(searcher.search(query, 32).scoreDocs).hasLength(32);
       }
     }
