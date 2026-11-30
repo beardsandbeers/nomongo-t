@@ -18,9 +18,12 @@ Both approximate vector search stages accept the following forms.
 | `stream: true, limit: k` | Use the finite streaming candidate pool and ordinary final ranking. |
 | `stream: true` without `limit` | Return a live cursor. Each getMore resumes the pinned graph walk. `numCandidates` sizes initial exploration and defaults to 256 for this form. |
 | `stream: { ... }` | Force streaming with overrides. Omitting `limit` opens the same live cursor. |
+| `stream: {deep: true}` without `limit` | Continue beyond the default discovery cap with bounded queues and optional scratch spill. |
 | Omitted or `stream: false` | Use classic ANN with the existing required limit. |
 
 Open-ended results use vector similarity. Quantized fields score passing discoveries against the retained vectors before delivery. Later pages may discover higher-scoring hits. Exhaustion covers the eligible nodes reachable from the graph seeds. A cursor that needs another discovery beyond `maxCachedNodes` reports the resource limit. Early close releases the pinned reader.
+
+Deep mode reseeds graph leaves until it has considered all vector ordinals on the pinned reader. Configure a local scratch directory for walks that outgrow their hot queues. [Deep paging and scratch setup](deep-vector-streaming-design.md#run-the-opt-in-mode)
 
 **Automatic routing.** Each segment uses the vector population for the requested field, its physical codec and encoding, and the query's `limit` and resolved `numCandidates`. A small segment goes straight to classic, even when a sibling is large. On eligible segments, 512 stratified vector ordinals estimate the number of live vectors passing the full predicate. The sampling path checks membership without reading embeddings or building the accepted-document bitmap. Unfiltered queries, unsupported predicates, unsupported stage shapes, and budgets outside the calibrated range use classic.
 

@@ -4,16 +4,20 @@ import com.google.errorprone.annotations.Var;
 import com.xgen.mongot.index.lucene.explain.knn.VectorSearchExplainer;
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.index.query.DeadlineExceededException;
+import com.xgen.mongot.index.query.VectorStreamResourceLimitException;
 import com.xgen.mongot.index.query.operators.StreamingOptions;
+import com.xgen.mongot.util.QueryCancellation;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.PriorityQueue;
+import java.util.Queue;
 import java.util.TreeSet;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Callable;
@@ -22,6 +26,8 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.UnaryOperator;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.KnnVectorValues;
 import org.apache.lucene.index.LeafReaderContext;
@@ -31,6 +37,8 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TopKnnCollector;
+import org.apache.lucene.util.BitSet;
+import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IOUtils;
 import org.apache.lucene.util.SparseFixedBitSet;
 import org.apache.lucene.util.hnsw.HnswGraphSearcher;
@@ -39,6 +47,7 @@ import org.bson.BsonArray;
 import org.bson.BsonBoolean;
 import org.bson.BsonDocument;
 import org.bson.BsonInt32;
+import org.bson.BsonInt64;
 import org.bson.BsonString;
 import org.jetbrains.annotations.Nullable;
 
@@ -54,6 +63,41 @@ public final class RankedVectorCursor implements Closeable {
       Comparator.comparingDouble(Hit::score).reversed().thenComparingInt(Hit::doc);
   private static final Comparator<Node> NEXT =
       Comparator.comparingDouble(Node::score).reversed().thenComparingInt(Node::ord);
+  private static final SpillQueue.Codec<Node> NODE_CODEC =
+      new SpillQueue.Codec<>() {
+        @Override
+        public int id(Node entry) {
+          return entry.ord();
+        }
+
+        @Override
+        public float score(Node entry) {
+          return entry.score();
+        }
+
+        @Override
+        public Node decode(int id, float score) {
+          // Expansion uses the ordinal. Admission has already consumed the original doc ID.
+          return new Node(id, -1, score);
+        }
+      };
+  private static final SpillQueue.Codec<Hit> HIT_CODEC =
+      new SpillQueue.Codec<>() {
+        @Override
+        public int id(Hit entry) {
+          return entry.doc();
+        }
+
+        @Override
+        public float score(Hit entry) {
+          return entry.score();
+        }
+
+        @Override
+        public Hit decode(int id, float score) {
+          return new Hit(id, score);
+        }
+      };
 
   private final IndexReader reader;
 
@@ -66,6 +110,11 @@ public final class RankedVectorCursor implements Closeable {
   private final Use use;
   private final @Nullable QueryTimeout timeout;
   private final StreamingOptions options;
+  private static final long DEEP_MEMORY_LIMIT = 256L << 20;
+  private static final AtomicLong DEEP_MEMORY = new AtomicLong();
+  private final long deepMemory;
+  private final int queueEntries;
+  private @Nullable DeepStreamScratch.Scope scratch;
   private final AtomicInteger cached = new AtomicInteger();
   private final List<Leaf> leaves = new ArrayList<>();
   private final PriorityQueue<Leaf> heads =
@@ -120,6 +169,10 @@ public final class RankedVectorCursor implements Closeable {
   synchronized void startPrefetch(Executor executor) {
     if (this.closed || this.use == Use.FINITE_STAGE || this.plan == null) {
       throw new IllegalStateException("Read-ahead requires an open adaptive cursor");
+    }
+    // Deep queues do synchronous disk I/O on the demand thread. They have one owner.
+    if (this.options.deep()) {
+      return;
     }
     if (this.prefetchExecutor == null) {
       this.prefetchExecutor = executor;
@@ -232,6 +285,20 @@ public final class RankedVectorCursor implements Closeable {
       Use use,
       int smallSetLimit)
       throws IOException {
+    return open(
+        searcher, field, query, filter, options, use, smallSetLimit, UnaryOperator.identity());
+  }
+
+  static RankedVectorCursor open(
+      IndexSearcher searcher,
+      String field,
+      float[] query,
+      @Nullable Query filter,
+      StreamingOptions options,
+      Use use,
+      int smallSetLimit,
+      UnaryOperator<StreamingVectors> vectorView)
+      throws IOException {
     float[] target = query.clone();
     return new RankedVectorCursor(
         searcher,
@@ -241,7 +308,8 @@ public final class RankedVectorCursor implements Closeable {
         VectorEncoding.FLOAT32,
         (factory, similarity, values) -> factory.getRandomVectorScorer(similarity, values, target),
         use,
-        smallSetLimit);
+        smallSetLimit,
+        vectorView);
   }
 
   static RankedVectorCursor open(
@@ -262,7 +330,8 @@ public final class RankedVectorCursor implements Closeable {
         VectorEncoding.BYTE,
         (factory, similarity, values) -> factory.getRandomVectorScorer(similarity, values, target),
         use,
-        smallSetLimit);
+        smallSetLimit,
+        UnaryOperator.identity());
   }
 
   private RankedVectorCursor(
@@ -273,7 +342,8 @@ public final class RankedVectorCursor implements Closeable {
       VectorEncoding encoding,
       StreamingVectors.Target target,
       Use use,
-      int smallSetLimit)
+      int smallSetLimit,
+      UnaryOperator<StreamingVectors> vectorView)
       throws IOException {
     this.use = use;
     this.reader = searcher.getIndexReader();
@@ -283,10 +353,25 @@ public final class RankedVectorCursor implements Closeable {
         options.adaptive().isPresent()
             ? StreamPlan.resolve(options, smallSetLimit, this.reader, field, encoding)
             : null;
+    if (this.options.deep() && (this.plan == null || use == Use.FINITE_STAGE)) {
+      throw new IllegalArgumentException("Deep vector search requires an open-ended cursor");
+    }
+    this.queueEntries =
+        this.options.deep()
+            ? Math.clamp(Integer.getInteger("mongot.vectorStream.queueEntries", 8192), 16, 65536)
+            : 0;
     if (this.use != Use.PAGED_STAGE) {
       this.reader.incRef();
     }
-    @Var boolean opened = false;
+    try {
+      this.deepMemory =
+          this.options.deep() ? reserveDeepMemory(Objects.requireNonNull(this.plan), field) : 0;
+    } catch (IOException | RuntimeException | Error e) {
+      if (this.use != Use.PAGED_STAGE) {
+        this.reader.decRef();
+      }
+      throw e;
+    }
     try {
       // The request searcher may have a thread-confined explain profiler.
       var membershipSearcher = new IndexSearcher(this.reader);
@@ -298,11 +383,12 @@ public final class RankedVectorCursor implements Closeable {
         tasks.add(
             () -> {
               checkTime();
-              var vectors =
+              var original =
                   StreamingVectors.open(ctx, field, target, encoding, use != Use.FINITE_STAGE);
-              if (vectors == null) {
+              if (original == null) {
                 return null;
               }
+              var vectors = vectorView.apply(original);
               var state =
                   new Leaf(ctx, vectors, CandidateFilter.compile(membershipSearcher, ctx, filter));
               if (state.filter == CandidateFilter.NONE) {
@@ -310,8 +396,14 @@ public final class RankedVectorCursor implements Closeable {
               }
               var small = CandidateFilter.smallLead(ctx, filter, smallSetLimit);
               if (this.plan != null && (small != null || vectors.graph().size() == 0)) {
-                state.scan = small != null ? small : DocIdSetIterator.all(ctx.reader().maxDoc());
                 state.scanVectors = vectors.values().iterator();
+                state.scan =
+                    small != null
+                        ? small
+                        : this.options.deep()
+                            ? state.scanVectors
+                            : DocIdSetIterator.all(ctx.reader().maxDoc());
+                state.scanLeaf = true;
                 state.scan(this.plan.pilotVisits(), Integer.MAX_VALUE, state.ready);
               } else if (small != null) {
                 state.scoreSmallSet(small);
@@ -330,6 +422,10 @@ public final class RankedVectorCursor implements Closeable {
         }
         leaf.index = this.leaves.size();
         this.leaves.add(leaf);
+        if (this.options.deep()) {
+          ((SpillQueue<Node>) leaf.frontier).finishPilot();
+          ((SpillQueue<Hit>) leaf.ready).finishPilot();
+        }
         if (!leaf.ready.isEmpty()) {
           this.heads.add(leaf);
         }
@@ -343,12 +439,52 @@ public final class RankedVectorCursor implements Closeable {
       }
       this.startupScored = cachedNodes();
       this.leaves.forEach(l -> l.startupScored = l.scored);
-      opened = true;
-    } finally {
-      if (!opened) {
-        close();
+    } catch (UncheckedIOException e) {
+      IOUtils.closeWhileHandlingException(this);
+      throw e.getCause();
+    } catch (IOException | RuntimeException | Error e) {
+      IOUtils.closeWhileHandlingException(this);
+      throw e;
+    }
+  }
+
+  private long reserveDeepMemory(StreamPlan streamPlan, String field) throws IOException {
+    if (streamPlan.initialScoreBudget() > 65_536 || streamPlan.lookaheadHits() > 10_240) {
+      throw new IllegalArgumentException(
+          "Deep vector stream startup or lookahead budget is too large");
+    }
+    // Include the warm-up's completed list and staging, both hot queues, run metadata and buffers.
+    @Var long bytes = 256L * streamPlan.initialScoreBudget() + 128L * streamPlan.lookaheadHits();
+    for (var ctx : this.reader.leaves()) {
+      var info = ctx.reader().getFieldInfos().fieldInfo(field);
+      if (info != null && info.hasVectorValues()) {
+        int docs = ctx.reader().maxDoc();
+        bytes +=
+            8L * Math.ceilDiv(docs, 64) + 160L * Math.min(docs, this.queueEntries) + (160L << 10);
       }
     }
+    long reservation = bytes;
+    @Var long previous = DEEP_MEMORY.get();
+    while (reservation <= DEEP_MEMORY_LIMIT - previous) {
+      long witness = DEEP_MEMORY.compareAndExchange(previous, previous + reservation);
+      if (witness == previous) {
+        return reservation;
+      }
+      previous = witness;
+    }
+    throw new VectorStreamResourceLimitException("Deep vector stream memory quota exceeded");
+  }
+
+  private DeepStreamScratch.Scope spillScope() throws IOException {
+    if (this.scratch == null) {
+      var storage = DeepStreamScratch.configured();
+      if (storage == null) {
+        throw new IOException(
+            "Configure mongot.vectorStream.scratchPath to spill deep vector queues");
+      }
+      this.scratch = storage.createScope();
+    }
+    return this.scratch;
   }
 
   // Only discovered scores participate in this merge. Displaced hits remain eligible locally.
@@ -406,7 +542,8 @@ public final class RankedVectorCursor implements Closeable {
     }
     this.heads.remove(leaf);
     int before = leaf.scored;
-    advance(leaf, Math.min(available, 256), Integer.MAX_VALUE, leaf.ready);
+    advance(
+        leaf, Math.min(available, 256), this.options.deep() ? 256 : Integer.MAX_VALUE, leaf.ready);
     finishRefill(leaf, before);
     return true;
   }
@@ -420,6 +557,8 @@ public final class RankedVectorCursor implements Closeable {
       int ord = leaf.vectors.graph().entryNode();
       leaf.remember(ord, leaf.vectors.traversal().score(ord));
       leaf.admit(found);
+    } else if (leaf.needsReseed()) {
+      leaf.reseed(Math.min(steps, 256), found);
     } else {
       leaf.expand(
           Math.min(Objects.requireNonNull(this.plan).refillExpansions(), steps), scores, found);
@@ -524,6 +663,10 @@ public final class RankedVectorCursor implements Closeable {
             : this.options.toBson();
     doc.put("maxCachedNodes", new BsonInt32(this.options.maxCachedNodes()));
     doc.put("rescoreAll", BsonBoolean.valueOf(this.options.rescoreAll()));
+    if (this.options.deep()) {
+      doc.put("reservedMemoryBytes", new BsonInt64(this.deepMemory));
+      doc.put("hotQueueEntriesPerLeaf", new BsonInt32(this.queueEntries));
+    }
     if (execution) {
       // Segment counters reflect complete slices, including for explain on a live paged cursor.
       awaitPrefetch();
@@ -532,6 +675,10 @@ public final class RankedVectorCursor implements Closeable {
       }
       doc.put("startupScored", new BsonInt32(this.startupScored));
       doc.put("totalDistinctScored", new BsonInt32(cachedNodes()));
+      if (this.options.deep()) {
+        doc.put(
+            "peakScratchBytes", new BsonInt64(this.scratch == null ? 0 : this.scratch.peakBytes()));
+      }
       doc.put("fallbackToClassic", BsonBoolean.valueOf(fallback));
       if (fallback) {
         doc.put(
@@ -540,7 +687,7 @@ public final class RankedVectorCursor implements Closeable {
       }
       var segments = new BsonArray();
       for (Leaf leaf : this.leaves) {
-        segments.add(
+        var segment =
             new BsonDocument("ordinal", new BsonInt32(leaf.ctx.ord))
                 .append("strategy", new BsonString(leaf.strategy()))
                 .append("format", new BsonString(leaf.vectors.format()))
@@ -559,8 +706,24 @@ public final class RankedVectorCursor implements Closeable {
                 .append("pilotScored", new BsonInt32(leaf.pilotScored))
                 .append("totalDistinctScored", new BsonInt32(leaf.scored))
                 .append("filterAccepted", new BsonInt32(leaf.accepted))
-                .append("refills", new BsonInt32(leaf.refills))
-                .append("deliveredCandidates", new BsonInt32(leaf.delivered)));
+                .append(
+                    "refills",
+                    this.options.deep()
+                        ? new BsonInt64(leaf.refills)
+                        : new BsonInt32((int) leaf.refills))
+                .append("deliveredCandidates", new BsonInt32(leaf.delivered));
+        if (this.options.deep()) {
+          segment
+              .append("reseeds", new BsonInt32(leaf.reseeds))
+              .append("seedWordProbes", new BsonInt64(leaf.seedWordProbes))
+              .append(
+                  "frontierSpillRecords",
+                  new BsonInt64(((SpillQueue<Node>) leaf.frontier).spillRecords()))
+              .append(
+                  "readySpillRecords",
+                  new BsonInt64(((SpillQueue<Hit>) leaf.ready).spillRecords()));
+        }
+        segments.add(segment);
       }
       doc.put("segments", segments);
     }
@@ -568,6 +731,9 @@ public final class RankedVectorCursor implements Closeable {
   }
 
   private void checkTime() throws InterruptedIOException {
+    if (this.options.deep()) {
+      QueryCancellation.check();
+    }
     if (this.timeout != null && this.timeout.shouldExit()) {
       throw new DeadlineExceededException();
     }
@@ -624,8 +790,11 @@ public final class RankedVectorCursor implements Closeable {
       return new Batch(
           List.copyOf(hits),
           this.heads.isEmpty() && this.leaves.stream().allMatch(l -> l.frontier.isEmpty()));
+    } catch (UncheckedIOException e) {
+      IOUtils.closeWhileHandlingException(this);
+      throw e.getCause();
     } catch (IOException | RuntimeException | Error e) {
-      close();
+      IOUtils.closeWhileHandlingException(this);
       throw e;
     }
   }
@@ -710,8 +879,16 @@ public final class RankedVectorCursor implements Closeable {
       this.heads.clear();
       this.leaves.clear();
       this.window.clear();
-      if (this.use != Use.PAGED_STAGE) {
-        this.reader.decRef();
+      try {
+        if (this.scratch != null) {
+          this.scratch.close();
+          this.scratch = null;
+        }
+      } finally {
+        DEEP_MEMORY.addAndGet(-this.deepMemory);
+        if (this.use != Use.PAGED_STAGE) {
+          this.reader.decRef();
+        }
       }
     }
   }
@@ -744,9 +921,13 @@ public final class RankedVectorCursor implements Closeable {
     final LeafReaderContext ctx;
     final StreamingVectors vectors;
     final CandidateFilter filter;
-    final SparseFixedBitSet seen;
-    final PriorityQueue<Node> frontier = new PriorityQueue<>(NEXT);
-    final PriorityQueue<Hit> ready = new PriorityQueue<>(BEST);
+    final BitSet seen;
+    final Queue<Node> frontier;
+    final Queue<Hit> ready;
+    boolean scanLeaf;
+    int nextSeed;
+    int reseeds;
+    long seedWordProbes;
     final ArrayList<Node> pending = new ArrayList<>();
     int index;
     boolean walkedGraph;
@@ -758,7 +939,7 @@ public final class RankedVectorCursor implements Closeable {
     int startupScored;
     int accepted;
     int delivered;
-    int refills;
+    long refills;
     float admissionRate;
 
     String strategy() {
@@ -772,13 +953,47 @@ public final class RankedVectorCursor implements Closeable {
     }
 
     boolean canExpand() {
-      return this.needsEntry || this.scan != null || !this.frontier.isEmpty();
+      return this.needsEntry || this.scan != null || !this.frontier.isEmpty() || needsReseed();
+    }
+
+    boolean needsReseed() {
+      return RankedVectorCursor.this.options.deep()
+          && this.walkedGraph
+          && !this.scanLeaf
+          && this.frontier.isEmpty()
+          && this.scored < this.vectors.traversal().maxOrd();
     }
 
     float priority() {
-      return this.frontier.isEmpty()
-          ? Float.POSITIVE_INFINITY
-          : this.frontier.element().score() * (1f + 0.1f * this.admissionRate);
+      if (!this.frontier.isEmpty()) {
+        return this.frontier.element().score() * (1f + 0.1f * this.admissionRate);
+      }
+      return needsReseed() ? Float.NEGATIVE_INFINITY : Float.POSITIVE_INFINITY;
+    }
+
+    void reseed(@Var int words, Collection<Hit> found) throws IOException {
+      int count = this.vectors.traversal().maxOrd();
+      while (words-- > 0 && this.nextSeed < count) {
+        checkTime();
+        this.seedWordProbes++;
+        int word = this.nextSeed >>> 6;
+        long unseen = ~((FixedBitSet) this.seen).getBits()[word] & (-1L << this.nextSeed);
+        long wordEnd = (word + 1L) << 6;
+        if (unseen != 0) {
+          int seed = (word << 6) + Long.numberOfTrailingZeros(unseen);
+          if (seed < count) {
+            this.nextSeed = seed + 1;
+            this.reseeds++;
+            remember(seed, this.vectors.traversal().score(seed));
+            admit(found);
+            return;
+          }
+        }
+        this.nextSeed = (int) Math.min(wordEnd, count);
+      }
+      if (this.nextSeed == count) {
+        throw new IllegalStateException("Unseen vector count does not match the visited bitmap");
+      }
     }
 
     void scan(@Var int budget, @Var int steps, Collection<Hit> found) throws IOException {
@@ -806,8 +1021,29 @@ public final class RankedVectorCursor implements Closeable {
     Leaf(LeafReaderContext ctx, StreamingVectors vectors, CandidateFilter filter) {
       this.ctx = ctx;
       this.vectors = vectors;
-      this.seen = new SparseFixedBitSet(vectors.traversal().maxOrd());
       this.filter = filter;
+      int size = vectors.traversal().maxOrd();
+      if (RankedVectorCursor.this.options.deep()) {
+        this.seen = new FixedBitSet(size);
+        this.frontier =
+            new SpillQueue<>(
+                NEXT,
+                NODE_CODEC,
+                RankedVectorCursor.this::spillScope,
+                RankedVectorCursor.this::checkTime,
+                RankedVectorCursor.this.queueEntries);
+        this.ready =
+            new SpillQueue<>(
+                BEST,
+                HIT_CODEC,
+                RankedVectorCursor.this::spillScope,
+                RankedVectorCursor.this::checkTime,
+                RankedVectorCursor.this.queueEntries);
+      } else {
+        this.seen = new SparseFixedBitSet(size);
+        this.frontier = new PriorityQueue<>(NEXT);
+        this.ready = new PriorityQueue<>(BEST);
+      }
     }
 
     void remember(int ord, float score) throws IOException {

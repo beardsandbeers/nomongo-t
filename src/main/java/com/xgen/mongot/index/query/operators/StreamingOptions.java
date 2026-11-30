@@ -28,26 +28,37 @@ public record StreamingOptions(
   private static final Field.Optional<Integer> EVERY = positive("refillEvery", 10000);
   private static final Field.Optional<Integer> EXPAND = positive("refillExpansions", 10000);
   private static final int DEFAULT_CACHE = 250000;
-  private static final Field.WithDefault<Integer> CACHE =
-      Field.builder("maxCachedNodes")
-          .intField()
-          .mustBePositive()
-          .optional()
-          .withDefault(DEFAULT_CACHE);
+  private static final Field.Optional<Integer> CACHE =
+      Field.builder("maxCachedNodes").intField().mustBePositive().optional().noDefault();
 
   private static final Field.WithDefault<Boolean> RESCORE_ALL =
       Field.builder("rescoreAll").booleanField().optional().withDefault(false);
+  private static final Field.WithDefault<Boolean> DEEP =
+      Field.builder("deep").booleanField().optional().withDefault(false);
 
   /** Omitted values are resolved after the reader snapshot and candidate count are known. */
   public record Adaptive(
-      Optional<Integer> initialScoreBudget, Optional<Integer> lookaheadHits, boolean automatic) {
+      Optional<Integer> initialScoreBudget,
+      Optional<Integer> lookaheadHits,
+      boolean automatic,
+      boolean deep,
+      boolean explicitCache) {
     public Adaptive(Optional<Integer> initialScoreBudget, Optional<Integer> lookaheadHits) {
       this(initialScoreBudget, lookaheadHits, false);
+    }
+
+    public Adaptive(
+        Optional<Integer> initialScoreBudget, Optional<Integer> lookaheadHits, boolean automatic) {
+      this(initialScoreBudget, lookaheadHits, automatic, false, false);
     }
   }
 
   public boolean automatic() {
     return this.adaptive.map(Adaptive::automatic).orElse(false);
+  }
+
+  public boolean deep() {
+    return this.adaptive.map(Adaptive::deep).orElse(false);
   }
 
   private static Field.Optional<Integer> positive(String name, int max) {
@@ -97,7 +108,9 @@ public record StreamingOptions(
     try (var parser = BsonDocumentParser.withContext(context, value.asDocument()).build()) {
       var initial = parser.getField(INITIAL).unwrap();
       var window = parser.getField(LOOKAHEAD).unwrap();
-      int cap = parser.getField(CACHE).unwrap();
+      boolean deep = parser.getField(DEEP).unwrap();
+      var requestedCap = parser.getField(CACHE).unwrap();
+      int cap = requestedCap.orElse(deep ? Integer.MAX_VALUE : DEFAULT_CACHE);
       if (initial.orElse(1) > cap || window.orElse(1) > cap) {
         return context.handleSemanticError(
             "initialScoreBudget and lookaheadHits must fit maxCachedNodes");
@@ -110,7 +123,8 @@ public record StreamingOptions(
               parser.getField(EXPAND).unwrap().orElse(0),
               cap,
               parser.getField(RESCORE_ALL).unwrap(),
-              Optional.of(new Adaptive(initial, window))));
+              Optional.of(
+                  new Adaptive(initial, window, false, deep, deep && requestedCap.isPresent()))));
     }
   }
 
@@ -176,7 +190,7 @@ public record StreamingOptions(
         parser.getField(VISITS).unwrap().orElse(1024),
         parser.getField(EVERY).unwrap().orElse(8),
         parser.getField(EXPAND).unwrap().orElse(8),
-        parser.getField(CACHE).unwrap(),
+        parser.getField(CACHE).unwrap().orElse(DEFAULT_CACHE),
         parser.getField(RESCORE_ALL).unwrap());
   }
 
@@ -189,12 +203,18 @@ public record StreamingOptions(
             .field(EVERY, explicit(this.refillEvery))
             .field(EXPAND, explicit(this.refillExpansions));
     if (this.adaptive.isPresent()) {
+      var a = this.adaptive.get();
       builder
-          .fieldOmitDefaultValue(CACHE, this.maxCachedNodes)
-          .field(INITIAL, this.adaptive.get().initialScoreBudget())
-          .field(LOOKAHEAD, this.adaptive.get().lookaheadHits());
+          .fieldOmitDefaultValue(DEEP, a.deep())
+          .field(
+              CACHE,
+              (a.deep() ? a.explicitCache() : this.maxCachedNodes != DEFAULT_CACHE)
+                  ? Optional.of(this.maxCachedNodes)
+                  : Optional.empty())
+          .field(INITIAL, a.initialScoreBudget())
+          .field(LOOKAHEAD, a.lookaheadHits());
     } else {
-      builder.field(CACHE, this.maxCachedNodes);
+      builder.field(CACHE, Optional.of(this.maxCachedNodes));
     }
     return builder.fieldOmitDefaultValue(RESCORE_ALL, this.rescoreAll).build();
   }

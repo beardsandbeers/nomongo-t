@@ -5,6 +5,7 @@ import com.xgen.mongot.config.provider.community.CommunityConfig;
 import com.xgen.mongot.config.provider.community.OnPremMongotBootstrapper;
 import com.xgen.mongot.featureflag.FeatureFlags;
 import com.xgen.mongot.featureflag.dynamic.DynamicFeatureFlagRegistry;
+import com.xgen.mongot.index.lucene.streaming.DeepStreamScratch;
 import com.xgen.mongot.index.lucene.vector.Similarity;
 import com.xgen.mongot.logging.Logging;
 import com.xgen.mongot.util.Crash;
@@ -69,6 +70,7 @@ public class MongotCommunity implements Runnable, IVersionProvider {
 
     // Load native dependencies of the vector similarity library.
     Similarity.load();
+    DeepStreamScratch.recoverConfiguredRoot();
 
     // Verify Java version
     if (Runtime.version().feature() != 21) {

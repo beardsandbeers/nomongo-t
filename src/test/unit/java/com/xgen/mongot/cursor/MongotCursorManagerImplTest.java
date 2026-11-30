@@ -216,6 +216,65 @@ public class MongotCursorManagerImplTest {
   }
 
   @Test
+  public void getNextBatch_deepVectorIoFailure_closesProducerAndUnregistersCursor()
+      throws Exception {
+    var generation = mockIndexGeneration();
+    var catalog = new DefaultIndexCatalog();
+    catalog.addIndex(generation);
+    var index = mockInitializedIndex(generation);
+    var initialized = new InitializedIndexCatalog();
+    initialized.addIndex(index);
+    var producer = mock(com.xgen.mongot.index.BatchProducer.class);
+    org.mockito.Mockito.when(
+            index
+                .getReader()
+                .query(
+                    org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
+                    org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()))
+        .thenReturn(
+            new com.xgen.mongot.index.SearchIndexReader.SearchProducerAndMetaResults(
+                producer, com.xgen.mongot.index.MetaResults.EMPTY));
+    var failure = new IOException("Injected spill read failure");
+    var bytes = CursorConfig.DEFAULT_BSON_SIZE_SOFT_LIMIT;
+    var options = QueryCursorOptions.empty();
+    org.mockito.Mockito.when(producer.getNextBatch(bytes))
+        .thenReturn(new org.bson.BsonArray())
+        .thenThrow(failure);
+    var manager =
+        new MongotCursorManagerImpl(
+            catalog,
+            initialized,
+            mock(NamedScheduledExecutorService.class),
+            new MetricsFactory("test", new SimpleMeterRegistry()),
+            CursorIdSupplier.createDefault());
+    var query =
+        com.xgen.mongot.index.query.SearchQuery.fromBson(
+            org.bson.BsonDocument.parse(
+                "{vectorSearch:{path:'v',queryVector:[1.0],stream:{deep:true}}}"));
+    long cursorId =
+        manager.newCursor(
+                MOCK_INDEX_DATABASE_NAME,
+                MOCK_INDEX_LAST_OBSERVED_COLLECTION_NAME,
+                MOCK_INDEX_COLLECTION_UUID,
+                Optional.empty(),
+                query,
+                options,
+                QueryOptimizationFlags.DEFAULT_OPTIONS,
+                Optional.empty())
+            .cursorId;
+    manager.getNextBatch(cursorId, bytes, options);
+
+    var actual =
+        Assert.assertThrows(
+            IOException.class, () -> manager.getNextBatch(cursorId, bytes, options));
+
+    assertThat(actual).isSameInstanceAs(failure);
+    org.mockito.Mockito.verify(producer).close();
+    Assert.assertThrows(
+        MongotCursorNotFoundException.class, () -> manager.getNextBatch(cursorId, bytes, options));
+  }
+
+  @Test
   public void testValidNewIntermediateCursors() throws Exception {
     MongotCursorManagerImpl cursorManager = getCursorManager();
     var cursors =

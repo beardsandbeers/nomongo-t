@@ -39,7 +39,7 @@ public final class StreamingKnnQuery {
     return options.adaptive().isEmpty()
         ? options.toBson()
         : StreamPlan.resolve(options, candidates, reader, field, encoding)
-            .describe(options, openEnded);
+            .describe(options, openEnded && !options.deep());
   }
 
   /** The search batch producer pins this reader until cursor close. */

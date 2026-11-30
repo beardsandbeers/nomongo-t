@@ -11,6 +11,7 @@ java_library(
         "//src/main/java/com/xgen/mongot/config/provider/community",
         "//src/main/java/com/xgen/mongot/featureflag",
         "//src/main/java/com/xgen/mongot/featureflag/dynamic",
+        "//src/main/java/com/xgen/mongot/index/lucene/streaming",
         "//src/main/java/com/xgen/mongot/index/lucene/vector",
         "//src/main/java/com/xgen/mongot/logging",
         "//src/main/java/com/xgen/mongot/util",

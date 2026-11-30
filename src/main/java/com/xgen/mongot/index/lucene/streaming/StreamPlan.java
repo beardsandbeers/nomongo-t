@@ -94,6 +94,9 @@ record StreamPlan(
             .append("warmupWidth", new BsonInt32(this.pilotWidth))
             .append("refillEvery", new BsonInt32(this.refillEvery))
             .append("refillExpansions", new BsonInt32(this.refillExpansions));
+    if (options.deep()) {
+      description.append("deep", BsonBoolean.TRUE);
+    }
     if (prefetch) {
       description.put("prefetchWorkLimit", new BsonInt32(prefetchWorkLimit()));
     }

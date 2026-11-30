@@ -59,6 +59,10 @@ interface IndexCursorManager {
 
   void killCursor(long cursorId);
 
+  default boolean shouldCloseOnBatchFailure(long cursorId) {
+    return false;
+  }
+
   Collection<Long> killAll();
 
   boolean hasOpenCursors();

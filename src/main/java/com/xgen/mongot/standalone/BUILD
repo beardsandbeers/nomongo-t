@@ -20,6 +20,7 @@ java_library(
     name = "standalone",
     srcs = ["MongotStandalone.java"],
     deps = [
+        "//src/main/java/com/xgen/mongot/index/lucene/streaming",
         "//src/main/java/com/xgen/mongot/index/lucene/vector",
         "//src/main/java/com/xgen/mongot/logging",
         "//src/main/java/com/xgen/mongot/standalone/config",

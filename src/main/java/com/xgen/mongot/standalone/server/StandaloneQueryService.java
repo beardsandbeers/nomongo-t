@@ -533,7 +533,9 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
           .withDescription("Cursor expired or its index was dropped")
           .asRuntimeException();
     }
-    if (e instanceof ExplainTooLargeException || e instanceof SearchResultTooLargeException) {
+    if (e instanceof ExplainTooLargeException
+        || e instanceof SearchResultTooLargeException
+        || e instanceof com.xgen.mongot.index.query.VectorStreamResourceLimitException) {
       return Status.RESOURCE_EXHAUSTED.withDescription(e.getMessage()).asRuntimeException();
     }
     if (e instanceof com.xgen.mongot.util.bson.parser.BsonParseException

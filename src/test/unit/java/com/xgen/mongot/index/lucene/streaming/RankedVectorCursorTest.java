@@ -17,6 +17,7 @@ import com.xgen.mongot.index.query.operators.VectorSearchOperator;
 import com.xgen.mongot.util.bson.parser.BsonDocumentParser;
 import com.xgen.mongot.util.bson.parser.BsonParseException;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -56,10 +57,13 @@ import org.apache.lucene.search.KnnFloatVectorQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.store.ByteBuffersDirectory;
+import org.apache.lucene.util.hnsw.HnswGraph;
 import org.bson.BsonDocument;
 import org.junit.After;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.mockito.Mockito;
 
 public class RankedVectorCursorTest {
@@ -68,6 +72,7 @@ public class RankedVectorCursorTest {
   private final ByteBuffersDirectory directory = new ByteBuffersDirectory();
   private DirectoryReader reader;
   private IndexSearcher searcher;
+  @Rule public final TemporaryFolder temp = new TemporaryFolder();
 
   private static Lucene104Codec codecWithGraphThreshold(int threshold) {
     return new Lucene104Codec() {
@@ -134,6 +139,212 @@ public class RankedVectorCursorTest {
     return new IndexOrDocValuesQuery(
         LongPoint.newRangeQuery("price", 75, 125),
         NumericDocValuesField.newSlowRangeQuery("price", 75, 125));
+  }
+
+  /** Exhaustive reference using Lucene's live-doc query and retained vectors. */
+  private List<RankedVectorCursor.Hit> exhaustive(Query filter) throws IOException {
+    var weight =
+        this.searcher.createWeight(
+            this.searcher.rewrite(filter),
+            org.apache.lucene.search.ScoreMode.COMPLETE_NO_SCORES,
+            1);
+    var hits = new ArrayList<RankedVectorCursor.Hit>();
+    for (var leaf : this.reader.leaves()) {
+      var vectors = leaf.reader().getFloatVectorValues("v");
+      var scorer = weight.scorer(leaf);
+      if (vectors == null || scorer == null) {
+        continue;
+      }
+      var matches = org.apache.lucene.search.TwoPhaseIterator.unwrap(scorer.iterator());
+      var docs =
+          matches == null
+              ? scorer.iterator()
+              : org.apache.lucene.search.TwoPhaseIterator.asDocIdSetIterator(matches);
+      var ords = vectors.iterator();
+      var liveDocs = leaf.reader().getLiveDocs();
+      for (int doc = ords.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = ords.nextDoc()) {
+        if (docs.docID() < doc) {
+          docs.advance(doc);
+        }
+        if (docs.docID() == doc && (liveDocs == null || liveDocs.get(doc))) {
+          hits.add(
+              new RankedVectorCursor.Hit(
+                  leaf.docBase + doc,
+                  VectorSimilarityFunction.EUCLIDEAN.compare(
+                      TARGET, vectors.vectorValue(ords.index()))));
+        }
+      }
+    }
+    return hits;
+  }
+
+  @Test
+  public void poll_deepTinySlices_matchesExhaustiveFilteredScores() throws Exception {
+    var filter =
+        new BooleanQuery.Builder()
+            .add(priceRange(), Occur.FILTER)
+            .add(new TermQuery(new Term("group", "0")), Occur.MUST_NOT)
+            .build();
+    var expected = exhaustive(filter);
+    var config = deepOptions("{deep:true,initialScoreBudget:1,lookaheadHits:2,refillEvery:1}");
+    int references = this.reader.getRefCount();
+
+    try (var cursor = RankedVectorCursor.open(this.searcher, "v", TARGET, filter, config)) {
+      assertThat(drain(cursor, 1, 1)).containsExactlyElementsIn(expected);
+      assertThat(cursor.poll(1, 1).exhausted()).isTrue();
+    }
+
+    assertThat(expected).isNotEmpty();
+    assertThat(this.reader.getRefCount()).isEqualTo(references);
+  }
+
+  @Test
+  public void poll_deepNoPassingVectors_exhaustsWithoutFalseHits() throws Exception {
+    var filter =
+        new BooleanQuery.Builder()
+            .add(priceRange(), Occur.FILTER)
+            .add(LongPoint.newRangeQuery("price", 175, 190), Occur.FILTER)
+            .build();
+    var config = deepOptions("{deep:true,initialScoreBudget:1,lookaheadHits:1}");
+
+    try (var cursor = RankedVectorCursor.open(this.searcher, "v", TARGET, filter, config)) {
+      assertThat(drain(cursor, 1, 1)).containsExactlyElementsIn(exhaustive(filter));
+      assertThat(cursor.poll(1, 1).exhausted()).isTrue();
+    }
+  }
+
+  @Test
+  public void poll_disconnectedLeaf_reseedsUntilItMatchesExhaustiveOracle() throws Exception {
+    var filter = priceRange();
+    var expected = exhaustive(filter);
+    var config = deepOptions("{deep:true,initialScoreBudget:1,lookaheadHits:2,refillEvery:1}");
+
+    try (var cursor =
+        RankedVectorCursor.open(
+            this.searcher,
+            "v",
+            TARGET,
+            filter,
+            config,
+            RankedVectorCursor.Use.CURSOR,
+            1,
+            RankedVectorCursorTest::isolateGraphNodes)) {
+      var actual = drain(cursor, 1, 1);
+
+      assertThat(actual).containsExactlyElementsIn(expected);
+      var segments = cursor.explanation(true, false).getArray("segments");
+      assertThat(segments.get(0).asDocument().getInt32("reseeds").getValue()).isGreaterThan(50);
+    }
+  }
+
+  @Test
+  public void poll_spilledCursor_matchesMemoryOrderAndReleasesRuns() throws Exception {
+    var config = deepOptions("{deep:true,initialScoreBudget:120,lookaheadHits:3,refillEvery:3}");
+    var root = this.temp.getRoot().toPath().resolve("scratch");
+    String pathKey = "mongot.vectorStream.scratchPath";
+    String capacityKey = "mongot.vectorStream.queueEntries";
+    String previousPath = System.setProperty(pathKey, root.toString());
+    String previousCapacity = System.setProperty(capacityKey, "8192");
+    try (var reference = RankedVectorCursor.open(this.searcher, "v", TARGET, null, config)) {
+      var expected = drain(reference, 3, 7);
+      System.setProperty(capacityKey, "16");
+
+      try (var spilled = RankedVectorCursor.open(this.searcher, "v", TARGET, null, config)) {
+        assertThat(drain(spilled, 3, 7)).containsExactlyElementsIn(expected).inOrder();
+        assertThat(spilled.explanation(true, false).getInt64("peakScratchBytes").getValue())
+            .isGreaterThan(4096L);
+      }
+      try (var files = Files.list(root)) {
+        assertThat(files.map(path -> path.getFileName().toString()).toList())
+            .containsExactly("owner.lock");
+      }
+    } finally {
+      restoreProperty(pathKey, previousPath);
+      restoreProperty(capacityKey, previousCapacity);
+    }
+  }
+
+  private static void restoreProperty(String key, String value) {
+    if (value == null) {
+      System.clearProperty(key);
+    } else {
+      System.setProperty(key, value);
+    }
+  }
+
+  private static StreamingVectors isolateGraphNodes(StreamingVectors vectors) {
+    var isolated =
+        new HnswGraph() {
+          @Override
+          public void seek(int level, int target) {}
+
+          @Override
+          public int nextNeighbor() {
+            return DocIdSetIterator.NO_MORE_DOCS;
+          }
+
+          @Override
+          public int size() {
+            return vectors.graph().size();
+          }
+
+          @Override
+          public int numLevels() {
+            return 1;
+          }
+
+          @Override
+          public int maxConn() {
+            return 0;
+          }
+
+          @Override
+          public int entryNode() {
+            return 0;
+          }
+
+          @Override
+          public NodesIterator getNodesOnLevel(int level) {
+            return new ArrayNodesIterator(java.util.stream.IntStream.range(0, size()).toArray());
+          }
+
+          @Override
+          public int neighborCount() {
+            return 0;
+          }
+        };
+    return new StreamingVectors(
+        vectors.format(),
+        vectors.scoring(),
+        isolated,
+        vectors.values(),
+        vectors.traversal(),
+        vectors.output());
+  }
+
+  @Test
+  public void parse_deepRoundTrip_distinguishesExplicitDefaultCapAndRejectsFiniteLimit()
+      throws Exception {
+    var fields = "{index:'idx',path:'v',queryVector:[1.0],stream:";
+
+    var omitted = VectorSearchQuery.fromBson(BsonDocument.parse(fields + "{deep:true}}"));
+    var explicit =
+        VectorSearchQuery.fromBson(
+            BsonDocument.parse(fields + "{deep:true,maxCachedNodes:250000}}"));
+
+    assertThat(omitted.criteria().toBson().getDocument("stream").containsKey("maxCachedNodes"))
+        .isFalse();
+    assertThat(
+            explicit
+                .criteria()
+                .toBson()
+                .getDocument("stream")
+                .getInt32("maxCachedNodes")
+                .getValue())
+        .isEqualTo(250000);
+    assertThrows(
+        BsonParseException.class,
+        () -> VectorSearchQuery.fromBson(BsonDocument.parse(fields + "{deep:true},limit:4}")));
   }
 
   @Test
@@ -354,6 +565,16 @@ public class RankedVectorCursorTest {
 
   private static final String QUERY_FIELDS =
       "{path:'v',limit:2,numCandidates:10,queryVector:[1.0,0.0]";
+
+  private static StreamingOptions deepOptions(String stream) throws Exception {
+    return ((ApproximateVectorSearchCriteria)
+            VectorSearchQuery.fromBson(
+                    BsonDocument.parse(
+                        "{index:'idx',path:'v',queryVector:[1.0,0.0],stream:" + stream + "}"))
+                .criteria())
+        .streaming()
+        .orElseThrow();
+  }
 
   private static StreamingOptions options(String stream) throws Exception {
     var query =

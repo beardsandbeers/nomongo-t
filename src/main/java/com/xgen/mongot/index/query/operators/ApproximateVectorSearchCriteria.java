@@ -79,6 +79,9 @@ public record ApproximateVectorSearchCriteria(
     boolean openEnded =
         limit == UNBOUNDED
             && streaming.filter(s -> s.adaptive().isPresent() && !s.automatic()).isPresent();
+    Check.checkArg(
+        openEnded || streaming.filter(StreamingOptions::deep).isEmpty(),
+        "stream.deep requires an omitted limit");
     if (!openEnded) {
       if (numCandidates.isPresent()) {
         Check.checkArg(
@@ -137,6 +140,9 @@ public record ApproximateVectorSearchCriteria(
             ? parser.getField(Fields.OPTIONAL_LIMIT).unwrap()
             : Optional.of(parser.getField(Fields.LIMIT).unwrap());
     int limit = requestedLimit.orElse(UNBOUNDED);
+    if (requestedLimit.isPresent() && streaming.filter(StreamingOptions::deep).isPresent()) {
+      parser.getContext().handleSemanticError("stream.deep requires an omitted limit");
+    }
 
     if (requestedLimit.isPresent() && numCandidates.isPresent() && limit > numCandidates.get()) {
       parser

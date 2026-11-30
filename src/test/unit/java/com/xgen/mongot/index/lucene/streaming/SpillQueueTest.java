@@ -1,0 +1,137 @@
+package com.xgen.mongot.index.lucene.streaming;
+
+import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.Comparator;
+import java.util.PriorityQueue;
+import java.util.Random;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+
+public class SpillQueueTest {
+  private record Entry(int doc, float score) {}
+
+  private static final Comparator<Entry> ORDER =
+      Comparator.comparingDouble(Entry::score).reversed().thenComparingInt(Entry::doc);
+  private static final SpillQueue.Codec<Entry> CODEC =
+      new SpillQueue.Codec<>() {
+        @Override
+        public int id(Entry entry) {
+          return entry.doc();
+        }
+
+        @Override
+        public float score(Entry entry) {
+          return entry.score();
+        }
+
+        @Override
+        public Entry decode(int id, float score) {
+          return new Entry(id, score);
+        }
+      };
+
+  @Rule public final TemporaryFolder temp = new TemporaryFolder();
+
+  @Test
+  public void poll_interleavedRunsAndTiedScores_matchesInMemoryQueue() throws Exception {
+    try (var storage =
+            new DeepStreamScratch(
+                this.temp.getRoot().toPath().resolve("scratch"), 1L << 24, 1L << 24);
+        var scope = storage.createScope()) {
+      var queue = new SpillQueue<>(ORDER, CODEC, () -> scope, () -> {}, 8);
+      queue.finishPilot();
+
+      compareToReference(queue);
+
+      assertThat(queue.poll()).isNull();
+      assertThat(storage.reservedBytes()).isEqualTo(4096L);
+    }
+  }
+
+  private static void compareToReference(SpillQueue<Entry> queue) {
+    var reference = new PriorityQueue<>(ORDER);
+    var random = new Random(583);
+    for (int id = 0; id < 3000; id++) {
+      var entry = new Entry(id, random.nextInt(32));
+      queue.add(entry);
+      reference.add(entry);
+      if (id % 3 == 0) {
+        assertThat(queue.peek()).isEqualTo(reference.peek());
+        assertThat(queue.remove()).isEqualTo(reference.remove());
+      }
+    }
+    while (!reference.isEmpty()) {
+      assertThat(queue.remove()).isEqualTo(reference.remove());
+    }
+  }
+
+  @Test
+  public void offer_quotaFailure_reclaimsPartialCursorOnClose() throws Exception {
+    Path root = this.temp.getRoot().toPath().resolve("scratch");
+    try (var storage = new DeepStreamScratch(root, 4096, 4096)) {
+      try (var scope = storage.createScope()) {
+        var queue = new SpillQueue<>(ORDER, CODEC, () -> scope, () -> {}, 2);
+        queue.finishPilot();
+        queue.add(new Entry(1, 1));
+        queue.add(new Entry(2, 2));
+
+        var failure = assertThrows(UncheckedIOException.class, () -> queue.add(new Entry(3, 3)));
+
+        assertThat(failure.getCause()).hasMessageThat().contains("quota");
+      }
+
+      assertThat(storage.reservedBytes()).isEqualTo(0L);
+    }
+  }
+
+  @Test
+  public void poll_corruptColdBlock_failsAndRetiresScratch() throws Exception {
+    Path root = this.temp.getRoot().toPath().resolve("scratch");
+    try (var storage = new DeepStreamScratch(root, 1L << 24, 1L << 24)) {
+      try (var scope = storage.createScope()) {
+        var queue = new SpillQueue<>(ORDER, CODEC, () -> scope, () -> {}, 512);
+        queue.finishPilot();
+        addDescending(queue);
+        Path run = onlyRun(root);
+        // The first block is cached. Corrupt the next block before it is read.
+        try (var channel = java.nio.channels.FileChannel.open(run, StandardOpenOption.WRITE)) {
+          channel.write(java.nio.ByteBuffer.wrap(new byte[] {(byte) 0xff}), 2052);
+        }
+
+        var failure =
+            assertThrows(
+                UncheckedIOException.class,
+                () -> {
+                  while (queue.poll() != null) {}
+                });
+
+        assertThat(failure.getCause()).hasMessageThat().contains("checksum");
+      }
+
+      assertThat(storage.reservedBytes()).isEqualTo(0L);
+    }
+  }
+
+  private static void addDescending(SpillQueue<Entry> queue) {
+    for (int id = 0; id < 513; id++) {
+      queue.add(new Entry(id, 513 - id));
+    }
+  }
+
+  private static Path onlyRun(Path root) throws IOException {
+    try (var files = Files.walk(root)) {
+      return files
+          .filter(path -> path.getFileName().toString().endsWith(".bin"))
+          .findFirst()
+          .orElseThrow();
+    }
+  }
+}

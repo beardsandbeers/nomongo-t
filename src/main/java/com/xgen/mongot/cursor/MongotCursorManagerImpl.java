@@ -306,8 +306,19 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
       // MongotCursorNotFoundException.
       // Note that this relies on the fact that MongotCursor::getNextBatch and
       // MongotCursor::close are both synchronized.
-      MongotCursorResultInfo batch =
-          indexManager.getNextBatch(cursorId, resultsSizeLimit, queryCursorOptions);
+      MongotCursorResultInfo batch;
+      try {
+        batch = indexManager.getNextBatch(cursorId, resultsSizeLimit, queryCursorOptions);
+      } catch (IOException | RuntimeException | Error e) {
+        if (indexManager.shouldCloseOnBatchFailure(cursorId)) {
+          try {
+            killCursor(cursorId);
+          } catch (RuntimeException | Error cleanupFailure) {
+            e.addSuppressed(cleanupFailure);
+          }
+        }
+        throw e;
+      }
 
       checkCursorExhausted(batch, cursorId);
 

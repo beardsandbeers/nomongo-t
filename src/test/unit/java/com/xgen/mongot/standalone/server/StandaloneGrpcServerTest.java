@@ -6074,12 +6074,14 @@ public class StandaloneGrpcServerTest {
         }
         f.docs.upsert(docs.build());
         boolean vectorStage = id.equals(vector);
-        for (boolean auto : java.util.List.of(false, true)) {
+        for (String stream :
+            java.util.List.of("stream:true", "limit:3,stream:'auto'", "stream:{deep:true}")) {
+          boolean auto = stream.contains("'auto'");
           @Var
           var stage =
               "{path:'v',queryVector:[1.0,1.0,0,0,0,0,0,0],numCandidates:3,"
                   + (vectorStage ? "returnStoredSource:true," : "")
-                  + (auto ? "limit:3,stream:'auto'" : "stream:true")
+                  + stream
                   + "}";
           if (!vectorStage) {
             stage = "{vectorSearch:" + stage + "}";
@@ -6099,10 +6101,15 @@ public class StandaloneGrpcServerTest {
             var results =
                 new RawBsonDocument(page.getBatchBson().toByteArray()).getArray("results");
             for (var hit : results) {
-              assertThat(seen.add(hit.asDocument().get("_id"))).isTrue();
+              var doc = hit.asDocument();
+              assertThat(seen.add(doc.get("_id"))).isTrue();
+              int delta = doc.getNumber("_id").intValue() - 1;
+              String scoreField = vectorStage ? "$vectorSearchScore" : "$searchScore";
+              assertThat(doc.getNumber(scoreField).doubleValue())
+                  .isWithin(1e-6)
+                  .of(1.0 / (1 + delta * delta));
               if (vectorStage) {
-                assertThat(
-                        hit.asDocument().getDocument("storedSource").getString("label").getValue())
+                assertThat(doc.getDocument("storedSource").getString("label").getValue())
                     .isEqualTo("item");
               }
             }
@@ -6122,6 +6129,123 @@ public class StandaloneGrpcServerTest {
           assertThat(pages).isGreaterThan(1);
         }
       }
+    }
+  }
+
+  @Test
+  public void getMore_deepByteLimitedResponse_deliversTheBufferedSuffix() throws Exception {
+    Similarity.load();
+    try (var f = new Fixture(queryConfigWithLimit(148))) {
+      var id =
+          f.create(
+              "deep-paged",
+              "{mappings:{dynamic:false,fields:{v:{type:'vector',"
+                  + "numDimensions:2,similarity:'euclidean'}}}}");
+      f.upsert(id, "{_id:1,v:[1,0]}");
+      f.upsert(id, "{_id:2,v:[2,0]}");
+      var request =
+          QueryRequest.newBuilder()
+              .setIndexId(id)
+              .setQueryBson(bson("{vectorSearch:{path:'v',queryVector:[1,0],stream:{deep:true}}}"))
+              .build();
+
+      var first = f.queries.search(request);
+      assertThat(first.getCursorId()).isNotEqualTo(0);
+      var second =
+          f.queries.getMore(
+              GetMoreRequest.newBuilder().setCursorId(first.getCursorId()).setBatchSize(1).build());
+
+      assertThat(first.getSerializedSize()).isAtMost(148);
+      assertThat(second.getSerializedSize()).isAtMost(148);
+      assertThat(hitIds(new RawBsonDocument(first.getBatchBson().toByteArray())))
+          .containsExactly(1);
+      assertThat(hitIds(new RawBsonDocument(second.getBatchBson().toByteArray())))
+          .containsExactly(2);
+      assertThat(second.getCursorId()).isEqualTo(0);
+      assertThat(f.hasOpenCursors(id)).isFalse();
+    }
+  }
+
+  @Test
+  public void getMore_deepStreamDuringRefresh_readsPinnedSnapshot() throws Exception {
+    Similarity.load();
+    try (var f = new Fixture(data())) {
+      var id =
+          f.create(
+              "deep-snapshot",
+              "{mappings:{dynamic:false,fields:{v:{type:'vector',"
+                  + "numDimensions:2,similarity:'euclidean'}}}}");
+      f.upsert(id, "{_id:1,v:[1,0]}");
+      f.upsert(id, "{_id:2,v:[2,0]}");
+      var request =
+          QueryRequest.newBuilder()
+              .setIndexId(id)
+              .setBatchSize(1)
+              .setQueryBson(
+                  bson(
+                      "{vectorSearch:{path:'v',queryVector:[1,0],"
+                          + "stream:{deep:true,initialScoreBudget:1,lookaheadHits:1}}}"))
+              .build();
+      var first = f.queries.search(request);
+      assertThat(hitIds(new RawBsonDocument(first.getBatchBson().toByteArray())))
+          .containsExactly(1);
+      f.upsert(id, "{_id:2,v:[8,0]}");
+      f.upsert(id, "{_id:3,v:[1,0]}");
+
+      var second =
+          f.queries.getMore(
+              GetMoreRequest.newBuilder().setCursorId(first.getCursorId()).setBatchSize(8).build());
+
+      var batch = new RawBsonDocument(second.getBatchBson().toByteArray());
+      assertThat(hitIds(batch)).containsExactly(2);
+      assertThat(
+              batch
+                  .getArray("results")
+                  .getFirst()
+                  .asDocument()
+                  .getNumber("$searchScore")
+                  .doubleValue())
+          .isEqualTo(0.5);
+      assertThat(second.getCursorId()).isEqualTo(0);
+      assertThat(f.hasOpenCursors(id)).isFalse();
+    }
+  }
+
+  @Test
+  public void getMore_deepStreamAtExplicitCap_retiresCursor() throws Exception {
+    Similarity.load();
+    try (var f = new Fixture(data())) {
+      var id =
+          f.create(
+              "deep-cap",
+              "{mappings:{dynamic:false,fields:{v:{type:'vector',"
+                  + "numDimensions:2,similarity:'euclidean'}}}}");
+      f.upsert(id, "{_id:1,v:[1,0]}");
+      f.upsert(id, "{_id:2,v:[2,0]}");
+      var first =
+          f.queries.search(
+              QueryRequest.newBuilder()
+                  .setIndexId(id)
+                  .setBatchSize(1)
+                  .setQueryBson(
+                      bson(
+                          "{vectorSearch:{path:'v',queryVector:[1,0],"
+                              + "stream:{deep:true,initialScoreBudget:1,lookaheadHits:1,maxCachedNodes:1}}}"))
+                  .build());
+      var more =
+          GetMoreRequest.newBuilder().setCursorId(first.getCursorId()).setBatchSize(1).build();
+
+      var error = assertThrows(StatusRuntimeException.class, () -> f.queries.getMore(more));
+
+      assertThat(first.getCursorId()).isNotEqualTo(0L);
+      assertThat(error.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+      assertThat(error).hasMessageThat().contains("maxCachedNodes=1");
+      assertThat(f.hasOpenCursors(id)).isFalse();
+      assertThat(
+              assertThrows(StatusRuntimeException.class, () -> f.queries.getMore(more))
+                  .getStatus()
+                  .getCode())
+          .isEqualTo(Status.Code.NOT_FOUND);
     }
   }
 

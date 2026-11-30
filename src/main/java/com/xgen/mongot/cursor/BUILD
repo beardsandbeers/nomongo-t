@@ -26,6 +26,7 @@ java_library(
         "//src/main/java/com/xgen/mongot/cursor/serialization",
         "//src/main/java/com/xgen/mongot/index/lucene/explain/tracing",
         "//src/main/java/com/xgen/mongot/index/query",
+        "//src/main/java/com/xgen/mongot/index/query/operators",
         "@maven//:io_opentelemetry_opentelemetry_api",
         "@maven//:org_mongodb_bson",
     ],

@@ -1,0 +1,158 @@
+import com.xgen.mongot.index.lucene.streaming.RankedVectorCursor;
+import com.xgen.mongot.index.query.VectorSearchQuery;
+import com.xgen.mongot.index.query.operators.ApproximateVectorSearchCriteria;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.BitSet;
+import org.apache.lucene.document.LongPoint;
+import org.apache.lucene.document.NumericDocValuesField;
+import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.MultiReader;
+import org.apache.lucene.search.DocIdSetIterator;
+import org.apache.lucene.search.IndexOrDocValuesQuery;
+import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.Query;
+import org.apache.lucene.store.FSDirectory;
+import org.apache.lucene.util.NumericUtils;
+import org.bson.BsonDocument;
+
+/** Drains the retained-int8 catalog fixture and checks every doc and score. */
+public class DeepStreamOracle {
+  private static final String FIELD = "vector";
+  private static final int QUERY_DIMENSIONS = 4154;
+
+  private static final long LOW_PRICE = NumericUtils.doubleToSortableLong(5);
+  private static final long HIGH_PRICE = NumericUtils.doubleToSortableLong(100);
+
+  private record Truth(BitSet matches, float[] scores) {}
+
+  private static Truth exhaustive(MultiReader reader, byte[] query, boolean filterPrice)
+      throws Exception {
+    var matches = new BitSet(reader.maxDoc());
+    float[] scores = new float[reader.maxDoc()];
+    for (var leaf : reader.leaves()) {
+      var vectors = leaf.reader().getByteVectorValues(FIELD);
+      if (vectors == null) {
+        continue;
+      }
+      var live = leaf.reader().getLiveDocs();
+      var similarity = leaf.reader().getFieldInfos().fieldInfo(FIELD).getVectorSimilarityFunction();
+      var ords = vectors.iterator();
+      var prices = filterPrice ? leaf.reader().getNumericDocValues("price") : null;
+      for (int doc = ords.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = ords.nextDoc()) {
+        boolean priceMatches =
+            !filterPrice
+                || (prices != null
+                    && prices.advanceExact(doc)
+                    && prices.longValue() >= LOW_PRICE
+                    && prices.longValue() <= HIGH_PRICE);
+        if (priceMatches && (live == null || live.get(doc))) {
+          int id = doc + leaf.docBase;
+          matches.set(id);
+          scores[id] = similarity.compare(query, vectors.vectorValue(ords.index()));
+        }
+      }
+    }
+    return new Truth(matches, scores);
+  }
+
+  private static void validate(IndexSearcher searcher, byte[] query, Truth truth, Query filter)
+      throws Exception {
+    var criteria =
+        (ApproximateVectorSearchCriteria)
+            VectorSearchQuery.fromBson(
+                    BsonDocument.parse(
+                        "{index:'catalog',path:'vector',queryVector:[1],stream:{deep:true}}"))
+                .criteria();
+    int expected = truth.matches().cardinality();
+    long started = System.nanoTime();
+    try (var cursor =
+        RankedVectorCursor.open(
+            searcher, FIELD, query, filter, criteria.streaming().orElseThrow())) {
+      int hits = 0;
+      int pages = 0;
+      long firstPage = 0;
+      while (true) {
+        var page = cursor.poll(1024, 2048);
+        pages++;
+        if (!page.hits().isEmpty() && firstPage == 0) {
+          firstPage = System.nanoTime() - started;
+        }
+        for (var hit : page.hits()) {
+          if (!truth.matches().get(hit.doc())) {
+            throw new AssertionError("Unexpected or repeated doc " + hit.doc());
+          }
+          if (Float.floatToIntBits(hit.score())
+              != Float.floatToIntBits(truth.scores()[hit.doc()])) {
+            throw new AssertionError(
+                "Score mismatch at doc "
+                    + hit.doc()
+                    + ": "
+                    + hit.score()
+                    + " vs "
+                    + truth.scores()[hit.doc()]);
+          }
+          truth.matches().clear(hit.doc());
+          hits++;
+        }
+        if (page.exhausted()) {
+          break;
+        }
+        if (hits / 250000 > (hits - page.hits().size()) / 250000) {
+          System.err.printf(
+              "hits=%d scored=%d elapsed=%.2fs%n",
+              hits, cursor.cachedNodes(), (System.nanoTime() - started) / 1e9);
+        }
+      }
+      if (hits != expected || !truth.matches().isEmpty() || cursor.cachedNodes() <= 250000) {
+        throw new AssertionError("Incomplete deep drain: " + hits + " of " + expected);
+      }
+      System.out.printf(
+          "matches=%d scored=%d polls=%d firstPageMs=%.1f drainSeconds=%.2f%n",
+          hits, cursor.cachedNodes(), pages, firstPage / 1e6, (System.nanoTime() - started) / 1e9);
+    }
+  }
+
+  public static void main(String[] args) {
+    try {
+      run(args);
+    } catch (Exception | AssertionError failure) {
+      failure.printStackTrace();
+      System.exit(1);
+    }
+    // The deploy JAR can start a non-daemon tracing scheduler.
+    System.exit(0);
+  }
+
+  private static void run(String[] args) throws Exception {
+    boolean filterPrice = args.length == 4 && args[3].equals("--price-5-to-100");
+    if (args.length != 3 && !filterPrice) {
+      throw new IllegalArgumentException("Expected leaf0 leaf1 queries.i8 [--price-5-to-100]");
+    }
+    Query filter =
+        filterPrice
+            ? new IndexOrDocValuesQuery(
+                LongPoint.newRangeQuery("price", LOW_PRICE, HIGH_PRICE),
+                NumericDocValuesField.newSlowRangeQuery("price", LOW_PRICE, HIGH_PRICE))
+            : null;
+    byte[] query;
+    try (var input = Files.newInputStream(Path.of(args[2]))) {
+      query = input.readNBytes(QUERY_DIMENSIONS);
+      if (query.length != QUERY_DIMENSIONS) {
+        throw new IllegalArgumentException("Truncated catalog query vector");
+      }
+    }
+    try (var first = FSDirectory.open(Path.of(args[0]));
+        var second = FSDirectory.open(Path.of(args[1]));
+        var r0 = DirectoryReader.open(first);
+        var r1 = DirectoryReader.open(second);
+        var all = new MultiReader(new DirectoryReader[] {r0, r1}, false)) {
+      long start = System.nanoTime();
+      var truth = exhaustive(all, query, filterPrice);
+      System.err.printf(
+          "oracle=%d elapsed=%.2fs%n",
+          truth.matches().cardinality(), (System.nanoTime() - start) / 1e9);
+      validate(new IndexSearcher(all), query, truth, filter);
+    }
+  }
+}

@@ -1,5 +1,6 @@
 package com.xgen.mongot.standalone;
 
+import com.xgen.mongot.index.lucene.streaming.DeepStreamScratch;
 import com.xgen.mongot.index.lucene.vector.Similarity;
 import com.xgen.mongot.logging.Logging;
 import com.xgen.mongot.standalone.config.StandaloneConfig;
@@ -32,6 +33,7 @@ public final class MongotStandalone implements Callable<Integer> {
     Security.installFipsSecurityProvider();
     Similarity.load();
     var config = StandaloneConfig.fromFile(this.configPath);
+    DeepStreamScratch.recoverConfiguredRoot();
     try (var runtime = new StandaloneRuntime(config);
         var server = new StandaloneGrpcServer(runtime).start()) {
       var shutdown =

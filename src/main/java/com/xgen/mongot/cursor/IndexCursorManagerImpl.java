@@ -11,9 +11,14 @@ import com.xgen.mongot.index.InitializedSearchIndex;
 import com.xgen.mongot.index.ReaderClosedException;
 import com.xgen.mongot.index.lucene.explain.tracing.ExplainQueryState;
 import com.xgen.mongot.index.query.InvalidQueryException;
+import com.xgen.mongot.index.query.OperatorQuery;
 import com.xgen.mongot.index.query.Query;
 import com.xgen.mongot.index.query.QueryOptimizationFlags;
 import com.xgen.mongot.index.query.SearchQuery;
+import com.xgen.mongot.index.query.VectorSearchQuery;
+import com.xgen.mongot.index.query.operators.ApproximateVectorSearchCriteria;
+import com.xgen.mongot.index.query.operators.StreamingOptions;
+import com.xgen.mongot.index.query.operators.VectorSearchOperator;
 import com.xgen.mongot.util.Bytes;
 import com.xgen.mongot.util.concurrent.LockGuard;
 import io.micrometer.core.instrument.Timer;
@@ -181,6 +186,23 @@ class IndexCursorManagerImpl implements IndexCursorManager {
 
       return batch;
     }
+  }
+
+  @Override
+  public boolean shouldCloseOnBatchFailure(long cursorId) {
+    var registered = this.cursorAndStats.get(cursorId);
+    if (registered == null) {
+      return false;
+    }
+    var criteria =
+        switch (registered.stats().query()) {
+          case VectorSearchQuery vector -> vector.criteria();
+          case OperatorQuery op when op.operator() instanceof VectorSearchOperator vector ->
+              vector.criteria();
+          default -> null;
+        };
+    return criteria instanceof ApproximateVectorSearchCriteria approximate
+        && approximate.streaming().filter(StreamingOptions::deep).isPresent();
   }
 
   @Override
