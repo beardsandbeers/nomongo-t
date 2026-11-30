@@ -249,8 +249,7 @@ public class MongotCursorManagerImplTest {
             CursorIdSupplier.createDefault());
     var query =
         com.xgen.mongot.index.query.SearchQuery.fromBson(
-            org.bson.BsonDocument.parse(
-                "{vectorSearch:{path:'v',queryVector:[1.0],stream:{deep:true}}}"));
+            org.bson.BsonDocument.parse("{vectorSearch:{path:'v',queryVector:[1.0],stream:true}}"));
     long cursorId =
         manager.newCursor(
                 MOCK_INDEX_DATABASE_NAME,

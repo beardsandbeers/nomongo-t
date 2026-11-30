@@ -259,8 +259,7 @@ class VectorSearchQueryFactory {
                               numCandidates,
                               queryContext.getIndexReader(),
                               fieldName,
-                              encoding,
-                              approximateCriteria.isUnboundedStream());
+                              encoding);
                       if (approximateCriteria.isUnboundedStream()) {
                         plan.put("openEnded", org.bson.BsonBoolean.TRUE);
                       }

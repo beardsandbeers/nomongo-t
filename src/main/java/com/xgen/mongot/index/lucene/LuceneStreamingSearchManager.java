@@ -50,7 +50,6 @@ final class LuceneStreamingSearchManager
     long start = System.nanoTime();
     this.cursor = stream.openOnPinnedReader(ref.getIndexSearcher());
     ref.attachCursor(this.cursor);
-    this.cursor.startPrefetch();
     this.startupNanos = System.nanoTime() - start;
     return new QueryInfo(next(List.of(), size), this.exhausted);
   }

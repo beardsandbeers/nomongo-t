@@ -1768,6 +1768,46 @@ public class VectorSearchCommandTest {
   }
 
   @Test
+  public void run_openEndedVectorSearchWithoutStoredSource_returnsLiveCursor() throws Exception {
+    var mocks = new Mocks();
+    long cursorId = 456L;
+    when(mocks.cursorManager.newCursor(
+            any(), any(), any(), any(), any(CursorQuery.class), any(), any(), any()))
+        .thenReturn(new SearchCursorInfo(cursorId, MetaResults.EMPTY));
+    when(mocks.cursorManager.getIndexQueryBatchTimerRecorder(cursorId)).thenReturn(sample -> {});
+    when(mocks.cursorManager.getNextBatch(Mockito.eq(cursorId), any(), any()))
+        .thenReturn(new MongotCursorResultInfo(false, new BsonArray(), NAMESPACE));
+    var query =
+        VectorSearchQuery.fromBson(
+            new BsonDocument("index", new BsonString(INDEX_NAME))
+                .append("path", new BsonString(PATH.toString()))
+                .append("queryVector", QUERY_VECTOR.toBson())
+                .append("stream", BsonBoolean.TRUE));
+    var command =
+        new VectorSearchCommand(
+            VectorSearchCommandDefinitionBuilder.builder()
+                .db(DATABASE_NAME)
+                .collectionName(COLLECTION_NAME)
+                .collectionUuid(COLLECTION_UUID)
+                .vectorSearchQuery(query)
+                .build(),
+            mocks.catalog,
+            mocks.initializedIndexCatalog,
+            new IncompatibleIndexes(TestMeterRegistry.get()),
+            bootstrapperMetadata(),
+            MOCK_EMBEDDING_SERVICE,
+            new VectorSearchCommand.Metrics(mockMetricsFactory()),
+            mocks.cursorManager,
+            CursorConfig.DEFAULT_BSON_SIZE_SOFT_LIMIT);
+
+    var result = command.run();
+
+    assertThat(result.getInt32("ok").getValue()).isEqualTo(1);
+    assertThat(MongotCursorBatch.fromBson(result).cursor().orElseThrow().id()).isEqualTo(cursorId);
+    verify(mocks.reader, times(0)).query(any(), any());
+  }
+
+  @Test
   public void testStoredSourceCursorPathRecordsVectorMetrics() throws Exception {
     Assume.assumeTrue(this.mongoDbVersion.compareTo(MIN_STORED_SOURCE_VERSION) >= 0);
     var mocks = new Mocks();

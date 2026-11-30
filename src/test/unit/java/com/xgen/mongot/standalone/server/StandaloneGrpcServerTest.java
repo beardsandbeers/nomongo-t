@@ -6075,7 +6075,7 @@ public class StandaloneGrpcServerTest {
         f.docs.upsert(docs.build());
         boolean vectorStage = id.equals(vector);
         for (String stream :
-            java.util.List.of("stream:true", "limit:3,stream:'auto'", "stream:{deep:true}")) {
+            List.of("stream:true", "limit:3,stream:'auto'", "stream:{lookaheadHits:3}")) {
           boolean auto = stream.contains("'auto'");
           @Var
           var stage =
@@ -6133,6 +6133,61 @@ public class StandaloneGrpcServerTest {
   }
 
   @Test
+  public void killCursor_openEndedStreamWithSpill_reclaimsScratch() throws Exception {
+    Similarity.load();
+    Path root = this.folder.getRoot().toPath().resolve("vector-spill");
+    String scratchProperty = "mongot.vectorStream.scratchPath";
+    String queueProperty = "mongot.vectorStream.queueEntries";
+    String previousScratch = System.setProperty(scratchProperty, root.toString());
+    String previousQueue = System.setProperty(queueProperty, "16");
+    try (var f = new Fixture(data())) {
+      var id =
+          f.create(
+              "spill-and-kill",
+              "{mappings:{dynamic:false,fields:{v:{type:'vector',"
+                  + "numDimensions:2,similarity:'euclidean'}}}}");
+      var documents =
+          UpsertRequest.newBuilder()
+              .setIndexId(id)
+              .setWriteConcern(DocumentWriteConcern.DOCUMENT_WRITE_CONCERN_VISIBLE);
+      IntStream.range(0, 128)
+          .forEach(i -> documents.addDocumentsBson(bson("{_id:" + i + ",v:[" + (i + 1) + ",0]}")));
+      f.docs.upsert(documents.build());
+      var request =
+          QueryRequest.newBuilder()
+              .setIndexId(id)
+              .setBatchSize(1)
+              .setQueryBson(
+                  bson("{vectorSearch:{path:'v',queryVector:[1,0],stream:{lookaheadHits:2}}}"))
+              .build();
+      var page = f.queries.search(request);
+      long cursorId = page.getCursorId();
+      assertThat(cursorId).isNotEqualTo(0);
+      try (var paths = Files.walk(root)) {
+        assertThat(paths.anyMatch(path -> path.getFileName().toString().endsWith(".bin"))).isTrue();
+      }
+
+      var more = GetMoreRequest.newBuilder().setCursorId(cursorId).setBatchSize(1).build();
+      assertThat(f.queries.getMore(more).getCursorId()).isEqualTo(cursorId);
+      f.queries.killCursor(KillCursorRequest.newBuilder().setCursorId(cursorId).build());
+
+      assertThat(f.hasOpenCursors(id)).isFalse();
+      assertThat(
+              assertThrows(StatusRuntimeException.class, () -> f.queries.getMore(more))
+                  .getStatus()
+                  .getCode())
+          .isEqualTo(Status.Code.NOT_FOUND);
+      try (var paths = Files.list(root)) {
+        assertThat(paths.map(path -> path.getFileName().toString()).toList())
+            .containsExactly("owner.lock");
+      }
+    } finally {
+      restoreSystemProperty(queueProperty, previousQueue);
+      restoreSystemProperty(scratchProperty, previousScratch);
+    }
+  }
+
+  @Test
   public void getMore_deepByteLimitedResponse_deliversTheBufferedSuffix() throws Exception {
     Similarity.load();
     try (var f = new Fixture(queryConfigWithLimit(148))) {
@@ -6146,7 +6201,7 @@ public class StandaloneGrpcServerTest {
       var request =
           QueryRequest.newBuilder()
               .setIndexId(id)
-              .setQueryBson(bson("{vectorSearch:{path:'v',queryVector:[1,0],stream:{deep:true}}}"))
+              .setQueryBson(bson("{vectorSearch:{path:'v',queryVector:[1,0],stream:true}}"))
               .build();
 
       var first = f.queries.search(request);
@@ -6184,7 +6239,7 @@ public class StandaloneGrpcServerTest {
               .setQueryBson(
                   bson(
                       "{vectorSearch:{path:'v',queryVector:[1,0],"
-                          + "stream:{deep:true,initialScoreBudget:1,lookaheadHits:1}}}"))
+                          + "stream:{initialScoreBudget:1,lookaheadHits:1}}}"))
               .build();
       var first = f.queries.search(request);
       assertThat(hitIds(new RawBsonDocument(first.getBatchBson().toByteArray())))
@@ -6230,7 +6285,7 @@ public class StandaloneGrpcServerTest {
                   .setQueryBson(
                       bson(
                           "{vectorSearch:{path:'v',queryVector:[1,0],"
-                              + "stream:{deep:true,initialScoreBudget:1,lookaheadHits:1,maxCachedNodes:1}}}"))
+                              + "stream:{initialScoreBudget:1,lookaheadHits:1,maxCachedNodes:1}}}"))
                   .build());
       var more =
           GetMoreRequest.newBuilder().setCursorId(first.getCursorId()).setBatchSize(1).build();
@@ -6384,7 +6439,11 @@ public class StandaloneGrpcServerTest {
                   .build());
       var openPlan =
           new RawBsonDocument(open.getExplainBson().toByteArray()).getDocument("streamStats");
-      assertThat(openPlan.getInt32("prefetchWorkLimit").getValue()).isEqualTo(17);
+      assertThat(openPlan.getBoolean("openEnded").getValue()).isTrue();
+      assertThat(openPlan.getBoolean("deep").getValue()).isTrue();
+      assertThat(openPlan.getInt32("lookaheadHits").getValue()).isEqualTo(17);
+      assertThat(openPlan.getInt32("maxCachedNodes").getValue()).isEqualTo(Integer.MAX_VALUE);
+      assertThat(openPlan.containsKey("prefetchWorkLimit")).isFalse();
     }
   }
 
@@ -6824,6 +6883,14 @@ public class StandaloneGrpcServerTest {
       readerField.set(initialized, observedReader);
     }
     return captured;
+  }
+
+  private static void restoreSystemProperty(String name, String value) {
+    if (value == null) {
+      System.clearProperty(name);
+    } else {
+      System.setProperty(name, value);
+    }
   }
 
   private Path data() {

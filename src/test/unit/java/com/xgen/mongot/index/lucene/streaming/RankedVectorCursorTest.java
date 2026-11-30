@@ -191,7 +191,7 @@ public class RankedVectorCursorTest {
             .add(new TermQuery(new Term("group", "0")), Occur.MUST_NOT)
             .build();
     var expected = exhaustive(filter);
-    var config = deepOptions("{deep:true,initialScoreBudget:1,lookaheadHits:2,refillEvery:1}");
+    var config = openEndedOptions("{initialScoreBudget:1,lookaheadHits:2,refillEvery:1}");
     int references = this.reader.getRefCount();
 
     try (var cursor = RankedVectorCursor.open(this.searcher, "v", TARGET, filter, config)) {
@@ -210,7 +210,7 @@ public class RankedVectorCursorTest {
             .add(priceRange(), Occur.FILTER)
             .add(LongPoint.newRangeQuery("price", 175, 190), Occur.FILTER)
             .build();
-    var config = deepOptions("{deep:true,initialScoreBudget:1,lookaheadHits:1}");
+    var config = openEndedOptions("{initialScoreBudget:1,lookaheadHits:1}");
 
     try (var cursor = RankedVectorCursor.open(this.searcher, "v", TARGET, filter, config)) {
       assertThat(drain(cursor, 1, 1)).containsExactlyElementsIn(exhaustive(filter));
@@ -222,7 +222,7 @@ public class RankedVectorCursorTest {
   public void poll_disconnectedLeaf_reseedsUntilItMatchesExhaustiveOracle() throws Exception {
     var filter = priceRange();
     var expected = exhaustive(filter);
-    var config = deepOptions("{deep:true,initialScoreBudget:1,lookaheadHits:2,refillEvery:1}");
+    var config = openEndedOptions("{initialScoreBudget:1,lookaheadHits:2,refillEvery:1}");
 
     try (var cursor =
         RankedVectorCursor.open(
@@ -244,7 +244,7 @@ public class RankedVectorCursorTest {
 
   @Test
   public void open_deepWithManyLeaves_boundsDerivedStartupAndDrainsEveryLeaf() throws Exception {
-    var config = deepOptions("{deep:true}");
+    var config = openEndedOptions("true");
     var readers = new IndexReader[8];
     Arrays.fill(readers, this.reader);
     var expectedPerReader = exhaustive(MatchAllDocsQuery.INSTANCE);
@@ -273,7 +273,7 @@ public class RankedVectorCursorTest {
 
   @Test
   public void open_cancelledOnPilotWorker_releasesReader() throws Exception {
-    var config = deepOptions("{deep:true}");
+    var config = openEndedOptions("true");
     var caller = Thread.currentThread();
     int refs = this.reader.getRefCount();
     try (var worker = Executors.newSingleThreadExecutor();
@@ -302,7 +302,7 @@ public class RankedVectorCursorTest {
   @Test
   public void open_sparseGraphlessLeaf_reservesForVectorsAndSkipsMissingDocuments()
       throws Exception {
-    var config = deepOptions("{deep:true,initialScoreBudget:1,lookaheadHits:1}");
+    var config = openEndedOptions("{initialScoreBudget:1,lookaheadHits:1}");
     try (var dir = new ByteBuffersDirectory()) {
       try (var writer =
           new IndexWriter(
@@ -332,7 +332,7 @@ public class RankedVectorCursorTest {
 
   @Test
   public void poll_spilledCursor_matchesMemoryOrderAndReleasesRuns() throws Exception {
-    var config = deepOptions("{deep:true,initialScoreBudget:120,lookaheadHits:3,refillEvery:3}");
+    var config = openEndedOptions("{initialScoreBudget:120,lookaheadHits:3,refillEvery:3}");
     var root = this.temp.getRoot().toPath().resolve("scratch");
     String pathKey = "mongot.vectorStream.scratchPath";
     String capacityKey = "mongot.vectorStream.queueEntries";
@@ -374,7 +374,7 @@ public class RankedVectorCursorTest {
 
   @Test
   public void open_processMemoryQuota_reusesReservationAfterEarlyClose() throws Exception {
-    var config = deepOptions("{deep:true,initialScoreBudget:65536}");
+    var config = openEndedOptions("{initialScoreBudget:65536}");
     int refs = this.reader.getRefCount();
     var live = new ArrayList<RankedVectorCursor>();
     try {
@@ -457,31 +457,6 @@ public class RankedVectorCursorTest {
         vectors.values(),
         vectors.traversal(),
         vectors.output());
-  }
-
-  @Test
-  public void parse_deepRoundTrip_distinguishesExplicitDefaultCapAndRejectsFiniteLimit()
-      throws Exception {
-    var fields = "{index:'idx',path:'v',queryVector:[1.0],stream:";
-
-    var omitted = VectorSearchQuery.fromBson(BsonDocument.parse(fields + "{deep:true}}"));
-    var explicit =
-        VectorSearchQuery.fromBson(
-            BsonDocument.parse(fields + "{deep:true,maxCachedNodes:250000}}"));
-
-    assertThat(omitted.criteria().toBson().getDocument("stream").containsKey("maxCachedNodes"))
-        .isFalse();
-    assertThat(
-            explicit
-                .criteria()
-                .toBson()
-                .getDocument("stream")
-                .getInt32("maxCachedNodes")
-                .getValue())
-        .isEqualTo(250000);
-    assertThrows(
-        BsonParseException.class,
-        () -> VectorSearchQuery.fromBson(BsonDocument.parse(fields + "{deep:true},limit:4}")));
   }
 
   @Test
@@ -703,7 +678,7 @@ public class RankedVectorCursorTest {
   private static final String QUERY_FIELDS =
       "{path:'v',limit:2,numCandidates:10,queryVector:[1.0,0.0]";
 
-  private static StreamingOptions deepOptions(String stream) throws Exception {
+  private static StreamingOptions openEndedOptions(String stream) throws Exception {
     return ((ApproximateVectorSearchCriteria)
             VectorSearchQuery.fromBson(
                     BsonDocument.parse(
@@ -924,17 +899,49 @@ public class RankedVectorCursorTest {
     assertThat(open.isUnboundedStream()).isTrue();
     assertThat(open.resolveNumCandidates()).isEqualTo(4);
     assertThat(open.toBson().containsKey("limit")).isFalse();
+    assertThat(open.toBson().getBoolean("stream").getValue()).isTrue();
+    assertThat(open.streaming().orElseThrow().deep()).isTrue();
+    assertThat(open.streaming().orElseThrow().maxCachedNodes()).isEqualTo(Integer.MAX_VALUE);
+    assertThat(openEndedOptions("{}")).isEqualTo(open.streaming().orElseThrow());
     var auto =
         (ApproximateVectorSearchCriteria)
             VectorSearchQuery.fromBson(BsonDocument.parse(fields + "'auto',limit:2}")).criteria();
     assertThat(auto.toBson().getString("stream").getValue()).isEqualTo("auto");
     assertThat(auto.limit()).isEqualTo(2);
+    assertThat(auto.streaming().orElseThrow().deep()).isFalse();
+    assertThat(auto.streaming().orElseThrow().maxCachedNodes()).isEqualTo(250_000);
     assertThrows(
         BsonParseException.class,
         () -> VectorSearchQuery.fromBson(BsonDocument.parse(fields + "'auto'}")));
     assertThrows(
         BsonParseException.class,
         () -> VectorSearchQuery.fromBson(BsonDocument.parse(fields + "'automatic',limit:2}")));
+  }
+
+  @Test
+  public void parse_openEndedStream_preservesExplicitDefaultCapAcrossStageRoundTrips()
+      throws Exception {
+    var body = BsonDocument.parse("{path:'v',queryVector:[1.0],stream:{maxCachedNodes:250000}}");
+    VectorSearchOperator operator;
+    try (var parser = BsonDocumentParser.fromRoot(body).build()) {
+      operator = VectorSearchOperator.fromBson(parser);
+    }
+    var query =
+        VectorSearchQuery.fromBson(body.clone().append("index", new org.bson.BsonString("idx")));
+
+    assertThat(VectorSearchQuery.fromBson(query.toBson())).isEqualTo(query);
+    var options = ((ApproximateVectorSearchCriteria) query.criteria()).streaming().orElseThrow();
+    assertThat(options.deep()).isTrue();
+    assertThat(options.maxCachedNodes()).isEqualTo(250_000);
+    assertThat(operator.criteria()).isEqualTo(query.criteria());
+    try (var parser = BsonDocumentParser.fromRoot(operator.operatorToBson().asDocument()).build()) {
+      assertThat(VectorSearchOperator.fromBson(parser)).isEqualTo(operator);
+    }
+  }
+
+  @Test
+  public void parse_prototypeDeepField_rejectedAsUnknown() {
+    assertThrows(BsonParseException.class, () -> openEndedOptions("{deep:true}"));
   }
 
   @Test

@@ -33,8 +33,6 @@ public record StreamingOptions(
 
   private static final Field.WithDefault<Boolean> RESCORE_ALL =
       Field.builder("rescoreAll").booleanField().optional().withDefault(false);
-  private static final Field.WithDefault<Boolean> DEEP =
-      Field.builder("deep").booleanField().optional().withDefault(false);
 
   /** Omitted values are resolved after the reader snapshot and candidate count are known. */
   public record Adaptive(
@@ -59,6 +57,29 @@ public record StreamingOptions(
 
   public boolean deep() {
     return this.adaptive.map(Adaptive::deep).orElse(false);
+  }
+
+  /** Resolve the traversal policy once the stage is known to have no result limit. */
+  StreamingOptions forOpenEndedStream() {
+    if (deep()) {
+      return this;
+    }
+    var settings = this.adaptive.orElseThrow();
+    boolean explicitCache = settings.explicitCache() || this.maxCachedNodes != DEFAULT_CACHE;
+    return new StreamingOptions(
+        this.warmupWidth,
+        this.warmupVisits,
+        this.refillEvery,
+        this.refillExpansions,
+        explicitCache ? this.maxCachedNodes : Integer.MAX_VALUE,
+        this.rescoreAll,
+        Optional.of(
+            new Adaptive(
+                settings.initialScoreBudget(),
+                settings.lookaheadHits(),
+                false,
+                true,
+                explicitCache)));
   }
 
   private static Field.Optional<Integer> positive(String name, int max) {
@@ -108,9 +129,8 @@ public record StreamingOptions(
     try (var parser = BsonDocumentParser.withContext(context, value.asDocument()).build()) {
       var initial = parser.getField(INITIAL).unwrap();
       var window = parser.getField(LOOKAHEAD).unwrap();
-      boolean deep = parser.getField(DEEP).unwrap();
       var requestedCap = parser.getField(CACHE).unwrap();
-      int cap = requestedCap.orElse(deep ? Integer.MAX_VALUE : DEFAULT_CACHE);
+      int cap = requestedCap.orElse(DEFAULT_CACHE);
       if (initial.orElse(1) > cap || window.orElse(1) > cap) {
         return context.handleSemanticError(
             "initialScoreBudget and lookaheadHits must fit maxCachedNodes");
@@ -123,8 +143,7 @@ public record StreamingOptions(
               parser.getField(EXPAND).unwrap().orElse(0),
               cap,
               parser.getField(RESCORE_ALL).unwrap(),
-              Optional.of(
-                  new Adaptive(initial, window, false, deep, deep && requestedCap.isPresent()))));
+              Optional.of(new Adaptive(initial, window, false, false, requestedCap.isPresent()))));
     }
   }
 
@@ -205,10 +224,9 @@ public record StreamingOptions(
     if (this.adaptive.isPresent()) {
       var a = this.adaptive.get();
       builder
-          .fieldOmitDefaultValue(DEEP, a.deep())
           .field(
               CACHE,
-              (a.deep() ? a.explicitCache() : this.maxCachedNodes != DEFAULT_CACHE)
+              (a.explicitCache() || (!a.deep() && this.maxCachedNodes != DEFAULT_CACHE))
                   ? Optional.of(this.maxCachedNodes)
                   : Optional.empty())
           .field(INITIAL, a.initialScoreBudget())

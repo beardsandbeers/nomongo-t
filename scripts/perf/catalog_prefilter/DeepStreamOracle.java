@@ -72,7 +72,7 @@ public class DeepStreamOracle {
         (ApproximateVectorSearchCriteria)
             VectorSearchQuery.fromBson(
                     BsonDocument.parse(
-                        "{index:'catalog',path:'vector',queryVector:[1],stream:{deep:true}}"))
+                        "{index:'catalog',path:'vector',queryVector:[1],stream:true}"))
                 .criteria();
     int expected = truth.matches().cardinality();
     long started = System.nanoTime();

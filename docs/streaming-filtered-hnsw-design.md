@@ -10,7 +10,7 @@ The target workload for automatic filter routing is a **single segment around 5 
 
 ## Running the opt-in stage
 
-Both approximate vector search stages accept the following request forms. The table gives the planned contract for open-ended requests.
+Both approximate vector search stages accept the following request forms.
 
 | Request | Result contract |
 | --- | --- |
@@ -22,7 +22,7 @@ Both approximate vector search stages accept the following request forms. The ta
 
 Open-ended results use vector similarity. Quantized fields score passing discoveries against the retained vectors before delivery. Later pages may discover higher-scoring hits. A successful full drain covers every eligible vector on the pinned reader, including disconnected regions reached by reseeding. If another discovery would exceed an explicit `maxCachedNodes`, the cursor reports the limit. Early close releases the pinned reader.
 
-Configure a local scratch directory for open-ended walks that outgrow their in-memory queues. The branch prototype implements this traversal separately. Selecting it automatically for the request forms above is the planned dispatch change. [Deep paging and scratch setup](deep-vector-streaming-design.md#open-ended-request-contract)
+Configure a local scratch directory for open-ended walks that outgrow their in-memory queues. [Deep paging and scratch setup](deep-vector-streaming-design.md#open-ended-request-contract)
 
 **Automatic routing.** Each segment uses the vector population for the requested field, its physical codec and encoding, and the query's `limit` and resolved `numCandidates`. A small segment goes straight to classic, even when a sibling is large. On eligible segments, 512 stratified vector ordinals estimate the number of live vectors passing the full predicate. The sampling path checks membership without reading embeddings or building the accepted-document bitmap. Unfiltered queries, unsupported predicates, unsupported stage shapes, and budgets outside the calibrated range use classic.
 
@@ -48,7 +48,7 @@ db.products.aggregate([{
 | `lookaheadHits` | Maximum eligible hits in the merged window. A displaced hit goes back to its segment. Local ready queues and graph frontiers also consume memory. |
 | `warmupVisits`, `warmupWidth` | Expert overrides for the per-segment pilot visit ceiling and HNSW collector width. The shared pilot budget limits actual visits. |
 | `refillEvery`, `refillExpansions` | Maximum hits between foreground refills and maximum adjacency expansions per refill. A completed background refill resets the delivery count. An empty window also triggers work. |
-| `maxCachedNodes` | Distinct scored-ordinal cap per reader cursor. Finite streams default to 250,000. For open-ended streams the planned contract applies a lifetime cap only when supplied. Explicit startup and window budgets must fit this cap. If buffered hits run short at the cap, the finite stage can finish with classic ANN. A generic cursor reports the limit when it needs another discovery. |
+| `maxCachedNodes` | Distinct scored-ordinal cap per reader cursor. Finite streams default to 250,000. Open-ended streams apply a lifetime cap when the caller supplies one. Explicit startup and window budgets must fit this cap. If buffered hits run short at the cap, the finite stage can finish with classic ANN. A generic cursor reports the limit when it needs another discovery. |
 | `rescoreAll` | Pass the full selected pool to the retained-vector rescorer for scalar float32 or automatic binary quantization. Raw float, byte and native bit fields use their own traversal score. Default false. |
 
 The planner uses the same resolved `numCandidates` as classic ANN. With 500 candidates it budgets 11,200 initial scores for two vector-bearing segments and 34,500 for fifty. By default each segment’s pilot is capped at 3,200 visits, and all pilots together get at most three fifths of the startup budget. The remaining work goes to segments selected by their strongest unexpanded score, with a small bonus for recently discovered hits that entered the merged window. Every eighth refill probes a segment in rotation. The default window holds twice the candidate count, clamped to 32–1,024 hits and the node cap. After 128 deliveries since the last refill, a poll performs a refill of up to 256 neighborhood expansions and 256 new scores, or waits for the active refill to publish. The streaming stage returns a finite pool to the existing collector and rescorer. The generic cursor orders discoveries approximately across polls. Index partitions execute independent reader plans.

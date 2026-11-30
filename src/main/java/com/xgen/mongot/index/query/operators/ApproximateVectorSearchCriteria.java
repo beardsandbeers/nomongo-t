@@ -75,14 +75,25 @@ public record ApproximateVectorSearchCriteria(
         Optional.empty());
   }
 
-  public ApproximateVectorSearchCriteria {
+  public ApproximateVectorSearchCriteria(
+      FieldPath path,
+      Optional<Vector> queryVector,
+      Optional<VectorSearchQueryInput> query,
+      Optional<VectorSearchFilter> filter,
+      Optional<VectorSearchFilter> parentFilter,
+      int limit,
+      Optional<Integer> numCandidates,
+      Optional<ExplainOptions> explainOptions,
+      boolean returnStoredSource,
+      Optional<VectorEmbeddedOptions> embeddedOptions,
+      Optional<StreamingOptions> streaming) {
     boolean openEnded =
         limit == UNBOUNDED
             && streaming.filter(s -> s.adaptive().isPresent() && !s.automatic()).isPresent();
-    Check.checkArg(
-        openEnded || streaming.filter(StreamingOptions::deep).isEmpty(),
-        "stream.deep requires an omitted limit");
     if (!openEnded) {
+      Check.checkArg(
+          streaming.filter(StreamingOptions::deep).isEmpty(),
+          "Deep vector traversal requires an open-ended stream");
       if (numCandidates.isPresent()) {
         Check.checkArg(
             limit <= numCandidates.get(), "limit should be less than or equal to numCandidates");
@@ -90,6 +101,17 @@ public record ApproximateVectorSearchCriteria(
         Check.checkArg(limit <= MAX_NUM_CANDIDATES, "limit cannot exceed %s", MAX_NUM_CANDIDATES);
       }
     }
+    this.path = path;
+    this.queryVector = queryVector;
+    this.query = query;
+    this.filter = filter;
+    this.parentFilter = parentFilter;
+    this.limit = limit;
+    this.numCandidates = numCandidates;
+    this.explainOptions = explainOptions;
+    this.returnStoredSource = returnStoredSource;
+    this.embeddedOptions = embeddedOptions;
+    this.streaming = openEnded ? streaming.map(StreamingOptions::forOpenEndedStream) : streaming;
   }
 
   /** Returns true when numCandidates was omitted (auto mode). */
@@ -140,10 +162,6 @@ public record ApproximateVectorSearchCriteria(
             ? parser.getField(Fields.OPTIONAL_LIMIT).unwrap()
             : Optional.of(parser.getField(Fields.LIMIT).unwrap());
     int limit = requestedLimit.orElse(UNBOUNDED);
-    if (requestedLimit.isPresent() && streaming.filter(StreamingOptions::deep).isPresent()) {
-      parser.getContext().handleSemanticError("stream.deep requires an omitted limit");
-    }
-
     if (requestedLimit.isPresent() && numCandidates.isPresent() && limit > numCandidates.get()) {
       parser
           .getContext()

@@ -21,6 +21,7 @@ import com.xgen.testing.mongot.index.query.VectorQueryBuilder;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.bson.BsonDocument;
 import org.junit.Test;
 
 /**
@@ -33,6 +34,27 @@ public class MaterializedVectorSearchQueryTest {
   private static final Vector QUERY_VECTOR = Vector.fromFloats(new float[] {1f, 2f, 3f}, NATIVE);
   private static final FieldPath USER_PATH = FieldPath.parse("title");
   private static final FieldPath INTERNAL_PATH = FieldPath.parse("_autoEmbed.title");
+
+  @Test
+  public void materializedCriteria_openEndedStream_keepsTheExplicitDiscoveryCap() throws Exception {
+    var rawQuery =
+        VectorSearchQuery.fromBson(
+            BsonDocument.parse(
+                "{index:'default',path:'title',queryVector:[1,2,3],"
+                    + "stream:{maxCachedNodes:250000}}"));
+    var query =
+        new MaterializedVectorSearchQuery(rawQuery, QUERY_VECTOR, Map.of(USER_PATH, INTERNAL_PATH));
+
+    var criteria = (ApproximateVectorSearchCriteria) query.materializedCriteria();
+
+    assertThat(criteria.path()).isEqualTo(INTERNAL_PATH);
+    assertThat(criteria.queryVector()).hasValue(QUERY_VECTOR);
+    assertThat(criteria.isUnboundedStream()).isTrue();
+    assertThat(criteria.streaming())
+        .isEqualTo(((ApproximateVectorSearchCriteria) rawQuery.criteria()).streaming());
+    assertThat(criteria.toBson().getDocument("stream"))
+        .isEqualTo(BsonDocument.parse("{maxCachedNodes:250000}"));
+  }
 
   private static SimpleClause eq(FieldPath path, String value) {
     return new SimpleClause(path, List.of(new EqOperator(new StringValue(value))));

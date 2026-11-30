@@ -34,12 +34,10 @@ public final class StreamingKnnQuery {
       int candidates,
       IndexReader reader,
       String field,
-      VectorEncoding encoding,
-      boolean openEnded) {
+      VectorEncoding encoding) {
     return options.adaptive().isEmpty()
         ? options.toBson()
-        : StreamPlan.resolve(options, candidates, reader, field, encoding)
-            .describe(options, openEnded && !options.deep());
+        : StreamPlan.resolve(options, candidates, reader, field, encoding).describe(options, false);
   }
 
   /** The search batch producer pins this reader until cursor close. */

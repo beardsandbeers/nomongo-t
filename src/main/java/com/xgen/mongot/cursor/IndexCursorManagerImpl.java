@@ -16,8 +16,6 @@ import com.xgen.mongot.index.query.Query;
 import com.xgen.mongot.index.query.QueryOptimizationFlags;
 import com.xgen.mongot.index.query.SearchQuery;
 import com.xgen.mongot.index.query.VectorSearchQuery;
-import com.xgen.mongot.index.query.operators.ApproximateVectorSearchCriteria;
-import com.xgen.mongot.index.query.operators.StreamingOptions;
 import com.xgen.mongot.index.query.operators.VectorSearchOperator;
 import com.xgen.mongot.util.Bytes;
 import com.xgen.mongot.util.concurrent.LockGuard;
@@ -201,8 +199,7 @@ class IndexCursorManagerImpl implements IndexCursorManager {
               vector.criteria();
           default -> null;
         };
-    return criteria instanceof ApproximateVectorSearchCriteria approximate
-        && approximate.streaming().filter(StreamingOptions::deep).isPresent();
+    return criteria != null && criteria.isUnboundedStream();
   }
 
   @Override
