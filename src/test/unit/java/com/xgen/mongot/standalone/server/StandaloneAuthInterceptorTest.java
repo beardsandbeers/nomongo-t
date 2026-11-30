@@ -11,7 +11,10 @@ import static org.mockito.Mockito.when;
 import com.xgen.mongot.standalone.catalog.LocalIndexCatalog;
 import com.xgen.mongot.standalone.config.StandaloneConfig;
 import com.xgen.mongot.standalone.grpc.GetStatusRequest;
+import com.xgen.mongot.standalone.grpc.KillCursorRequest;
+import com.xgen.mongot.standalone.grpc.KillCursorResponse;
 import com.xgen.mongot.standalone.grpc.OperationsServiceGrpc;
+import com.xgen.mongot.standalone.grpc.QueryServiceGrpc;
 import com.xgen.mongot.standalone.grpc.ServiceStatus;
 import com.xgen.mongot.standalone.metrics.StandaloneMetrics;
 import io.grpc.Attributes;
@@ -25,6 +28,7 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -32,6 +36,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.SSLSession;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
@@ -79,6 +84,64 @@ public class StandaloneAuthInterceptorTest {
                   throw new IllegalStateException("handler setup failed");
                 }));
     assertThat(permits.availablePermits()).isEqualTo(initial);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void interceptCall_allOrdinaryCallsOccupied_admitsBoundedCursorKills() {
+    var config = StandaloneConfig.development(Path.of("unused"), 0);
+    var interceptor = new StandaloneAuthInterceptor(config, StandaloneMetrics.disabled());
+    ServerCall<GetStatusRequest, ServiceStatus> ordinary = mock(ServerCall.class);
+    when(ordinary.getMethodDescriptor()).thenReturn(OperationsServiceGrpc.getGetStatusMethod());
+    ServerCall<KillCursorRequest, KillCursorResponse> kill = mock(ServerCall.class);
+    when(kill.getMethodDescriptor()).thenReturn(QueryServiceGrpc.getKillCursorMethod());
+    var listeners = new ArrayList<ServerCall.Listener<?>>();
+    try {
+      for (int i = 0;
+          i < config.maxInFlightRequests() + StandaloneAuthInterceptor.TRANSPORT_HEADROOM;
+          i++) {
+        listeners.add(
+            interceptor.interceptCall(
+                ordinary, new Metadata(), (call, headers) -> new ServerCall.Listener<>() {}));
+      }
+      var status = ArgumentCaptor.forClass(Status.class);
+      interceptor.interceptCall(
+          ordinary,
+          new Metadata(),
+          (call, headers) -> {
+            throw new AssertionError("ordinary calls are full");
+          });
+      verify(ordinary).close(status.capture(), any());
+      assertThat(status.getValue().getCode()).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+
+      for (int i = 0; i < RpcDispatcher.CURSOR_KILL_SLOTS; i++) {
+        listeners.add(
+            interceptor.interceptCall(
+                kill, new Metadata(), (call, headers) -> new ServerCall.Listener<>() {}));
+      }
+      verify(kill, never()).close(any(), any());
+      interceptor.interceptCall(
+          kill,
+          new Metadata(),
+          (call, headers) -> {
+            throw new AssertionError("kill calls are full");
+          });
+      verify(kill).close(status.capture(), any());
+      assertThat(status.getValue().getCode()).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+    } finally {
+      listeners.forEach(ServerCall.Listener::onComplete);
+    }
+    var reused = new AtomicBoolean();
+    interceptor
+        .interceptCall(
+            kill,
+            new Metadata(),
+            (call, headers) -> {
+              reused.set(true);
+              return new ServerCall.Listener<>() {};
+            })
+        .onComplete();
+    assertThat(reused.get()).isTrue();
   }
 
   @Test

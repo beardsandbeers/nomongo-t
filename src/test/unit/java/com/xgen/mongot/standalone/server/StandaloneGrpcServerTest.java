@@ -3230,7 +3230,8 @@ public class StandaloneGrpcServerTest {
            inside:{type:'embeddedDocuments',dynamic:{typeSet:'learn'},fields:{tag:{type:'token'}}},
            staticVector:{type:'vector',similarity:'cosine',numDimensions:3}}},
          typeSets:[{name:'learn',types:[{type:'vector',similarity:'cosine',quantization:'scalar'}]},
-           {name:'fixed',types:[{type:'vector',similarity:'euclidean',quantization:'binary',numDimensions:8}]},
+           {name:'fixed',types:[{type:'vector',similarity:'euclidean',quantization:'binary',
+            numDimensions:8}]},
            {name:'bits',types:[{type:'vector',similarity:'euclidean'}]}]}
         """;
     try (var f = new Fixture(directory)) {
@@ -3307,7 +3308,8 @@ public class StandaloneGrpcServerTest {
       assertThat(fields.getDocument("nested").getDocument("fields").getDocument("v"))
           .isEqualTo(
               BsonDocument.parse(
-                  "{type:'vector',similarity:'cosine',quantization:'scalar',numDimensions:3,bsonVectorOnly:true}"));
+                  "{type:'vector',similarity:'cosine',quantization:'scalar',"
+                      + "numDimensions:3,bsonVectorOnly:true}"));
     }
 
     try (var f = new Fixture(directory)) {
@@ -3398,9 +3400,13 @@ public class StandaloneGrpcServerTest {
       String original =
           f.create("original", ALIAS_TYPE_SETS.formatted("{type:'token'}", "{type:'string'}"));
       var docs = List.of("{_id:1,'a.b':'snow'}", "{_id:2,a:{b:'other'}}");
-      for (String doc : docs) f.upsert(original, doc);
+      for (String doc : docs) {
+        f.upsert(original, doc);
+      }
       String replay = f.create("replay", exportMappings(f, original).getDefinitionJson());
-      for (String doc : docs) f.upsert(replay, doc);
+      for (String doc : docs) {
+        f.upsert(replay, doc);
+      }
       String query = "{index:'%s',facet:{facets:{terms:{type:'string',path:'a.b'}}}}";
       var before = metadata(f.queries.searchMeta(metaRequest(query.formatted("original"))));
       var after = metadata(f.queries.searchMeta(metaRequest(query.formatted("replay"))));
@@ -3421,8 +3427,10 @@ public class StandaloneGrpcServerTest {
               {mappings:{dynamic:{typeSet:'binary'},fields:{
                     scalar:{type:'document',dynamic:{typeSet:'scalar'}},
                     plain:{type:'document',dynamic:{typeSet:'plain'}}}},
-               typeSets:[{name:'binary',types:[{type:'vector',similarity:'euclidean',quantization:'binary'}]},
-                         {name:'scalar',types:[{type:'vector',similarity:'euclidean',quantization:'scalar'}]},
+               typeSets:[{name:'binary',types:[{type:'vector',similarity:'euclidean',
+                          quantization:'binary'}]},
+                         {name:'scalar',types:[{type:'vector',similarity:'euclidean',
+                           quantization:'scalar'}]},
                          {name:'plain',types:[{type:'vector',similarity:'euclidean'}]}]}
               """);
       var floats = bsonFloatVector(1, 0, 0, 0, 0, 0, 0, 0);
@@ -3481,7 +3489,8 @@ public class StandaloneGrpcServerTest {
     Similarity.load();
     var directory = data();
     String definition =
-        "{mappings:{dynamic:{typeSet:'v'}},typeSets:[{name:'v',types:[{type:'vector',similarity:'euclidean'}]}]}";
+        "{mappings:{dynamic:{typeSet:'v'}},"
+            + "typeSets:[{name:'v',types:[{type:'vector',similarity:'euclidean'}]}]}";
     String vector = bsonFloatVector(1, 0);
     String literal = "{_id:1,'a.b':" + vector + "}";
     String nested = "{_id:2,a:{b:" + vector + "}}";
@@ -3512,7 +3521,8 @@ public class StandaloneGrpcServerTest {
       var ordinary =
           f.create(
               "ordinary",
-              "{mappings:{dynamic:false,fields:{'a.b':{type:'vector',numDimensions:2,similarity:'euclidean'}}}}");
+              "{mappings:{dynamic:false,fields:{'a.b':{type:'vector',"
+                  + "numDimensions:2,similarity:'euclidean'}}}}");
       f.upsert(ordinary, numeric);
       assertThat(f.query(ordinary, query).getArray("results")).hasSize(1);
     }
@@ -3526,7 +3536,8 @@ public class StandaloneGrpcServerTest {
       String id =
           f.create(
               "with-text",
-              "{mappings:{dynamic:{typeSet:'v'}},typeSets:[{name:'v',types:[{type:'string',store:true},{type:'vector',similarity:'euclidean'}]}]}");
+              "{mappings:{dynamic:{typeSet:'v'}},typeSets:[{name:'v',types:["
+                  + "{type:'string',store:true},{type:'vector',similarity:'euclidean'}]}]}");
       f.upsert(
           id,
           "{_id:1,v:"
@@ -3546,7 +3557,8 @@ public class StandaloneGrpcServerTest {
       String id =
           f.create(
               "alias",
-              "{mappings:{dynamic:false,fields:{a:{type:'document',dynamic:true},'a.b':{type:'token'}}}}");
+              "{mappings:{dynamic:false,fields:{a:{type:'document',dynamic:true},"
+                  + "'a.b':{type:'token'}}}}");
       String document = "{_id:1,a:{b:'snow'},'a.b':'other'}";
       f.upsert(id, document);
       var exported =
@@ -3563,7 +3575,8 @@ public class StandaloneGrpcServerTest {
     Similarity.load();
     try (var f = new Fixture(data())) {
       String definition =
-          "{mappings:{dynamic:{typeSet:'v'}},typeSets:[{name:'v',types:[{type:'vector',similarity:'euclidean'}]}]}";
+          "{mappings:{dynamic:{typeSet:'v'}},"
+              + "typeSets:[{name:'v',types:[{type:'vector',similarity:'euclidean'}]}]}";
       String full = f.create("full", definition);
       String sparse = f.create("sparse", definition);
       f.upsert(full, "{_id:1,v:" + bsonFloatVector(1, 0) + "}");
@@ -3673,9 +3686,12 @@ public class StandaloneGrpcServerTest {
           f,
           "analyzer",
           """
-          {mappings:{dynamic:{typeSet:'root'},fields:{a:{type:'document',dynamic:{typeSet:'nested'}}}},
-           typeSets:[{name:'root',types:[{type:'string',analyzer:'lucene.keyword'},{type:'vector',similarity:'euclidean'}]},
-                     {name:'nested',types:[{type:'string',analyzer:'lucene.standard',searchAnalyzer:'lucene.whitespace'}]}]}
+          {mappings:{dynamic:{typeSet:'root'},
+                     fields:{a:{type:'document',dynamic:{typeSet:'nested'}}}},
+           typeSets:[{name:'root',types:[{type:'string',analyzer:'lucene.keyword'},
+                                         {type:'vector',similarity:'euclidean'}]},
+                     {name:'nested',types:[{type:'string',analyzer:'lucene.standard',
+                                          searchAnalyzer:'lucene.whitespace'}]}]}
           """,
           List.of("{_id:1,'a.b':'Snow Day'}", "{_id:2,a:{b:'Snow Day'}}"),
           Map.of("{text:{path:'a.b',query:'snow'}}", 2, "{text:{path:'a.b',query:'Snow Day'}}", 0));
@@ -3690,25 +3706,33 @@ public class StandaloneGrpcServerTest {
     var queries =
         List.of(
             "{embeddedDocument:{path:'a.b',operator:{autocomplete:{path:'a.b.left',query:'sno'}}}}",
-            "{embeddedDocument:{path:'a.b',operator:{autocomplete:{path:'a.b.right',query:'rai'}}}}");
+            "{embeddedDocument:{path:'a.b',operator:{autocomplete:"
+                + "{path:'a.b.right',query:'rai'}}}}");
     try (var f = new Fixture(dir)) {
       original =
           f.create(
               "embedded-autocomplete",
               """
-              {mappings:{dynamic:false,fields:{'a.b':{type:'embeddedDocuments',dynamic:{typeSet:'c'}},
+              {mappings:{dynamic:false,fields:{
+                 'a.b':{type:'embeddedDocuments',dynamic:{typeSet:'c'}},
                a:{type:'document',fields:{b:{type:'embeddedDocuments',dynamic:{typeSet:'c'}}}}}},
                typeSets:[{name:'c',types:[{type:'autocomplete',minGrams:2,maxGrams:8}]}]}
               """);
       var docs = List.of("{_id:1,'a.b':[{left:'snow'}]}", "{_id:2,a:{b:[{right:'rain'}]}}");
-      for (String doc : docs) f.upsert(original, doc);
+      for (String doc : docs) {
+        f.upsert(original, doc);
+      }
       replay = f.create("replayed", exportMappings(f, original).getDefinitionJson());
-      for (String doc : docs) f.upsert(replay, doc);
+      for (String doc : docs) {
+        f.upsert(replay, doc);
+      }
     }
     try (var f = new Fixture(dir)) {
       f.ready(original, 1);
       f.ready(replay, 1);
-      for (String query : queries) assertSameSingleHit(f, replay, original, query);
+      for (String query : queries) {
+        assertSameSingleHit(f, replay, original, query);
+      }
     }
   }
 

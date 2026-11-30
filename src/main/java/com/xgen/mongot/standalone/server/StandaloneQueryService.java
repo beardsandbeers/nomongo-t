@@ -36,6 +36,7 @@ import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.bson.BsonDocument;
 import org.jetbrains.annotations.Nullable;
 
@@ -55,7 +56,7 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
 
   /** A stable callback for producers that retain it across RPCs, including counting workers. */
   private static final class CursorCancellation {
-    private volatile @Nullable Status termination;
+    private final AtomicReference<Status> termination = new AtomicReference<>();
     private volatile Context context = Context.current();
 
     private void activate(Context context) {
@@ -64,7 +65,7 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
     }
 
     private void check() {
-      Status reason = this.termination;
+      Status reason = this.termination.get();
       if (reason != null) {
         throw reason.asRuntimeException();
       }
@@ -276,9 +277,10 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
           // The same monitor keeps retirement from closing the plan during registration.
           cursorLease = lease;
           long registeredId = cursorId;
-          readLease.onInvalidated(() -> discardCursor(registeredId));
+          Runnable retired = () -> cancelAndRelease(registeredId, lease, GENERATION_RETIRED);
+          readLease.onInvalidated(retired);
           if (joinPlan != null) {
-            joinPlan.onInvalidated(() -> discardCursor(registeredId));
+            joinPlan.onInvalidated(retired);
           }
           if (readLease.retired()) {
             throw Status.UNAVAILABLE
@@ -377,16 +379,9 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
     }
   }
 
-  void discardCursor(long id) {
-    var lease = this.leases.get(id);
-    if (lease != null) {
-      cancelAndRelease(id, lease, CURSOR_CANCELLED);
-    }
-  }
-
   @Override
   public void killCursor(KillCursorRequest request, StreamObserver<KillCursorResponse> observer) {
-    this.dispatcher.unary(
+    this.dispatcher.killCursor(
         request.getSerializedSize(),
         observer,
         () -> {
@@ -449,7 +444,7 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
 
   private void cancelAndRelease(long id, Lease lease, Status reason) {
     // Signal work that holds the lease before waiting to release its reader and spill files.
-    lease.cancellation.termination = reason;
+    lease.cancellation.termination.compareAndSet(null, reason);
     release(id, lease);
   }
 

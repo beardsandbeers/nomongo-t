@@ -93,7 +93,10 @@ public final class StandaloneGrpcServer implements AutoCloseable {
               .directExecutor()
               .addStreamTracerFactory(this.deadlineTracer)
               .maxInboundMessageSize(runtime.config().documentLimits().maxBatchBytes() + 65536)
-              .maxConcurrentCallsPerConnection(runtime.config().maxInFlightRequests() + 16);
+              .maxConcurrentCallsPerConnection(
+                  runtime.config().maxInFlightRequests()
+                      + StandaloneAuthInterceptor.TRANSPORT_HEADROOM
+                      + RpcDispatcher.CURSOR_KILL_SLOTS);
       registered.forEach(builder::addService);
       if (runtime.config().tls().isPresent()) {
         var tls = runtime.config().tls().get();

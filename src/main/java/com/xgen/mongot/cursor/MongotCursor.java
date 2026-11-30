@@ -30,7 +30,14 @@ class MongotCursor {
   private final BatchProducer batchProducer;
   private final String namespace;
   private final BatchSizeStrategy batchSizeStrategy;
-  private volatile Instant lastOperationTime;
+  private final Object activityLock = new Object();
+
+  @GuardedBy("activityLock")
+  private Instant idleSince;
+
+  @GuardedBy("activityLock")
+  private boolean fetchingBatch;
+
   private final Optional<ExplainQueryState> explainQueryState;
 
   @GuardedBy("this")
@@ -52,7 +59,7 @@ class MongotCursor {
     this.batchProducer = batchProducer;
     this.namespace = namespace;
     this.batchSizeStrategy = batchSizeStrategy;
-    this.lastOperationTime = Instant.now();
+    this.idleSince = Instant.now();
     // Initialize with explain state if explain query
     this.explainQueryState = Explain.getExplainQueryState();
     this.closed = false;
@@ -72,6 +79,12 @@ class MongotCursor {
       Bytes resultsSizeLimit, BatchCursorOptions queryCursorOptions)
       throws MongotCursorClosedException, IOException {
 
+    synchronized (this.activityLock) {
+      if (this.closeRequested) {
+        throw new MongotCursorClosedException(this.id);
+      }
+      this.fetchingBatch = true;
+    }
     Runnable upstream = QueryCancellation.capture();
     try (var cancellation =
             QueryCancellation.openScope(
@@ -87,7 +100,6 @@ class MongotCursor {
         throw new MongotCursorClosedException(this.id);
       }
 
-      this.lastOperationTime = Instant.now();
       this.count++;
       this.batchSizeStrategy.adjust(queryCursorOptions);
       BsonArray nextBatch =
@@ -102,6 +114,11 @@ class MongotCursor {
         throw new MongotCursorClosedException(this.id);
       }
       throw e;
+    } finally {
+      synchronized (this.activityLock) {
+        this.idleSince = Instant.now();
+        this.fetchingBatch = false;
+      }
     }
   }
 
@@ -149,8 +166,14 @@ class MongotCursor {
     return this.traceFlags;
   }
 
-  Instant getLastActive() {
-    return this.lastOperationTime;
+  boolean requestCloseIfIdle(Instant cutoff) {
+    synchronized (this.activityLock) {
+      if (this.fetchingBatch || !this.idleSince.isBefore(cutoff)) {
+        return false;
+      }
+      requestClose();
+      return true;
+    }
   }
 
   synchronized Optional<ExplainQueryState> getExplainQueryState()
@@ -174,8 +197,12 @@ class MongotCursor {
     }
   }
 
-  void close() throws IOException {
+  void requestClose() {
     this.closeRequested = true;
+  }
+
+  void close() throws IOException {
+    requestClose();
     synchronized (this) { // https://github.com/mockito/mockito/issues/2970
       if (!this.closed) {
         this.batchProducer.close();

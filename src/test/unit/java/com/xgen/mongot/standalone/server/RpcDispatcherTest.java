@@ -10,6 +10,7 @@ import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -99,13 +100,57 @@ public class RpcDispatcherTest {
     }
   }
 
+  @Test
+  public void killCursor_fullKillByteBudget_preservesQueryAdmission() throws Exception {
+    assertBoundedKillAdmission(64L << 10, 1);
+  }
+
+  @Test
+  public void killCursor_fullKillRequestBudget_preservesQueryAdmission() throws Exception {
+    assertBoundedKillAdmission(1, 8);
+  }
+
+  private static void assertBoundedKillAdmission(long size, int count) throws Exception {
+    var base = StandaloneConfig.development(Path.of("unused"), 0);
+    var release = new CompletableFuture<String>();
+    var accepted = new ArrayList<Response<String>>();
+    try (var dispatcher = new RpcDispatcher(base, StandaloneMetrics.disabled())) {
+      try {
+        for (int i = 0; i < count; i++) {
+          var response = new Response<String>();
+          dispatcher.killCursor(size, response, release::join);
+          accepted.add(response);
+        }
+        var excess = new Response<String>();
+        dispatcher.killCursor(1, excess, () -> "over quota");
+        var error =
+            assertThrows(ExecutionException.class, () -> excess.result.get(5, TimeUnit.SECONDS));
+        assertThat(Status.fromThrowable(error.getCause()).getCode())
+            .isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+
+        var query = new Response<String>();
+        dispatcher.unary(base.maxInFlightBytes(), query, () -> "page");
+        assertThat(query.result.get(5, TimeUnit.SECONDS)).isEqualTo("page");
+      } finally {
+        release.complete("closed");
+      }
+      for (var response : accepted) {
+        assertThat(response.result.get(5, TimeUnit.SECONDS)).isEqualTo("closed");
+      }
+      awaitAdmissionRelease(dispatcher);
+      var next = new Response<String>();
+      dispatcher.killCursor(size, next, () -> "reused");
+      assertThat(next.result.get(5, TimeUnit.SECONDS)).isEqualTo("reused");
+    }
+  }
+
   // A response observer completes before the dispatcher's finally block releases admission.
   static void awaitAdmissionRelease(RpcDispatcher dispatcher) throws Exception {
-    var permitsField = RpcDispatcher.class.getDeclaredField("requests");
-    permitsField.setAccessible(true);
-    var permits = (java.util.concurrent.Semaphore) permitsField.get(dispatcher);
-    assertThat(permits.tryAcquire(5, TimeUnit.SECONDS)).isTrue();
-    permits.release();
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    while (dispatcher.inFlightRequests() != 0 && System.nanoTime() < deadline) {
+      Thread.sleep(1);
+    }
+    assertThat(dispatcher.inFlightRequests()).isEqualTo(0);
   }
 
   private static final class Response<T> implements StreamObserver<T> {

@@ -40,10 +40,9 @@ import org.slf4j.LoggerFactory;
  * Manages the cursors of one index.
  *
  * <p>It is possible for multiple threads to be creating and killing cursors concurrently. However,
- * the IndexCursorManagerImpl::killAll method is exclusive with all other operations to ensure that
- * no cursors are left. It is beyond the responsibility of this class to prevent cursors from being
- * created right after the call to killAll(), this requires the index to be unavailable prior to
- * calling killAll.
+ * killAll excludes new registrations and signals running batches before waiting for them to close.
+ * It is beyond the responsibility of this class to prevent cursors from being created right after
+ * the call to killAll(), this requires the index to be unavailable prior to calling killAll.
  */
 @SuppressWarnings("GuardedBy") // Uses LockGuard instead
 class IndexCursorManagerImpl implements IndexCursorManager {
@@ -150,39 +149,27 @@ class IndexCursorManagerImpl implements IndexCursorManager {
   public MongotCursorResultInfo getNextBatch(
       long cursorId, Bytes resultsSizeLimit, BatchCursorOptions queryCursorOptions)
       throws MongotCursorNotFoundException, IOException {
+    var registered = getRegisteredCursor(cursorId);
+    // Keep the registry lock out of the page. killAll can signal this cursor while the
+    // producer owns its monitor, and close() waits for the producer before releasing readers.
+    MongotCursorResultInfo batch;
+    try {
+      batch = registered.cursor().getNextBatch(resultsSizeLimit, queryCursorOptions);
+    } catch (MongotCursorClosedException e) {
+      throw new MongotCursorNotFoundException(cursorId);
+    }
+    registered.stats().getMoreCount().increment();
+    registered.stats().docsReturned().add(batch.batch.asArray().size());
+    if (batch.exhausted) {
+      doKillCursor(registered.cursor());
+    }
+    return batch;
+  }
+
+  private CursorAndStats getRegisteredCursor(long cursorId) throws MongotCursorNotFoundException {
     try (var ignored = LockGuard.with(this.sharedLock)) {
-
-      MongotCursor cursor =
-          Optional.ofNullable(this.cursorAndStats.get(cursorId))
-              .map(CursorAndStats::cursor)
-              .orElseThrow(() -> new MongotCursorNotFoundException(cursorId));
-
-      // It's possible that after retrieving the cursor, but before getting the next batch,
-      // doKillCursor was called on the cursor. If this happens, cursor::getNextBatch will throw a
-      // MongotCursorClosedException. From the point of view of the cursor manager, this is
-      // equivalent to the cursor no longer existing, so catch it and rethrow it as a
-      // MongotCursorNotFoundException.
-      // Note that this relies on the fact that MongotCursor::getNextBatch and
-      // MongotCursor::close are both synchronized.
-      MongotCursorResultInfo batch;
-      try {
-        batch = cursor.getNextBatch(resultsSizeLimit, queryCursorOptions);
-        var cursorStats =
-            Optional.ofNullable(this.cursorAndStats.get(cursorId)).map(CursorAndStats::stats);
-        cursorStats.ifPresent(
-            stats -> {
-              stats.getMoreCount().increment();
-              stats.docsReturned().add(batch.batch.asArray().size());
-            });
-      } catch (MongotCursorClosedException e) {
-        throw new MongotCursorNotFoundException(cursorId);
-      }
-
-      if (batch.exhausted) {
-        doKillCursor(cursor);
-      }
-
-      return batch;
+      return Optional.ofNullable(this.cursorAndStats.get(cursorId))
+          .orElseThrow(() -> new MongotCursorNotFoundException(cursorId));
     }
   }
 
@@ -227,20 +214,13 @@ class IndexCursorManagerImpl implements IndexCursorManager {
   @Override
   public Collection<Long> killAll() {
     try (var ignored = LockGuard.with(this.exclusiveLock)) {
-      // Since we are holding the exclusive lock, this.cursorAndStats can not be modified by other
-      // threads
-      // A copy is required because this.cursorAndStats is modified.
-      ImmutableSet<Long> cursorIds = ImmutableSet.copyOf(this.cursorAndStats.keySet());
-      ImmutableSet<MongotCursor> cursors =
-          this.cursorAndStats.values().stream()
-              .map(CursorAndStats::cursor)
-              .collect(ImmutableSet.toImmutableSet());
-
-      for (var cursor : cursors) {
-        doKillCursor(cursor);
-      }
-
-      return cursorIds;
+      // Registration is excluded. A concurrently exhausted cursor can finish its own cleanup.
+      var cursors = List.copyOf(this.cursorAndStats.values());
+      cursors.forEach(entry -> entry.cursor().requestClose());
+      cursors.forEach(entry -> doKillCursor(entry.cursor()));
+      return cursors.stream()
+          .map(entry -> entry.cursor().getId())
+          .collect(ImmutableSet.toImmutableSet());
     }
   }
 
@@ -258,7 +238,7 @@ class IndexCursorManagerImpl implements IndexCursorManager {
       List<MongotCursor> idleCursors =
           this.cursorAndStats.values().stream()
               .map(CursorAndStats::cursor)
-              .filter(cursor -> cursor.getLastActive().isBefore(idleSince))
+              .filter(cursor -> cursor.requestCloseIfIdle(idleSince))
               .toList();
 
       if (!idleCursors.isEmpty()) {
@@ -352,16 +332,11 @@ class IndexCursorManagerImpl implements IndexCursorManager {
   @Override
   public Optional<ExplainQueryState> getExplainQueryState(long cursorId)
       throws MongotCursorNotFoundException {
-    try (var ignored = LockGuard.with(this.sharedLock)) {
-      MongotCursor cursor =
-          Optional.ofNullable(this.cursorAndStats.get(cursorId))
-              .map(CursorAndStats::cursor)
-              .orElseThrow(() -> new MongotCursorNotFoundException(cursorId));
-      try {
-        return cursor.getExplainQueryState();
-      } catch (MongotCursorClosedException e) {
-        throw new MongotCursorNotFoundException(cursorId);
-      }
+    var cursor = getRegisteredCursor(cursorId).cursor();
+    try {
+      return cursor.getExplainQueryState();
+    } catch (MongotCursorClosedException e) {
+      throw new MongotCursorNotFoundException(cursorId);
     }
   }
 }

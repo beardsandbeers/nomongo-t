@@ -105,6 +105,35 @@ public class SpillQueueTest {
   }
 
   @Test
+  public void offer_spillEnabledPilot_chargesMemoryBeforeAcceptingFirstEntry() throws Exception {
+    try (var memory = new DeepStreamMemory()) {
+      var queue =
+          new SpillQueue<>(
+              ORDER,
+              CODEC,
+              () -> {
+                throw new AssertionError("A single entry fits in RAM");
+              },
+              () -> {},
+              16,
+              memory);
+      try (var other = new DeepStreamMemory()) {
+        other.reserve(DeepStreamMemory.LIMIT);
+        var failure = assertThrows(UncheckedIOException.class, () -> queue.add(new Entry(1, 1)));
+        assertThat(failure.getCause())
+            .isInstanceOf(com.xgen.mongot.index.query.VectorStreamResourceLimitException.class);
+        assertThat(queue.size()).isEqualTo(0);
+        assertThat(memory.bytes()).isEqualTo(0);
+      }
+
+      queue.add(new Entry(2, 2));
+      queue.finishPilot();
+      assertThat(queue.remove()).isEqualTo(new Entry(2, 2));
+      assertThat(memory.bytes()).isGreaterThan(0);
+    }
+  }
+
+  @Test
   public void offer_memoryOnlyGrowth_reservesBeforeMutationAndReusesHighWaterMark()
       throws Exception {
     try (var memory = new DeepStreamMemory();
@@ -117,7 +146,7 @@ public class SpillQueueTest {
                 throw new AssertionError("Unexpected spill");
               },
               () -> {},
-              2,
+              SpillQueue.MEMORY_ONLY,
               memory);
       queue.finishPilot();
       for (int id = 0; id < 3; id++) {

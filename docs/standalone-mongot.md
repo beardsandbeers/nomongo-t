@@ -79,7 +79,8 @@ Admission is bounded in memory. Defaults allow 64 running or queued dispatched R
 256 MiB of aggregate serialized request payloads, using up to eight shared workers and a bounded
 worker queue. These are request accounting limits, not a total JVM memory limit: protobuf decoding,
 BSON conversion, Lucene buffers and responses also consume memory. Transport admission additionally
-limits concurrent calls to `maxInFlightRequests + 16` and caps each inbound message at
+allows `maxInFlightRequests + 16` ordinary calls and reserves eight additional calls for KillCursor.
+It caps each inbound message at
 `maxBatchBytes + 65536` bytes.
 
 The transport enforces the earlier of the client deadline and `maxRpcDurationMillis` for
@@ -96,7 +97,9 @@ Indexing runs synchronously on the RPC workers. Slow Lucene writes hold admissio
 they finish, so the limits eventually reject excess traffic instead of growing a persistent queue.
 Concurrent ingestion batches run outside the catalog monitor, including batches targeting the
 same index. Background commits run independently of writes, with per-generation commit coordination.
-The shared worker pool bounds concurrency, so slow requests can still delay other RPCs. Lucene
+KillCursor uses a dedicated worker with eight request slots and a total byte budget of 64 KiB
+or the configured in-flight byte limit, whichever is smaller. This lets a client stop its own
+cursor while queries occupy every regular worker or request slot. Lucene
 indexing, analysis, refresh and commit can still compete for CPU, memory and disk resources.
 There is no adaptive or per-index rate limiter. Document writes observe client and server deadlines
 between documents and before queued work starts; they do not interrupt a Lucene write, refresh, or

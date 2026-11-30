@@ -110,11 +110,12 @@ interface CandidateFilter {
       var clauses = new ArrayList<CandidateFilter>();
       var it = terms.getBytesRefIterator();
       for (BytesRef term; (term = it.next()) != null; ) {
-        clauses.add(
-            iterator(
-                searcher,
-                leaf,
-                new TermQuery(new Term(terms.getField(), BytesRef.deepCopyOf(term)))));
+        // The iterator reuses its BytesRef. Lucene's Term constructor takes an owned copy.
+        // Each leaf retains that copy and its weight until the cursor closes.
+        if (memory != null) {
+          memory.reserve(512L + term.length);
+        }
+        clauses.add(iterator(searcher, leaf, new TermQuery(new Term(terms.getField(), term))));
       }
       return (docs, matches) -> {
         boolean[] scratch = new boolean[docs.length];

@@ -474,9 +474,8 @@ public final class RankedVectorCursor implements Closeable {
       throw new IllegalArgumentException(
           "Deep vector stream startup or lookahead budget is too large");
     }
-    // Include the warm-up's completed list and staging, both hot queues, run metadata and buffers.
+    // Reserve fixed startup staging and the merged lookahead before dispatching leaf tasks.
     @Var long bytes = 256L * streamPlan.initialScoreBudget() + 128L * streamPlan.lookaheadHits();
-    @Var long hotEntries = 0;
     for (var ctx : this.reader.leaves()) {
       checkTime();
       var info = ctx.reader().getFieldInfos().fieldInfo(field);
@@ -489,13 +488,12 @@ public final class RankedVectorCursor implements Closeable {
               : ctx.reader().getFloatVectorValues(field);
       if (vectors != null && vectors.size() > 0) {
         int size = vectors.size();
-        hotEntries += Math.min(size, this.queueEntries);
         // Reserve the cursor bitmap as well as Lucene's transient pilot visited set and heaps.
         bytes += 16L * Math.ceilDiv(size, 64) + 16L * streamPlan.pilotWidth() + (160L << 10);
       }
     }
-    // A discovery can occupy both queues, but the explicit discovery limit is cursor-wide.
-    this.memory.reserve(bytes + 160L * Math.min(hotEntries, this.options.maxCachedNodes()));
+    // Each queue charges its own resident high-water mark as the walk reaches that leaf.
+    this.memory.reserve(bytes);
   }
 
   private DeepStreamScratch.Scope spillScope() throws IOException {
@@ -1048,24 +1046,26 @@ public final class RankedVectorCursor implements Closeable {
       int size = vectors.traversal().maxOrd();
       if (RankedVectorCursor.this.options.deep()) {
         this.seen = new FixedBitSet(size);
-        DeepStreamMemory ramGrowth =
-            RankedVectorCursor.this.spillEnabled ? null : RankedVectorCursor.this.memory;
+        int spillThreshold =
+            RankedVectorCursor.this.spillEnabled
+                ? RankedVectorCursor.this.queueEntries
+                : SpillQueue.MEMORY_ONLY;
         this.frontier =
             new SpillQueue<>(
                 NEXT,
                 NODE_CODEC,
                 RankedVectorCursor.this::spillScope,
                 RankedVectorCursor.this::checkTime,
-                RankedVectorCursor.this.queueEntries,
-                ramGrowth);
+                spillThreshold,
+                RankedVectorCursor.this.memory);
         this.ready =
             new SpillQueue<>(
                 BEST,
                 HIT_CODEC,
                 RankedVectorCursor.this::spillScope,
                 RankedVectorCursor.this::checkTime,
-                RankedVectorCursor.this.queueEntries,
-                ramGrowth);
+                spillThreshold,
+                RankedVectorCursor.this.memory);
       } else {
         this.seen = new SparseFixedBitSet(size);
         this.frontier = new PriorityQueue<>(NEXT);

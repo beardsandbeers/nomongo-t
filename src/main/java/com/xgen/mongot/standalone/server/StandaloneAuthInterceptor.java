@@ -4,6 +4,7 @@ import com.xgen.mongot.standalone.catalog.LocalIndexCatalog;
 import com.xgen.mongot.standalone.config.StandaloneConfig;
 import com.xgen.mongot.standalone.config.StandaloneConfig.Principal;
 import com.xgen.mongot.standalone.config.StandaloneConfig.Role;
+import com.xgen.mongot.standalone.grpc.QueryServiceGrpc;
 import com.xgen.mongot.standalone.metrics.StandaloneMetrics;
 import io.grpc.Context;
 import io.grpc.Contexts;
@@ -24,6 +25,8 @@ import java.util.concurrent.Semaphore;
 
 /** Authentication, role checks and transport-call admission. */
 final class StandaloneAuthInterceptor implements ServerInterceptor {
+  static final int TRANSPORT_HEADROOM = 16;
+
   private static final Context.Key<Principal> PRINCIPAL = Context.key("standalone-principal");
   private static final Context.Key<String> OPERATION = Context.key("standalone-operation");
   private static final Metadata.Key<String> AUTHORIZATION =
@@ -35,11 +38,12 @@ final class StandaloneAuthInterceptor implements ServerInterceptor {
       new Principal("local", new byte[0], Set.of(Role.values()), Set.of("*"));
   private final StandaloneConfig config;
   private final Semaphore transportCalls;
+  private final Semaphore killCalls = new Semaphore(RpcDispatcher.CURSOR_KILL_SLOTS);
   private final StandaloneMetrics metrics;
 
   StandaloneAuthInterceptor(StandaloneConfig config, StandaloneMetrics metrics) {
     this.config = config;
-    this.transportCalls = new Semaphore(config.maxInFlightRequests() + 16);
+    this.transportCalls = new Semaphore(config.maxInFlightRequests() + TRANSPORT_HEADROOM);
     this.metrics = metrics;
   }
 
@@ -96,7 +100,13 @@ final class StandaloneAuthInterceptor implements ServerInterceptor {
       call.close(e.getStatus(), new Metadata());
       return new ServerCall.Listener<>() {};
     }
-    if (!this.transportCalls.tryAcquire()) {
+    var permits =
+        call.getMethodDescriptor()
+                .getFullMethodName()
+                .equals(QueryServiceGrpc.getKillCursorMethod().getFullMethodName())
+            ? this.killCalls
+            : this.transportCalls;
+    if (!permits.tryAcquire()) {
       this.metrics.count("rpc.rejected", 1, "stage", "transport");
       call.close(
           Status.RESOURCE_EXHAUSTED.withDescription("Too many concurrent RPCs"), new Metadata());
@@ -110,7 +120,7 @@ final class StandaloneAuthInterceptor implements ServerInterceptor {
     Runnable release =
         () -> {
           if (released.compareAndSet(false, true)) {
-            this.transportCalls.release();
+            permits.release();
           }
         };
     var acknowledged =

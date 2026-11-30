@@ -18,6 +18,7 @@ import org.jetbrains.annotations.Nullable;
 
 /** Single-owner priority queue with sorted runs and binary merging of runs. */
 final class SpillQueue<E> extends AbstractQueue<E> {
+  static final int MEMORY_ONLY = Integer.MAX_VALUE;
   private static final int RECORD_BYTES = 8;
   private static final int READ_ENTRIES = 256;
 
@@ -50,7 +51,7 @@ final class SpillQueue<E> extends AbstractQueue<E> {
   private final ScratchSupplier scratch;
   private final WorkCheck workCheck;
   private final int capacity;
-  private final @Nullable DeepStreamMemory ramGrowth;
+  private final @Nullable DeepStreamMemory memory;
   private int paidCapacity;
   private int spilled;
   private long spillRecords;
@@ -71,9 +72,8 @@ final class SpillQueue<E> extends AbstractQueue<E> {
       ScratchSupplier scratch,
       WorkCheck workCheck,
       int capacity,
-      @Nullable DeepStreamMemory ramGrowth) {
-    this.ramGrowth = ramGrowth;
-    this.paidCapacity = capacity;
+      @Nullable DeepStreamMemory memory) {
+    this.memory = memory;
     this.order = order;
     this.codec = codec;
     this.scratch = scratch;
@@ -87,11 +87,7 @@ final class SpillQueue<E> extends AbstractQueue<E> {
     this.pilot = false;
     try {
       if (this.resident.size() > this.capacity) {
-        if (this.ramGrowth == null) {
-          spill();
-        } else {
-          reserveGrowth(this.resident.size());
-        }
+        spill();
       }
     } catch (IOException e) {
       throw new UncheckedIOException(e);
@@ -99,9 +95,9 @@ final class SpillQueue<E> extends AbstractQueue<E> {
   }
 
   private void reserveGrowth(int size) throws IOException {
-    if (this.ramGrowth != null && size > this.paidCapacity) {
+    if (this.memory != null && size > this.paidCapacity) {
       int additional = Math.max(64, size - this.paidCapacity);
-      this.ramGrowth.reserve(80L * additional);
+      this.memory.reserve(80L * additional);
       this.paidCapacity = Math.addExact(this.paidCapacity, additional);
     }
   }
@@ -109,11 +105,9 @@ final class SpillQueue<E> extends AbstractQueue<E> {
   @Override
   public boolean offer(E value) {
     try {
-      if (!this.pilot && this.ramGrowth != null) {
-        reserveGrowth(this.resident.size() + 1);
-      }
+      reserveGrowth(this.resident.size() + 1);
       this.resident.add(value);
-      if (!this.pilot && this.ramGrowth == null && this.resident.size() > this.capacity) {
+      if (!this.pilot && this.resident.size() > this.capacity) {
         spill();
       }
       advanceMerges();
