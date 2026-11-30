@@ -365,7 +365,9 @@ public final class RankedVectorCursor implements Closeable {
     }
     try {
       this.deepMemory =
-          this.options.deep() ? reserveDeepMemory(Objects.requireNonNull(this.plan), field) : 0;
+          this.options.deep()
+              ? reserveDeepMemory(Objects.requireNonNull(this.plan), field, encoding)
+              : 0;
     } catch (IOException | RuntimeException | Error e) {
       if (this.use != Use.PAGED_STAGE) {
         this.reader.decRef();
@@ -377,43 +379,55 @@ public final class RankedVectorCursor implements Closeable {
       var membershipSearcher = new IndexSearcher(this.reader);
       membershipSearcher.setQueryCache(null);
       membershipSearcher.setTimeout(
-          () -> this.closeRequested || (this.timeout != null && this.timeout.shouldExit()));
+          () -> {
+            if (this.options.deep()) {
+              QueryCancellation.check();
+            }
+            return this.closeRequested || (this.timeout != null && this.timeout.shouldExit());
+          });
+      var startupCancellation = this.options.deep() ? QueryCancellation.capture() : null;
       var tasks = new ArrayList<Callable<Leaf>>();
       for (var ctx : this.reader.leaves()) {
         tasks.add(
             () -> {
-              checkTime();
-              var original =
-                  StreamingVectors.open(ctx, field, target, encoding, use != Use.FINITE_STAGE);
-              if (original == null) {
-                return null;
-              }
-              var vectors = vectorView.apply(original);
-              var state =
-                  new Leaf(ctx, vectors, CandidateFilter.compile(membershipSearcher, ctx, filter));
-              if (state.filter == CandidateFilter.NONE) {
+              try (var scope =
+                  startupCancellation == null
+                      ? null
+                      : QueryCancellation.openScope(startupCancellation)) {
+                checkTime();
+                var original =
+                    StreamingVectors.open(ctx, field, target, encoding, use != Use.FINITE_STAGE);
+                if (original == null) {
+                  return null;
+                }
+                var vectors = vectorView.apply(original);
+                var state =
+                    new Leaf(
+                        ctx, vectors, CandidateFilter.compile(membershipSearcher, ctx, filter));
+                if (state.filter == CandidateFilter.NONE) {
+                  return state;
+                }
+                var small = CandidateFilter.smallLead(ctx, filter, smallSetLimit);
+                if (this.plan != null && (small != null || vectors.graph().size() == 0)) {
+                  state.scanVectors = vectors.values().iterator();
+                  state.scan =
+                      small != null
+                          ? small
+                          : this.options.deep()
+                              ? state.scanVectors
+                              : DocIdSetIterator.all(ctx.reader().maxDoc());
+                  state.scanLeaf = true;
+                  state.scan(this.plan.pilotVisits(), Integer.MAX_VALUE, state.ready);
+                } else if (small != null) {
+                  state.scoreSmallSet(small);
+                } else if (this.plan != null && this.plan.pilotVisits() == 0) {
+                  state.needsEntry = true;
+                } else {
+                  state.warm();
+                }
+                state.pilotScored = state.scored;
                 return state;
               }
-              var small = CandidateFilter.smallLead(ctx, filter, smallSetLimit);
-              if (this.plan != null && (small != null || vectors.graph().size() == 0)) {
-                state.scanVectors = vectors.values().iterator();
-                state.scan =
-                    small != null
-                        ? small
-                        : this.options.deep()
-                            ? state.scanVectors
-                            : DocIdSetIterator.all(ctx.reader().maxDoc());
-                state.scanLeaf = true;
-                state.scan(this.plan.pilotVisits(), Integer.MAX_VALUE, state.ready);
-              } else if (small != null) {
-                state.scoreSmallSet(small);
-              } else if (this.plan != null && this.plan.pilotVisits() == 0) {
-                state.needsEntry = true;
-              } else {
-                state.warm();
-              }
-              state.pilotScored = state.scored;
-              return state;
             });
       }
       for (Leaf leaf : searcher.getTaskExecutor().invokeAll(tasks)) {
@@ -448,19 +462,33 @@ public final class RankedVectorCursor implements Closeable {
     }
   }
 
-  private long reserveDeepMemory(StreamPlan streamPlan, String field) throws IOException {
-    if (streamPlan.initialScoreBudget() > 65_536 || streamPlan.lookaheadHits() > 10_240) {
+  private long reserveDeepMemory(StreamPlan streamPlan, String field, VectorEncoding encoding)
+      throws IOException {
+    if (streamPlan.initialScoreBudget() > StreamPlan.MAX_DEEP_STARTUP
+        || streamPlan.lookaheadHits() > 10_240) {
       throw new IllegalArgumentException(
           "Deep vector stream startup or lookahead budget is too large");
     }
     // Include the warm-up's completed list and staging, both hot queues, run metadata and buffers.
     @Var long bytes = 256L * streamPlan.initialScoreBudget() + 128L * streamPlan.lookaheadHits();
     for (var ctx : this.reader.leaves()) {
+      checkTime();
       var info = ctx.reader().getFieldInfos().fieldInfo(field);
-      if (info != null && info.hasVectorValues()) {
-        int docs = ctx.reader().maxDoc();
+      if (info == null || !info.hasVectorValues() || info.getVectorEncoding() != encoding) {
+        continue;
+      }
+      var vectors =
+          encoding == VectorEncoding.BYTE
+              ? ctx.reader().getByteVectorValues(field)
+              : ctx.reader().getFloatVectorValues(field);
+      if (vectors != null && vectors.size() > 0) {
+        int size = vectors.size();
+        // Reserve the cursor bitmap as well as Lucene's transient pilot visited set and heaps.
         bytes +=
-            8L * Math.ceilDiv(docs, 64) + 160L * Math.min(docs, this.queueEntries) + (160L << 10);
+            16L * Math.ceilDiv(size, 64)
+                + 16L * streamPlan.pilotWidth()
+                + 160L * Math.min(size, this.queueEntries)
+                + (160L << 10);
       }
     }
     long reservation = bytes;

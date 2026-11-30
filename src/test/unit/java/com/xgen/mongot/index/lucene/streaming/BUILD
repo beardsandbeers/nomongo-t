@@ -14,6 +14,7 @@ mongot_java_unit_test_suite(
         "//src/main/java/com/xgen/mongot/index/lucene/vector",
         "//src/main/java/com/xgen/mongot/index/query",
         "//src/main/java/com/xgen/mongot/index/query/operators",
+        "//src/main/java/com/xgen/mongot/util",
         "//src/main/java/com/xgen/mongot/util/bson/parser",
         "@maven//:org_apache_lucene_lucene_core",
         "@maven//:org_mongodb_bson",

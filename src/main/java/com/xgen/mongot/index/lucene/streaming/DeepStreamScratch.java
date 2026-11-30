@@ -154,13 +154,22 @@ public final class DeepStreamScratch implements Closeable {
   }
 
   private void verifyRootSignature() throws IOException {
-    var found = ByteBuffer.allocate(SIGNATURE.length);
+    long length = this.channel.size();
+    if (length > SIGNATURE.length) {
+      throw new IOException("Unrecognized vector stream scratch owner: " + this.root);
+    }
+    var found = ByteBuffer.allocate((int) length);
     this.channel.position(0);
-    if (this.channel.size() == SIGNATURE.length) {
-      while (found.hasRemaining() && this.channel.read(found) > 0) {}
-      if (Arrays.equals(found.array(), SIGNATURE)) {
-        return;
+    while (found.hasRemaining()) {
+      if (this.channel.read(found) <= 0) {
+        throw new IOException("Could not read vector stream scratch owner: " + this.root);
       }
+    }
+    if (!Arrays.equals(found.array(), 0, found.capacity(), SIGNATURE, 0, found.capacity())) {
+      throw new IOException("Unrecognized vector stream scratch owner: " + this.root);
+    }
+    if (length == SIGNATURE.length) {
+      return;
     }
     // The signature must be durable before the first cursor directory can be created.
     // Recover an interrupted initialization only if the directory still has no other files.
@@ -170,9 +179,7 @@ public final class DeepStreamScratch implements Closeable {
         throw new IOException("Unrecognized vector stream scratch root: " + this.root);
       }
     }
-    this.channel.truncate(0);
-    this.channel.position(0);
-    var signature = ByteBuffer.wrap(SIGNATURE);
+    var signature = ByteBuffer.wrap(SIGNATURE, (int) length, SIGNATURE.length - (int) length);
     while (signature.hasRemaining()) {
       this.channel.write(signature);
     }

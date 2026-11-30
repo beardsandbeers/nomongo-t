@@ -11,9 +11,11 @@ import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.index.lucene.query.custom.MongotKnnFloatQuery;
 import com.xgen.mongot.index.query.DeadlineExceededException;
 import com.xgen.mongot.index.query.VectorSearchQuery;
+import com.xgen.mongot.index.query.VectorStreamResourceLimitException;
 import com.xgen.mongot.index.query.operators.ApproximateVectorSearchCriteria;
 import com.xgen.mongot.index.query.operators.StreamingOptions;
 import com.xgen.mongot.index.query.operators.VectorSearchOperator;
+import com.xgen.mongot.util.QueryCancellation;
 import com.xgen.mongot.util.bson.parser.BsonDocumentParser;
 import com.xgen.mongot.util.bson.parser.BsonParseException;
 import java.io.IOException;
@@ -23,6 +25,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -54,6 +58,7 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexOrDocValuesQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.KnnFloatVectorQuery;
+import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.store.ByteBuffersDirectory;
@@ -238,6 +243,94 @@ public class RankedVectorCursorTest {
   }
 
   @Test
+  public void open_deepWithManyLeaves_boundsDerivedStartupAndDrainsEveryLeaf() throws Exception {
+    var config = deepOptions("{deep:true}");
+    var readers = new IndexReader[8];
+    Arrays.fill(readers, this.reader);
+    var expectedPerReader = exhaustive(MatchAllDocsQuery.INSTANCE);
+    try (var reader = new MultiReader(readers, false);
+        var cursor =
+            RankedVectorCursor.open(
+                new IndexSearcher(reader),
+                "v",
+                TARGET,
+                null,
+                config,
+                RankedVectorCursor.Use.CURSOR,
+                10_000)) {
+      var expected = new ArrayList<RankedVectorCursor.Hit>();
+      for (int i = 0; i < readers.length; i++) {
+        int base = i * this.reader.maxDoc();
+        expectedPerReader.forEach(
+            h -> expected.add(new RankedVectorCursor.Hit(base + h.doc(), h.score())));
+      }
+
+      assertThat(cursor.explanation(false, false).getInt32("initialScoreBudget").getValue())
+          .isEqualTo(65_536);
+      assertThat(drain(cursor, 127, 256)).containsExactlyElementsIn(expected);
+    }
+  }
+
+  @Test
+  public void open_cancelledOnPilotWorker_releasesReader() throws Exception {
+    var config = deepOptions("{deep:true}");
+    var caller = Thread.currentThread();
+    int refs = this.reader.getRefCount();
+    try (var worker = Executors.newSingleThreadExecutor();
+        var cancellation =
+            QueryCancellation.openScope(
+                () -> {
+                  if (Thread.currentThread() != caller) {
+                    throw new CancellationException("pilot cancelled");
+                  }
+                })) {
+      // Run the submitted leaf tasks on the worker before Lucene can claim them on the caller.
+      var searcher =
+          new IndexSearcher(this.reader, task -> CompletableFuture.runAsync(task, worker).join());
+
+      assertThrows(
+          CancellationException.class,
+          () -> {
+            try (var cursor = RankedVectorCursor.open(searcher, "v", TARGET, null, config)) {
+              cursor.poll(1, 1);
+            }
+          });
+    }
+    assertThat(this.reader.getRefCount()).isEqualTo(refs);
+  }
+
+  @Test
+  public void open_sparseGraphlessLeaf_reservesForVectorsAndSkipsMissingDocuments()
+      throws Exception {
+    var config = deepOptions("{deep:true,initialScoreBudget:1,lookaheadHits:1}");
+    try (var dir = new ByteBuffersDirectory()) {
+      try (var writer =
+          new IndexWriter(
+              dir, new IndexWriterConfig().setCodec(codecWithGraphThreshold(Integer.MAX_VALUE)))) {
+        writer.addDocument(new Document());
+        var vector = new Document();
+        vector.add(new KnnFloatVectorField("v", TARGET));
+        writer.addDocument(vector);
+        for (int i = 0; i < 10_000; i++) {
+          writer.addDocument(new Document());
+        }
+        writer.addDocument(vector);
+        writer.forceMerge(1);
+      }
+      try (var reader = DirectoryReader.open(dir);
+          var cursor =
+              RankedVectorCursor.open(new IndexSearcher(reader), "v", TARGET, null, config)) {
+        assertThat(drain(cursor, 1, 1))
+            .containsExactly(
+                new RankedVectorCursor.Hit(1, 1f), new RankedVectorCursor.Hit(10002, 1f));
+        var stats = cursor.explanation(true, false);
+        assertThat(stats.getInt64("reservedMemoryBytes").getValue()).isLessThan(1L << 20);
+        assertThat(stats.getInt32("totalDistinctScored").getValue()).isEqualTo(2);
+      }
+    }
+  }
+
+  @Test
   public void poll_spilledCursor_matchesMemoryOrderAndReleasesRuns() throws Exception {
     var config = deepOptions("{deep:true,initialScoreBudget:120,lookaheadHits:3,refillEvery:3}");
     var root = this.temp.getRoot().toPath().resolve("scratch");
@@ -249,7 +342,22 @@ public class RankedVectorCursorTest {
       var expected = drain(reference, 3, 7);
       System.setProperty(capacityKey, "16");
 
-      try (var spilled = RankedVectorCursor.open(this.searcher, "v", TARGET, null, config)) {
+      try (var spilled = RankedVectorCursor.open(this.searcher, "v", TARGET, null, config);
+          var abandoned = RankedVectorCursor.open(this.searcher, "v", TARGET, null, config)) {
+        assertThat(abandoned.poll(1, 8).hits()).hasSize(1);
+        try (var dirs = Files.list(root)) {
+          assertThat(dirs.filter(Files::isDirectory).count()).isEqualTo(2);
+        }
+        try (var scope =
+            QueryCancellation.openScope(
+                () -> {
+                  throw new CancellationException();
+                })) {
+          assertThrows(CancellationException.class, () -> abandoned.poll(1, 8));
+        }
+        try (var dirs = Files.list(root)) {
+          assertThat(dirs.filter(Files::isDirectory).count()).isEqualTo(1);
+        }
         assertThat(drain(spilled, 3, 7)).containsExactlyElementsIn(expected).inOrder();
         assertThat(spilled.explanation(true, false).getInt64("peakScratchBytes").getValue())
             .isGreaterThan(4096L);
@@ -262,6 +370,35 @@ public class RankedVectorCursorTest {
       restoreProperty(pathKey, previousPath);
       restoreProperty(capacityKey, previousCapacity);
     }
+  }
+
+  @Test
+  public void open_processMemoryQuota_reusesReservationAfterEarlyClose() throws Exception {
+    var config = deepOptions("{deep:true,initialScoreBudget:65536}");
+    int refs = this.reader.getRefCount();
+    var live = new ArrayList<RankedVectorCursor>();
+    try {
+      // Each cursor reserves over 16 MiB against a 256 MiB process budget.
+      var failure =
+          assertThrows(
+              VectorStreamResourceLimitException.class,
+              () -> {
+                for (int i = 0; i < 16; i++) {
+                  live.add(RankedVectorCursor.open(this.searcher, "v", TARGET, null, config));
+                }
+              });
+      assertThat(failure).hasMessageThat().contains("memory quota");
+      assertThat(live).isNotEmpty();
+      assertThat(this.reader.getRefCount()).isEqualTo(refs + live.size());
+      live.removeFirst().close();
+      try (var replacement = RankedVectorCursor.open(this.searcher, "v", TARGET, null, config)) {
+        assertThat(drain(replacement, 8, 16))
+            .containsExactlyElementsIn(exhaustive(MatchAllDocsQuery.INSTANCE));
+      }
+    } finally {
+      org.apache.lucene.util.IOUtils.close(live);
+    }
+    assertThat(this.reader.getRefCount()).isEqualTo(refs);
   }
 
   private static void restoreProperty(String key, String value) {

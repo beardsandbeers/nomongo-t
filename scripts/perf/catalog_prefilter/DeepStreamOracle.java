@@ -3,7 +3,10 @@ import com.xgen.mongot.index.query.VectorSearchQuery;
 import com.xgen.mongot.index.query.operators.ApproximateVectorSearchCriteria;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.BitSet;
+import java.util.concurrent.Callable;
+import java.util.concurrent.Executors;
 import org.apache.lucene.document.LongPoint;
 import org.apache.lucene.document.NumericDocValuesField;
 import org.apache.lucene.index.DirectoryReader;
@@ -56,7 +59,14 @@ public class DeepStreamOracle {
     return new Truth(matches, scores);
   }
 
-  private static void validate(IndexSearcher searcher, byte[] query, Truth truth, Query filter)
+  private static void validate(
+      IndexSearcher searcher,
+      byte[] query,
+      Truth truth,
+      Query filter,
+      int pageSize,
+      int workUnits,
+      int index)
       throws Exception {
     var criteria =
         (ApproximateVectorSearchCriteria)
@@ -73,7 +83,7 @@ public class DeepStreamOracle {
       int pages = 0;
       long firstPage = 0;
       while (true) {
-        var page = cursor.poll(1024, 2048);
+        var page = cursor.poll(pageSize, workUnits);
         pages++;
         if (!page.hits().isEmpty() && firstPage == 0) {
           firstPage = System.nanoTime() - started;
@@ -100,16 +110,21 @@ public class DeepStreamOracle {
         }
         if (hits / 250000 > (hits - page.hits().size()) / 250000) {
           System.err.printf(
-              "hits=%d scored=%d elapsed=%.2fs%n",
-              hits, cursor.cachedNodes(), (System.nanoTime() - started) / 1e9);
+              "query=%d hits=%d scored=%d elapsed=%.2fs%n",
+              index, hits, cursor.cachedNodes(), (System.nanoTime() - started) / 1e9);
         }
       }
       if (hits != expected || !truth.matches().isEmpty() || cursor.cachedNodes() <= 250000) {
         throw new AssertionError("Incomplete deep drain: " + hits + " of " + expected);
       }
       System.out.printf(
-          "matches=%d scored=%d polls=%d firstPageMs=%.1f drainSeconds=%.2f%n",
-          hits, cursor.cachedNodes(), pages, firstPage / 1e6, (System.nanoTime() - started) / 1e9);
+          "query=%d matches=%d scored=%d polls=%d firstPageMs=%.1f drainSeconds=%.2f%n",
+          index,
+          hits,
+          cursor.cachedNodes(),
+          pages,
+          firstPage / 1e6,
+          (System.nanoTime() - started) / 1e9);
     }
   }
 
@@ -135,24 +150,47 @@ public class DeepStreamOracle {
                 LongPoint.newRangeQuery("price", LOW_PRICE, HIGH_PRICE),
                 NumericDocValuesField.newSlowRangeQuery("price", LOW_PRICE, HIGH_PRICE))
             : null;
-    byte[] query;
-    try (var input = Files.newInputStream(Path.of(args[2]))) {
-      query = input.readNBytes(QUERY_DIMENSIONS);
-      if (query.length != QUERY_DIMENSIONS) {
-        throw new IllegalArgumentException("Truncated catalog query vector");
-      }
+    int queryIndex = Integer.getInteger("oracle.queryIndex", 0);
+    int concurrent = Integer.getInteger("oracle.concurrentQueries", 1);
+    int pageSize = Integer.getInteger("oracle.pageSize", 1024);
+    int workUnits = Integer.getInteger("oracle.workUnits", 2048);
+    if (queryIndex < 0 || concurrent < 1 || pageSize < 1 || workUnits < 1) {
+      throw new IllegalArgumentException(
+          "Expected a nonnegative query index and positive concurrency and poll limits");
     }
+    System.err.printf(
+        "queryIndex=%d concurrentQueries=%d pageSize=%d workUnits=%d%n",
+        queryIndex, concurrent, pageSize, workUnits);
     try (var first = FSDirectory.open(Path.of(args[0]));
         var second = FSDirectory.open(Path.of(args[1]));
         var r0 = DirectoryReader.open(first);
         var r1 = DirectoryReader.open(second);
-        var all = new MultiReader(new DirectoryReader[] {r0, r1}, false)) {
-      long start = System.nanoTime();
-      var truth = exhaustive(all, query, filterPrice);
-      System.err.printf(
-          "oracle=%d elapsed=%.2fs%n",
-          truth.matches().cardinality(), (System.nanoTime() - start) / 1e9);
-      validate(new IndexSearcher(all), query, truth, filter);
+        var all = new MultiReader(new DirectoryReader[] {r0, r1}, false);
+        var input = Files.newInputStream(Path.of(args[2]));
+        var workers = Executors.newFixedThreadPool(concurrent)) {
+      var searcher = new IndexSearcher(all);
+      var drains = new ArrayList<Callable<Void>>();
+      input.skipNBytes((long) queryIndex * QUERY_DIMENSIONS);
+      for (int i = 0; i < concurrent; i++) {
+        int index = Math.addExact(queryIndex, i);
+        byte[] query = input.readNBytes(QUERY_DIMENSIONS);
+        if (query.length != QUERY_DIMENSIONS) {
+          throw new IllegalArgumentException("Truncated catalog query vector " + index);
+        }
+        long start = System.nanoTime();
+        var truth = exhaustive(all, query, filterPrice);
+        System.err.printf(
+            "query=%d oracle=%d elapsed=%.2fs%n",
+            index, truth.matches().cardinality(), (System.nanoTime() - start) / 1e9);
+        drains.add(
+            () -> {
+              validate(searcher, query, truth, filter, pageSize, workUnits, index);
+              return null;
+            });
+      }
+      for (var drain : workers.invokeAll(drains)) {
+        drain.get();
+      }
     }
   }
 }

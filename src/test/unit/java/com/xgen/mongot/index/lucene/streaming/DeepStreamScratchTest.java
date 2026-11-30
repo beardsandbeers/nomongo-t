@@ -44,6 +44,40 @@ public class DeepStreamScratchTest {
   }
 
   @Test
+  public void open_unrecognizedOwnerFile_preservesContentsEvenInEmptyRoot() throws Exception {
+    Path root = this.temp.getRoot().toPath();
+    Files.setPosixFilePermissions(
+        root, java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));
+    Path marker = Files.writeString(root.resolve("owner.lock"), "unrelated owner");
+
+    assertThrows(
+        IOException.class,
+        () -> {
+          try (var owner = new DeepStreamScratch(root, QUOTA, QUOTA)) {
+            assertThat(owner.reservedBytes()).isEqualTo(0);
+          }
+        });
+    assertThat(Files.readString(marker)).isEqualTo("unrelated owner");
+  }
+
+  @Test
+  public void open_partialOwnerSignature_finishesInitializationAndCanReopen() throws Exception {
+    Path root = this.temp.getRoot().toPath();
+    Files.setPosixFilePermissions(
+        root, java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));
+    Path marker = Files.writeString(root.resolve("owner.lock"), "mongot-vec");
+
+    try (var owner = new DeepStreamScratch(root, QUOTA, QUOTA);
+        var scope = owner.createScope()) {
+      scope.createRun(8);
+    }
+    try (var owner = new DeepStreamScratch(root, QUOTA, QUOTA)) {
+      assertThat(Files.readString(marker)).isEqualTo("mongot-vector-stream-1\n");
+      assertThat(owner.reservedBytes()).isEqualTo(0);
+    }
+  }
+
+  @Test
   public void open_killedWriter_removesPartialRunsBeforeAdmission() throws Exception {
     Path root = this.temp.getRoot().toPath().resolve("scratch");
     var writer =

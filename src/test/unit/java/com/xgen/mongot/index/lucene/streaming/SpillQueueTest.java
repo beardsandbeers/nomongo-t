@@ -9,6 +9,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.Comparator;
+import java.util.List;
 import java.util.PriorityQueue;
 import java.util.Random;
 import org.junit.Rule;
@@ -89,6 +90,46 @@ public class SpillQueueTest {
       }
 
       assertThat(storage.reservedBytes()).isEqualTo(0L);
+    }
+  }
+
+  @Test
+  public void offer_sharedQuotaFailsDuringMerge_otherCursorDrainsAndReusesCharge()
+      throws Exception {
+    Path root = this.temp.getRoot().toPath().resolve("scratch");
+    try (var storage = new DeepStreamScratch(root, 32_768, 32_768)) {
+      try (var first = storage.createScope()) {
+        var survivor = new SpillQueue<>(ORDER, CODEC, () -> first, () -> {}, 2);
+        survivor.finishPilot();
+        var prefix = List.of(new Entry(1, 1), new Entry(2, 2), new Entry(3, 3));
+        survivor.addAll(prefix);
+        long survivorCharge = storage.reservedBytes();
+        try (var second = storage.createScope()) {
+          var competing = new SpillQueue<>(ORDER, CODEC, () -> second, () -> {}, 2);
+          competing.finishPilot();
+          competing.addAll(prefix);
+          competing.add(new Entry(4, 4));
+
+          // The two input runs fit, but their merge output needs another charged block.
+          var failure =
+              assertThrows(UncheckedIOException.class, () -> competing.add(new Entry(5, 5)));
+          assertThat(failure.getCause()).hasMessageThat().contains("storage quota");
+          assertThat(storage.reservedBytes()).isEqualTo(32_768);
+        }
+
+        assertThat(storage.reservedBytes()).isEqualTo(survivorCharge);
+        survivor.add(new Entry(4, 4));
+        survivor.add(new Entry(5, 5));
+        assertThat(
+                java.util.stream.Stream.generate(survivor::remove)
+                    .limit(5)
+                    .map(Entry::doc)
+                    .toList())
+            .containsExactly(5, 4, 3, 2, 1)
+            .inOrder();
+        assertThat(storage.reservedBytes()).isEqualTo(4096);
+      }
+      assertThat(storage.reservedBytes()).isEqualTo(0);
     }
   }
 
