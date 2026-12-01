@@ -10,6 +10,8 @@ import com.xgen.mongot.catalog.IndexCatalog;
 import com.xgen.mongot.config.backup.JournalEntryIdentity;
 import com.xgen.mongot.config.manager.DefaultConfigManager;
 import com.xgen.mongot.config.manager.QuarantinedIndex;
+import com.xgen.mongot.cursor.CursorQuery;
+import com.xgen.mongot.cursor.batch.QueryCursorOptions;
 import com.xgen.mongot.featureflag.Feature;
 import com.xgen.mongot.featureflag.FeatureFlags;
 import com.xgen.mongot.featureflag.dynamic.DynamicFeatureFlagConfig;
@@ -23,8 +25,13 @@ import com.xgen.mongot.index.SearchIndexReader.SearchProducerAndMetaResults;
 import com.xgen.mongot.index.definition.IndexDefinitionGeneration;
 import com.xgen.mongot.index.lucene.field.FieldName;
 import com.xgen.mongot.index.lucene.vector.Similarity;
+import com.xgen.mongot.index.query.QueryOptimizationFlags;
+import com.xgen.mongot.index.query.SearchQuery;
 import com.xgen.mongot.index.version.Generation;
+import com.xgen.mongot.metrics.MetricsFactory;
+import com.xgen.mongot.server.command.search.GetMoreCommand;
 import com.xgen.mongot.standalone.catalog.StandaloneDefinitionValidator;
+import com.xgen.mongot.standalone.coexistence.NativeCursorManager;
 import com.xgen.mongot.standalone.config.StandaloneConfig;
 import com.xgen.mongot.standalone.grpc.CatalogServiceGrpc;
 import com.xgen.mongot.standalone.grpc.CreateIndexRequest;
@@ -55,6 +62,7 @@ import com.xgen.mongot.standalone.grpc.StatsCollectionState;
 import com.xgen.mongot.standalone.grpc.UpdateIndexRequest;
 import com.xgen.mongot.standalone.grpc.UpsertRequest;
 import com.xgen.mongot.standalone.runtime.StandaloneRuntime;
+import com.xgen.mongot.util.Bytes;
 import com.xgen.mongot.util.bson.BsonVectorParser;
 import com.xgen.mongot.util.bson.FloatVector;
 import com.xgen.mongot.util.bson.Vector;
@@ -63,6 +71,7 @@ import io.grpc.ManagedChannel;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.netty.NettyChannelBuilder;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -6427,6 +6436,180 @@ public class StandaloneGrpcServerTest {
       assertWithMessage("retired generation finished its pinned query")
           .that(completedQuery.get())
           .isFalse();
+    }
+  }
+
+  @Test
+  public void getMore_nativeDeepStreamWithOversizedStoredSource_retiresCursor() throws Exception {
+    Similarity.load();
+    try (var f = new Fixture(data())) {
+      var manager = new NativeCursorManager(f.runtime.cursors());
+      var getMore =
+          new GetMoreCommand.Factory(
+              manager, Bytes.ofBytes(2048), new MetricsFactory("test", new SimpleMeterRegistry()));
+      for (int partitions : List.of(1, 2)) {
+        String name = "oversized-radial-" + partitions;
+        var id =
+            f.create(
+                name,
+                "{numPartitions:"
+                    + partitions
+                    + ",storedSource:true,mappings:{fields:{v:{type:'vector',numDimensions:2,"
+                    + "similarity:'euclidean'}}}}");
+        f.upsert(id, "{_id:0,v:[1,0]}");
+        f.upsert(id, "{_id:1,v:[2,0],body:'" + "x".repeat(4096) + "'}");
+        var index = f.runtime.reads().resolve(id, "").getDefinition();
+        var flags = QueryOptimizationFlags.DEFAULT_OPTIONS;
+        var query =
+            SearchQuery.fromBson(
+                BsonDocument.parse(
+                    "{index:'"
+                        + name
+                        + "',returnStoredSource:true,"
+                        + "vectorSearch:{path:'v',queryVector:[1,0],stream:true}}"),
+                flags);
+        var options = new QueryCursorOptions(Optional.empty(), Optional.of(1), false);
+        var cursor =
+            manager.newCursor(
+                index.getDatabase(),
+                index.getLastObservedCollectionName(),
+                index.getCollectionUuid(),
+                Optional.empty(),
+                new CursorQuery.Search(query),
+                options,
+                flags,
+                Optional.empty());
+        var first = manager.getNextBatch(cursor.cursorId, Bytes.ofBytes(1024), options);
+        assertThat(first.batch.asArray()).hasSize(1);
+        assertThat(first.exhausted).isFalse();
+        var args =
+            BsonDocument.parse("{getMore:" + cursor.cursorId + ",cursorOptions:{batchSize:1}}");
+        // Every native getMore has the same maximum available bytes, even on a retry.
+        var outcomes = new ArrayList<BsonDocument>();
+        for (int attempt = 0; attempt < 2; attempt++) {
+          var response = getMore.create(args).run();
+          outcomes.add(response);
+          if (response.getNumber("ok").intValue() == 0) {
+            assertThat(response.getString("errmsg").getValue()).contains("BSON size limit");
+            break;
+          }
+        }
+        assertWithMessage("native getMore responses for %s partitions: %s", partitions, outcomes)
+            .that(outcomes.getLast().getNumber("ok").intValue())
+            .isEqualTo(0);
+        assertThat(f.hasOpenCursors(id)).isFalse();
+      }
+    }
+  }
+
+  @Test
+  public void search_deepStreamWithExactEmptyCount_respectsOneNodeBudget() throws Exception {
+    Similarity.load();
+    try (var f = new Fixture(data())) {
+      String id = createStreamIndex(f, false, 1, true);
+      var docs =
+          UpsertRequest.newBuilder()
+              .setIndexId(id)
+              .setWriteConcern(DocumentWriteConcern.DOCUMENT_WRITE_CONCERN_VISIBLE);
+      for (int i = 0; i < 32; i++) {
+        docs.addDocumentsBson(bson("{_id:" + i + ",v:[1,0],tag:'red'}"));
+      }
+      assertThat(f.docs.upsert(docs.build()).getIndexedCount()).isEqualTo(32);
+      String body =
+          "{vectorSearch:{path:'v',queryVector:[1,0],stream:{maxCachedNodes:1},"
+              + "filter:{in:{path:'tag',value:['green','purple']}}},count:{type:'total'}}";
+      var meta = f.queries.searchMeta(metaRequest(body).toBuilder().setTargetIndexId(id).build());
+      assertThat(metadata(meta).getDocument("count").getInt64("total").getValue()).isEqualTo(0);
+
+      var page =
+          f.queries.search(
+              QueryRequest.newBuilder()
+                  .setIndexId(id)
+                  .setBatchSize(1)
+                  .setQueryBson(bson(body))
+                  .build());
+      assertThat(totalCount(page)).isEqualTo(0);
+      assertStreamMatches(f, false, page, new BitSet(), 1);
+      assertThat(f.hasOpenCursors(id)).isFalse();
+    }
+  }
+
+  @Test
+  public void search_deepCompoundFilterWithExecutionStats_matchesOrdinarySearch() throws Exception {
+    assertDeepCompoundFilter(
+        "{compound:{filter:[{equals:{path:'tag',value:'blue'}},{range:{path:'price',gte:1}}]}}",
+        true);
+  }
+
+  @Test
+  public void search_deepRequiredAndExcludedFilter_matchesExactSearch() throws Exception {
+    assertDeepCompoundFilter(
+        "{compound:{filter:[{equals:{path:'tag',value:'blue'}}],"
+            + "mustNot:[{equals:{path:'price',value:0}}]}}",
+        false);
+  }
+
+  private void assertDeepCompoundFilter(String filter, boolean explain) throws Exception {
+    Similarity.load();
+    try (var f = new Fixture(data())) {
+      String id = createStreamIndex(f, false, 1, true);
+      var docs =
+          UpsertRequest.newBuilder()
+              .setIndexId(id)
+              .setWriteConcern(DocumentWriteConcern.DOCUMENT_WRITE_CONCERN_VISIBLE);
+      for (int i = 0; i < 8; i++) {
+        docs.addDocumentsBson(
+            bson(
+                "{_id:"
+                    + i
+                    + ",v:["
+                    + (i + 1)
+                    + ",0],price:"
+                    + i
+                    + ",tag:'"
+                    + (i % 2 == 0 ? "blue" : "red")
+                    + "'}"));
+      }
+      assertThat(f.docs.upsert(docs.build()).getIndexedCount()).isEqualTo(8);
+      var expected = new BitSet();
+      IntStream.of(2, 4, 6).forEach(expected::set);
+      String body =
+          "{vectorSearch:{path:'v',queryVector:[1,0],%s,filter:"
+              + filter
+              + "},count:{type:'total'}}";
+      var request = QueryRequest.newBuilder().setIndexId(id).setBatchSize(2);
+      var control =
+          f.queries.search(
+              request
+                  .setQueryBson(
+                      bson(body.formatted(explain ? "stream:true" : "exact:true,limit:8")))
+                  .build());
+      assertThat(totalCount(control)).isEqualTo(expected.cardinality());
+      assertStreamMatches(f, false, control, expected, 2);
+
+      var bodyWithStream = body.formatted("stream:true");
+      var meta = metaRequest(bodyWithStream).toBuilder().setTargetIndexId(id);
+      if (explain) {
+        meta.setExplainVerbosity(ExplainVerbosity.EXPLAIN_VERBOSITY_EXECUTION_STATS);
+        request.setExplainVerbosity(ExplainVerbosity.EXPLAIN_VERBOSITY_EXECUTION_STATS);
+      }
+      var failures = new ArrayList<String>();
+      try {
+        var page = f.queries.search(request.setQueryBson(bson(bodyWithStream)).build());
+        assertThat(totalCount(page)).isEqualTo(expected.cardinality());
+        assertStreamMatches(f, false, page, expected, 2);
+      } catch (StatusRuntimeException failure) {
+        failures.add("Search: " + failure.getStatus());
+      }
+      try {
+        var result = metadata(f.queries.searchMeta(meta.build()));
+        assertThat(result.getDocument("count").getInt64("total").getValue())
+            .isEqualTo(expected.cardinality());
+      } catch (StatusRuntimeException failure) {
+        failures.add("SearchMeta: " + failure.getStatus());
+      }
+      assertThat(f.hasOpenCursors(id)).isFalse();
+      assertThat(failures).isEmpty();
     }
   }
 

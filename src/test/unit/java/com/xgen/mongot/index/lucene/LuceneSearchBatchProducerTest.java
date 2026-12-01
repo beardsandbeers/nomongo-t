@@ -34,6 +34,7 @@ import com.xgen.mongot.index.query.sort.SequenceToken;
 import com.xgen.mongot.util.BsonUtils;
 import com.xgen.mongot.util.Bytes;
 import com.xgen.mongot.util.Check;
+import com.xgen.mongot.util.QueryCancellation;
 import com.xgen.testing.fakes.FakeStoredFields;
 import com.xgen.testing.mongot.cursor.batch.BatchCursorOptionsBuilder;
 import com.xgen.testing.mongot.cursor.batch.QueryCursorOptionsBuilder;
@@ -44,6 +45,8 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntFunction;
 import java.util.function.Supplier;
 import org.apache.lucene.document.Document;
@@ -75,6 +78,38 @@ public class LuceneSearchBatchProducerTest {
 
   @DataPoints
   public static ResultFactory[] testData = {SearchResult::new, VectorSearchResult::create};
+
+  @Theory
+  public void getNextBatch_cancelledDuringMaterialization_stopsBeforePageCompletes(
+      ResultFactory resultFactory) throws Exception {
+    int pageSize = LuceneStreamingSearchManager.MAX_PAGE_HITS;
+    var hydrated = new AtomicInteger();
+    ResultFactory observed =
+        (id, score, highlights, details, source, sort, token, root) -> {
+          hydrated.incrementAndGet();
+          return resultFactory.create(id, score, highlights, details, source, sort, token, root);
+        };
+    try (var producer =
+            createProducer(
+                new MockSearchManager(pageSize),
+                new ConstantBatchSizeStrategy(pageSize),
+                observed);
+        var cancellation =
+            QueryCancellation.openScope(
+                () -> {
+                  if (hydrated.get() >= 8) {
+                    throw new CancellationException("cursor closed during result materialization");
+                  }
+                })) {
+      try {
+        var page = executeAndGetNextBatch(producer, CursorConfig.DEFAULT_BSON_SIZE_SOFT_LIMIT);
+        Assert.fail("Returned " + page.size() + " hits after cancellation at hit 8");
+      } catch (CancellationException expected) {
+        Truth.assertThat(hydrated.get()).isAtLeast(8);
+      }
+      Truth.assertThat(hydrated.get()).isLessThan(pageSize);
+    }
+  }
 
   @Theory
   public void testPartialBatch(ResultFactory resultFactory) throws Exception {

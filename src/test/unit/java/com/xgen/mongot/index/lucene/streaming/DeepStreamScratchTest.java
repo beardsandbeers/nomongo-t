@@ -155,6 +155,31 @@ public class DeepStreamScratchTest {
   }
 
   @Test
+  public void open_oneUnreclaimableCursor_stillCleansIndependentAbandonedCursors()
+      throws Exception {
+    Path root = this.temp.getRoot().toPath().resolve("scratch");
+    try (var owner = new DeepStreamScratch(root, QUOTA, QUOTA)) {
+      assertThat(owner.reservedBytes()).isEqualTo(0);
+    }
+    // Alternate which cursor contains the unexpected file. Directory order is unspecified.
+    for (int blocked = 0; blocked < 2; blocked++) {
+      Path bad = Files.createDirectory(root.resolve("cursor-" + blocked));
+      Path marker = Files.writeString(bad.resolve("diagnostic.txt"), "preserve");
+      Path good = Files.createDirectory(root.resolve("cursor-" + (1 - blocked)));
+      Path run = Files.write(good.resolve("run-23.bin"), new byte[4096]);
+
+      assertThrows(IOException.class, () -> new DeepStreamScratch(root, QUOTA, QUOTA));
+      // The background reaper reopens the same root after a failed startup sweep.
+      assertThrows(IOException.class, () -> new DeepStreamScratch(root, QUOTA, QUOTA));
+      assertThat(Files.readString(marker)).isEqualTo("preserve");
+      assertThat(Files.exists(run)).isFalse();
+      assertThat(Files.exists(good)).isFalse();
+      Files.delete(marker);
+      Files.delete(bad);
+    }
+  }
+
+  @Test
   public void open_partiallyReclaimedScratch_finishesSweepAcrossAbandonedCursors()
       throws Exception {
     Path root = this.temp.getRoot().toPath().resolve("scratch");

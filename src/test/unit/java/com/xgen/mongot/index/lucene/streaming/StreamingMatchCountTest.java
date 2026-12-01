@@ -9,6 +9,7 @@ import static org.mockito.Mockito.mock;
 
 import com.xgen.mongot.index.query.DeadlineExceededException;
 import java.io.IOException;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 import org.apache.lucene.document.Document;
@@ -66,6 +67,41 @@ public class StreamingMatchCountTest {
             assertThat(count(searcher, filter, Long.MAX_VALUE))
                 .isEqualTo(new TotalHits(0, TotalHits.Relation.EQUAL_TO));
           }
+        }
+      }
+    }
+  }
+
+  @Test
+  public void count_twoRareTermsInDenseVectorField_boundsVectorReads() throws IOException {
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      for (int i = 0; i < 8192; i++) {
+        var doc = new Document();
+        doc.add(new KnnByteVectorField("v", new byte[] {1, 0}));
+        if (i == 1024 || i == 4096) {
+          doc.add(new StringField("tag", "blue", Field.Store.NO));
+        }
+        if (i == 4096 || i == 8191) {
+          doc.add(new StringField("tag", "red", Field.Store.NO));
+        }
+        writer.addDocument(doc);
+      }
+      writer.forceMerge(1);
+      try (var reader = DirectoryReader.open(writer)) {
+        var leaf = reader.leaves().getFirst().reader();
+        var reads = new AtomicInteger();
+        leaf.incRef();
+        try (var observed = countingVectorReads(leaf, reads)) {
+          var searcher = new IndexSearcher(observed);
+          var filter =
+              new TermInSetQuery("tag", List.of(new BytesRef("blue"), new BytesRef("red")));
+          assertThat(searcher.count(filter)).isEqualTo(3);
+          assertThat(count(searcher, filter, Long.MAX_VALUE))
+              .isEqualTo(new TotalHits(3, TotalHits.Relation.EQUAL_TO));
+          assertWithMessage("vector iterator steps for four postings across three documents")
+              .that(reads.get())
+              .isAtMost(256);
         }
       }
     }
