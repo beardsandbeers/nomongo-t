@@ -1,10 +1,12 @@
 package com.xgen.mongot.index.lucene;
 
+import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.index.lucene.query.custom.WrappedKnnQuery;
 import com.xgen.mongot.index.lucene.streaming.RankedVectorCursor;
 import com.xgen.mongot.index.lucene.streaming.StreamingKnnQuery;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.counts.Count;
+import com.xgen.mongot.util.QueryCancellation;
 import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.Optional;
@@ -55,8 +57,7 @@ final class LuceneStreamingSearchManager
   public QueryInfo initialSearch(LuceneIndexSearcherReference ref, int size)
       throws IOException, InvalidQueryException {
     if (LuceneVectorSearchManager.matchesNoDocuments(this.query)) {
-      var empty = new TopDocs(new TotalHits(0, TotalHits.Relation.EQUAL_TO), new ScoreDoc[0]);
-      return new QueryInfo(empty, true);
+      return completedWithoutHits(null);
     }
     if (!(this.query instanceof StreamingKnnQuery.Resumable stream)) {
       throw new InvalidQueryException(
@@ -68,9 +69,12 @@ final class LuceneStreamingSearchManager
       long stopAfter =
           requested.type() == Count.Type.TOTAL ? Long.MAX_VALUE : (long) requested.threshold() + 1;
       this.resultCount = stream.countMatches(ref.getIndexSearcher(), stopAfter);
-      if (this.countOnly) {
-        return new QueryInfo(new TopDocs(this.resultCount, new ScoreDoc[0]), true);
-      }
+    }
+    if (this.countOnly
+        || Explain.getQueryInfo()
+            .filter(info -> info.getVerbosity() == Explain.Verbosity.QUERY_PLANNER)
+            .isPresent()) {
+      return completedWithoutHits(this.resultCount);
     }
     this.cursor = stream.openOnPinnedReader(ref.getIndexSearcher());
     ref.attachCursor(this.cursor);
@@ -78,14 +82,23 @@ final class LuceneStreamingSearchManager
     return new QueryInfo(next(size), this.exhausted);
   }
 
+  private static QueryInfo completedWithoutHits(@Nullable TotalHits count) {
+    var hits = count == null ? new TotalHits(0, TotalHits.Relation.EQUAL_TO) : count;
+    return new QueryInfo(new TopDocs(hits, new ScoreDoc[0]), true);
+  }
+
   @Override
   public TopDocs getMoreTopDocs(LuceneIndexSearcherReference ref, ScoreDoc after, int size)
       throws IOException {
+    QueryCancellation.check();
     if (!this.page.contains(after)) {
       throw new IllegalStateException("Unknown stream continuation");
     }
-    while (this.page.removeFirst() != after) {
-      // Discard the consumed prefix, retaining every hit past the BSON cutoff.
+    // An empty page leaves the producer's last delivered hit unchanged.
+    if (size > 0) {
+      while (this.page.removeFirst() != after) {
+        // Discard the consumed prefix, retaining every hit past the BSON cutoff.
+      }
     }
     return next(size);
   }
@@ -95,7 +108,7 @@ final class LuceneStreamingSearchManager
     int size = Math.min(requested, MAX_PAGE_HITS);
     var stream = this.cursor;
     while (this.page.size() < size && stream != null && !this.exhausted) {
-      com.xgen.mongot.util.QueryCancellation.check();
+      QueryCancellation.check();
       var batch = stream.poll(size - this.page.size(), 256);
       for (var hit : batch.hits()) {
         this.page.addLast(new ScoreDoc(hit.doc(), hit.score()));

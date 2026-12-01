@@ -101,6 +101,19 @@ class MongotCursor {
       }
 
       this.count++;
+      if (queryCursorOptions.getBatchSize().orElse(1) == 0) {
+        QueryCancellation.check();
+        var explain = Explain.collect();
+        if (explain.isPresent()
+            && resultsSizeLimit.compareTo(
+                    BsonUtils.bsonValueSerializedBytes(explain.get().toBson()))
+                < 0) {
+          throw new ExplainTooLargeException(
+              "Serialized Explain output is larger than max possible result size");
+        }
+        return new MongotCursorResultInfo(
+            this.batchProducer.isExhausted(), new BsonArray(), explain, this.namespace);
+      }
       this.batchSizeStrategy.adjust(queryCursorOptions);
       BsonArray nextBatch =
           Explain.isEnabled()

@@ -13,6 +13,7 @@ import org.apache.lucene.index.VectorEncoding;
 import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.DocIdSetIterator;
+import org.apache.lucene.search.IndexOrDocValuesQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermQuery;
@@ -79,11 +80,14 @@ final class StreamingMatchCount {
     if (term != null && vectors.size() == leaf.maxDoc() && !leaf.hasDeletions()) {
       return leaf.docFreq(term.getTerm());
     }
+    var lead = CandidateFilter.postingsLead(ctx, filter, vectors.size(), timeout, true);
+    if (lead != null && lead.cost() == 0) {
+      return 0;
+    }
     var local = new IndexSearcher(leaf);
     local.setQueryCache(null);
     local.setTimeout(timeout);
     try (var memory = new DeepStreamMemory()) {
-      var lead = CandidateFilter.postingsLead(ctx, filter, vectors.size(), timeout, true);
       var membership =
           term != null && lead != null
               ? CandidateFilter.ALL
@@ -117,6 +121,7 @@ final class StreamingMatchCount {
       case TermQuery term -> term;
       case BoostQuery boost -> singleTerm(boost.getQuery());
       case ConstantScoreQuery constant -> singleTerm(constant.getQuery());
+      case IndexOrDocValuesQuery alternatives -> singleTerm(alternatives.getIndexQuery());
       case null, default -> null;
     };
   }

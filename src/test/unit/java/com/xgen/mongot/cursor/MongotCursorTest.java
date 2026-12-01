@@ -2,12 +2,16 @@ package com.xgen.mongot.cursor;
 
 import static org.junit.Assert.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.common.truth.Truth;
+import com.xgen.mongot.cursor.batch.AdjustableBatchSizeStrategy;
+import com.xgen.mongot.cursor.batch.BatchCursorOptions;
 import com.xgen.mongot.cursor.batch.ConstantBatchSizeStrategy;
+import com.xgen.mongot.cursor.batch.ExponentiallyIncreasingBatchSizeStrategy;
 import com.xgen.mongot.index.definition.IndexDefinition;
 import com.xgen.mongot.index.lucene.explain.explainers.AggregationFeatureExplainer;
 import com.xgen.mongot.index.lucene.explain.information.MetadataExplainInformation;
@@ -31,6 +35,28 @@ import org.junit.Test;
 import org.mockito.ArgumentCaptor;
 
 public class MongotCursorTest {
+  @Test
+  public void zeroSizedGetMore_pausesProducerAndKeepsBatchStrategy() throws Exception {
+    var limit = CursorConfig.DEFAULT_BSON_SIZE_SOFT_LIMIT;
+    var pause = new BatchCursorOptions(Optional.empty(), Optional.of(0));
+    for (var strategy :
+        List.of(
+            new AdjustableBatchSizeStrategy(8, false),
+            new ExponentiallyIncreasingBatchSizeStrategy())) {
+      var producer = BatchProducer.mockSearchResultBatchProducer().searchBatchProducer;
+      var cursor = new MongotCursor(123L, producer, "mockCursor", strategy);
+      cursor.getNextBatch(limit, BatchCursorOptions.empty());
+      int previousBatchSize = strategy.adviseNextBatchSize();
+
+      var page = cursor.getNextBatch(limit, pause);
+
+      Truth.assertThat(page.batch.asArray()).isEmpty();
+      Truth.assertThat(strategy.adviseNextBatchSize()).isEqualTo(previousBatchSize);
+      verify(producer, never()).execute(limit, pause);
+      verify(producer).getNextBatch(limit);
+    }
+  }
+
   private SearchExplainInformation makeLargeExplanation(int byteSize) {
     return new SearchExplainInformation(
         Optional.empty(),

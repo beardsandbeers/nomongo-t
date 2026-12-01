@@ -6486,7 +6486,11 @@ public class StandaloneGrpcServerTest {
       for (int batchSize : List.of(1, 8)) {
         var explain = request.setBatchSize(batchSize).build();
         var plan = vectorStage ? f.queries.vectorSearch(explain) : f.queries.search(explain);
-        assertThat(plan.getExplainBson().isEmpty()).isFalse();
+        var stats =
+            new RawBsonDocument(plan.getExplainBson().toByteArray()).getDocument("streamStats");
+        assertThat(stats.getBoolean("openEnded").getValue()).isTrue();
+        assertThat(stats.getInt32("maxCachedNodes").getValue()).isEqualTo(1);
+        assertThat(stats.containsKey("segments")).isFalse();
         assertThat(new RawBsonDocument(plan.getBatchBson().toByteArray()).getArray("results"))
             .isEmpty();
         assertThat(plan.getCursorId()).isEqualTo(0);

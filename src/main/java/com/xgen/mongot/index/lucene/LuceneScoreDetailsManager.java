@@ -2,6 +2,8 @@ package com.xgen.mongot.index.lucene;
 
 import com.xgen.mongot.index.ScoreDetails;
 import com.xgen.mongot.index.lucene.query.ScoreDetailsWrappedQuery;
+import com.xgen.mongot.index.lucene.query.custom.WrappedKnnQuery;
+import com.xgen.mongot.index.lucene.streaming.StreamingKnnQuery;
 import com.xgen.mongot.index.query.QueryOptimizationFlags;
 import java.io.IOException;
 import java.util.Arrays;
@@ -42,6 +44,14 @@ class LuceneScoreDetailsManager {
    * explanation for the query would be returned instead.
    */
   List<ScoreDetails> getScoreDetails(IndexSearcher indexSearcher, TopDocs topDocs) {
+    var scoredQuery =
+        this.luceneQuery instanceof WrappedKnnQuery wrapped ? wrapped.getQuery() : this.luceneQuery;
+    if (scoredQuery instanceof StreamingKnnQuery.Resumable stream && stream.isOpenEnded()) {
+      // The pinned walk already computed the final similarity score for each admitted hit.
+      return Arrays.stream(topDocs.scoreDocs)
+          .map(hit -> new ScoreDetails(hit.score, "Vector similarity", List.of()))
+          .toList();
+    }
     return Arrays.stream(topDocs.scoreDocs)
         .map(
             scoreDoc -> {

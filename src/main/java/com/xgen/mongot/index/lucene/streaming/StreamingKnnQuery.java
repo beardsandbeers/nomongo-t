@@ -42,6 +42,8 @@ public final class StreamingKnnQuery {
 
   /** The search batch producer pins this reader until cursor close. */
   public interface Resumable {
+    boolean isOpenEnded();
+
     RankedVectorCursor openOnPinnedReader(IndexSearcher searcher) throws IOException;
 
     TotalHits countMatches(IndexSearcher searcher, long stopAfter) throws IOException;
@@ -97,6 +99,11 @@ public final class StreamingKnnQuery {
         String field, float[] target, int k, @Nullable Query filter, StreamingOptions options) {
       super(field, target.clone(), k, filter);
       this.options = options;
+    }
+
+    @Override
+    public boolean isOpenEnded() {
+      return this.options.deep();
     }
 
     @Override
@@ -166,6 +173,11 @@ public final class StreamingKnnQuery {
         String field, byte[] target, int k, @Nullable Query filter, StreamingOptions options) {
       super(field, target.clone(), k, filter);
       this.options = options;
+    }
+
+    @Override
+    public boolean isOpenEnded() {
+      return this.options.deep();
     }
 
     @Override
