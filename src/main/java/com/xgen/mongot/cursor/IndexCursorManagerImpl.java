@@ -55,6 +55,7 @@ class IndexCursorManagerImpl implements IndexCursorManager {
   private final Lock exclusiveLock = this.reentrantReadWriteLock.writeLock();
 
   @VisibleForTesting final ConcurrentHashMap<Long, CursorAndStats> cursorAndStats;
+  private volatile boolean closing;
 
   private final InitializedIndex index;
 
@@ -168,8 +169,12 @@ class IndexCursorManagerImpl implements IndexCursorManager {
 
   private CursorAndStats getRegisteredCursor(long cursorId) throws MongotCursorNotFoundException {
     try (var ignored = LockGuard.with(this.sharedLock)) {
-      return Optional.ofNullable(this.cursorAndStats.get(cursorId))
-          .orElseThrow(() -> new MongotCursorNotFoundException(cursorId));
+      var registered = this.cursorAndStats.get(cursorId);
+      // Check after lookup so a late registration cannot start a page during retirement.
+      if (registered == null || this.closing) {
+        throw new MongotCursorNotFoundException(cursorId);
+      }
+      return registered;
     }
   }
 
@@ -207,6 +212,7 @@ class IndexCursorManagerImpl implements IndexCursorManager {
 
   @Override
   public void requestCloseAll() {
+    this.closing = true;
     this.cursorAndStats.values().forEach(entry -> entry.cursor().requestClose());
   }
 

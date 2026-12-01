@@ -63,7 +63,7 @@ interface IndexCursorManager {
     return false;
   }
 
-  /** Signal active pages without waiting for any producer to finish closing. */
+  /** Stop paging on this manager and signal active pages without waiting for producers to close. */
   void requestCloseAll();
 
   Collection<Long> killAll();

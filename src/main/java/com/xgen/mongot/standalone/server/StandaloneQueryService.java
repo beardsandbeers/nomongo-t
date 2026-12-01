@@ -2,6 +2,7 @@ package com.xgen.mongot.standalone.server;
 
 import com.google.errorprone.annotations.Var;
 import com.google.protobuf.ByteString;
+import com.xgen.mongot.config.manager.GenerationReadLeases;
 import com.xgen.mongot.cursor.CursorQuery;
 import com.xgen.mongot.cursor.MongotCursorNotFoundException;
 import com.xgen.mongot.cursor.batch.BatchCursorOptions;
@@ -51,6 +52,8 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
       Status.CANCELLED.withDescription("Cursor was closed");
   private static final Status GENERATION_RETIRED =
       Status.NOT_FOUND.withDescription("Cursor generation was retired");
+  private static final Status OPENING_GENERATION_RETIRED =
+      Status.UNAVAILABLE.withDescription("Query generation was retired");
   private final StandaloneRuntime runtime;
   private final RpcDispatcher dispatcher;
   private final StandaloneJoinPlanner joinPlanner;
@@ -61,6 +64,7 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
   private static final class CursorCancellation {
     private volatile @Nullable Status termination;
     private volatile Context context = Context.current();
+    private volatile GenerationReadLeases.@Nullable Lease openingReadLease;
 
     private void activate(Context context) {
       this.context = context;
@@ -72,6 +76,10 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
       if (reason != null) {
         throw reason.asRuntimeException();
       }
+      var opening = this.openingReadLease;
+      if (opening != null && opening.retired()) {
+        throw OPENING_GENERATION_RETIRED.asRuntimeException();
+      }
       StandaloneJoinPlanner.checkCancellation(this.context);
     }
   }
@@ -80,7 +88,7 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
     private final String principal;
     private final String index;
     private final String generation;
-    private final com.xgen.mongot.config.manager.GenerationReadLeases.Lease readLease;
+    private final GenerationReadLeases.Lease readLease;
     private final Optional<StandaloneJoinPlanner.Plan> joinPlan;
     private final CursorCancellation cancellation;
     private final ReentrantLock pageLock = new ReentrantLock();
@@ -93,7 +101,7 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
         String principal,
         String index,
         String generation,
-        com.xgen.mongot.config.manager.GenerationReadLeases.Lease readLease,
+        GenerationReadLeases.Lease readLease,
         Optional<StandaloneJoinPlanner.Plan> joinPlan,
         CursorCancellation cancellation) {
       this.principal = principal;
@@ -159,13 +167,15 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
     @Var long cursorId = 0;
     @Var Lease cursorLease = null;
     @Var StandaloneJoinPlanner.Plan joinPlan = null;
-    @Var com.xgen.mongot.config.manager.GenerationReadLeases.Lease readLease = null;
+    @Var GenerationReadLeases.Lease readLease = null;
     var cancellation = new CursorCancellation();
     try (var unused =
             Explain.setup(verbosity, Optional.of(generation.getDefinition().getNumPartitions()));
         var scope = QueryCancellation.openScope(cancellation::check)) {
       cancellation.check();
       readLease = this.runtime.reads().acquire(generation.getGenerationId());
+      // The first page may hold a lease before a cursor ID or invalidation callback exists.
+      cancellation.openingReadLease = readLease;
       var definition = readLease.definition();
       Explain.getQueryInfo()
           .map(
@@ -222,9 +232,7 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
         }
       }
       if (readLease.retired()) {
-        throw Status.UNAVAILABLE
-            .withDescription("Query generation was retired")
-            .asRuntimeException();
+        throw OPENING_GENERATION_RETIRED.asRuntimeException();
       }
       com.xgen.mongot.cursor.SearchCursorInfo cursor;
       try (var snapshot =
@@ -266,9 +274,7 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
         joinPlan.verifyDependencies();
       }
       if (readLease.retired()) {
-        throw Status.UNAVAILABLE
-            .withDescription("Query generation was retired")
-            .asRuntimeException();
+        throw OPENING_GENERATION_RETIRED.asRuntimeException();
       }
       if (response.getCursorId() != 0) {
         var lease =
@@ -292,13 +298,12 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
             joinPlan.onInvalidated(retired);
           }
           if (readLease.retired()) {
-            throw Status.UNAVAILABLE
-                .withDescription("Query generation was retired")
-                .asRuntimeException();
+            throw OPENING_GENERATION_RETIRED.asRuntimeException();
           }
           if (joinPlan != null) {
             joinPlan.verifyDependencies();
           }
+          cancellation.openingReadLease = null;
         }
       }
       return response;

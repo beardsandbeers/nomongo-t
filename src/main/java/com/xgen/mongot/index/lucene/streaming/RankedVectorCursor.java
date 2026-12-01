@@ -21,6 +21,7 @@ import java.util.TreeSet;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Executor;
+import java.util.concurrent.Phaser;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -380,10 +381,15 @@ public final class RankedVectorCursor implements Closeable {
             return this.closeRequested || (this.timeout != null && this.timeout.shouldExit());
           };
       var startupCancellation = this.options.deep() ? QueryCancellation.capture() : null;
+      // Lucene can stop joining after an interrupt while a submitted leaf task is still running.
+      var pilotTasks = new Phaser(1);
       var tasks = new ArrayList<Callable<Leaf>>();
       for (var ctx : this.reader.leaves()) {
         tasks.add(
             () -> {
+              if (pilotTasks.register() < 0) {
+                return null;
+              }
               try (var scope =
                   startupCancellation == null
                       ? null
@@ -432,10 +438,22 @@ public final class RankedVectorCursor implements Closeable {
                 }
                 state.pilotScored = state.scored;
                 return state;
+              } finally {
+                pilotTasks.arriveAndDeregister();
               }
             });
       }
-      for (Leaf leaf : searcher.getTaskExecutor().invokeAll(tasks)) {
+      List<Leaf> initialized;
+      try {
+        initialized = searcher.getTaskExecutor().invokeAll(tasks);
+      } catch (IOException | RuntimeException | Error failure) {
+        this.closeRequested = true;
+        throw failure;
+      } finally {
+        // Wait without consuming the caller's interrupt. Once drained, no late task can enter.
+        pilotTasks.awaitAdvance(pilotTasks.arriveAndDeregister());
+      }
+      for (Leaf leaf : initialized) {
         if (leaf == null) {
           continue;
         }

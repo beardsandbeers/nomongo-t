@@ -393,16 +393,21 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
   @Override
   public void killIndexCursors(GenerationId indexGenerationId) {
     IndexCursorManager manager;
-    try (var ignored = LockGuard.with(this.sharedLock);
-        var registration = LockGuard.with(this.registrations.get(indexGenerationId).writeLock())) {
+    try (var ignored = LockGuard.with(this.sharedLock)) {
       ensureOpen("killIndexCursors");
-      manager = this.indexManagers.remove(indexGenerationId);
-      if (manager == null) {
-        return;
+      // Stop active pages even if an opening cursor still holds the registration lock.
+      getIndexManager(indexGenerationId).ifPresent(IndexCursorManager::requestCloseAll);
+      try (var registration =
+          LockGuard.with(this.registrations.get(indexGenerationId).writeLock())) {
+        manager = this.indexManagers.remove(indexGenerationId);
+        if (manager == null) {
+          return;
+        }
+        this.retiring.add(manager);
       }
-      this.retiring.add(manager);
     }
     try {
+      // Cover cursors that finished registering while retirement waited.
       manager.requestCloseAll();
       Collection<Long> killedIds = manager.killAll();
       killedIds.forEach(this.cursorToIndex::remove);

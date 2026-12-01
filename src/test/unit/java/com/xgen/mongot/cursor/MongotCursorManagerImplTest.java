@@ -314,15 +314,16 @@ public class MongotCursorManagerImplTest {
                           QueryCursorOptions.empty()));
       try {
         assertThat(paging.await(5, TimeUnit.SECONDS)).isTrue();
-        workers.submit(
-            () ->
-                cursor
-                    .manager()
-                    .newCursor(
-                        generation,
-                        query,
-                        QueryCursorOptions.empty(),
-                        QueryOptimizationFlags.DEFAULT_OPTIONS));
+        var sibling =
+            workers.submit(
+                () ->
+                    cursor
+                        .manager()
+                        .newCursor(
+                            generation,
+                            query,
+                            QueryCursorOptions.empty(),
+                            QueryOptimizationFlags.DEFAULT_OPTIONS));
         assertThat(opening.await(5, TimeUnit.SECONDS)).isTrue();
         cursor.catalog().removeIndex(generation.indexId);
         var retiring = workers.submit(() -> cursor.manager().killIndexCursors(generation));
@@ -331,6 +332,10 @@ public class MongotCursorManagerImplTest {
         assertThat(failure.getCause()).isInstanceOf(MongotCursorNotFoundException.class);
         release.countDown();
         retiring.get(5, TimeUnit.SECONDS);
+        assertThat(cursor.manager().isDirectCursor(sibling.get(5, TimeUnit.SECONDS).cursorId))
+            .isFalse();
+        org.mockito.Mockito.verify(cursor.producer()).close();
+        org.mockito.Mockito.verify(second).close();
         assertThat(cursor.manager().hasOpenCursors(generation)).isFalse();
       } finally {
         release.countDown();

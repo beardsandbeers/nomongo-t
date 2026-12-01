@@ -692,13 +692,15 @@ public class MultiLuceneSearchIndexReader implements SearchIndexReader {
       throws IOException, InvalidQueryException, InterruptedException {
     if (query.concurrent() && this.concurrentSearchExecutor.isPresent()) {
       Context parentContext = Context.current();
+      var checkCancellation = QueryCancellation.capture();
       Queue<Exception> exceptions = new ConcurrentLinkedQueue<>();
       List<Callable<Void>> tasks =
           IntStream.range(0, this.readers.size())
               .<Callable<Void>>mapToObj(
                   i ->
                       () -> {
-                        try (Scope ignored = parentContext.makeCurrent()) {
+                        try (Scope ignored = parentContext.makeCurrent();
+                            var cancellation = QueryCancellation.openScope(checkCancellation)) {
                           partitionExecutor.execute(i);
                         } catch (Exception e) {
                           exceptions.add(e);

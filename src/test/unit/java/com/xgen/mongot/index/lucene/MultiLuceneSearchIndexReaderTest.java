@@ -1611,8 +1611,8 @@ public class MultiLuceneSearchIndexReaderTest {
                 "{concurrent:true,vectorSearch:{path:'v',queryVector:[1.0],stream:true}}"));
     var options = QueryCursorOptions.empty();
     var workerEntered = new CountDownLatch(1);
-    var workerChecked = new java.util.concurrent.atomic.AtomicBoolean();
     var commandThread = Thread.currentThread();
+    var stopped = new CancellationException("open-ended vector query cancelled");
     var firstReader = mock(LuceneSearchIndexReader.class);
     var secondReader = mock(LuceneSearchIndexReader.class);
     var firstProducer = mock(LuceneSearchBatchProducer.class);
@@ -1622,7 +1622,7 @@ public class MultiLuceneSearchIndexReaderTest {
         QueryCancellation.openScope(
             () -> {
               if (Thread.currentThread() != commandThread) {
-                workerChecked.set(true);
+                throw stopped;
               }
             })) {
       Mockito.doAnswer(
@@ -1648,16 +1648,22 @@ public class MultiLuceneSearchIndexReaderTest {
               List.of(firstReader, secondReader),
               drillSidewaysEnabledRegistry(),
               Optional.of(pool));
-      var result =
-          reader.query(
-              query,
-              options,
-              BatchSizeStrategySelector.forQuery(query, options),
-              QueryOptimizationFlags.DEFAULT_OPTIONS);
-      result.searchBatchProducer.close();
+      var failure =
+          Assert.assertThrows(
+              RuntimeException.class,
+              () ->
+                  reader
+                      .query(
+                          query,
+                          options,
+                          BatchSizeStrategySelector.forQuery(query, options),
+                          QueryOptimizationFlags.DEFAULT_OPTIONS)
+                      .searchBatchProducer
+                      .close());
 
-      assertTrue(
-          "partition worker must see the command cancellation callback", workerChecked.get());
+      Assert.assertSame(stopped, failure.getCause());
+      verify(firstProducer, never()).close();
+      verify(secondProducer).close();
     } finally {
       pool.shutdownNow();
     }

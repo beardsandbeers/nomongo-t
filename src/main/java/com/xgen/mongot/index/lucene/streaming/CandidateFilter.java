@@ -229,7 +229,11 @@ interface CandidateFilter {
       boolean[] scratch = new boolean[docs.length];
       int[] should = new int[docs.length];
       Arrays.fill(matches, true);
-      for (Clause c : clauses) {
+      for (int clause = 0; clause < clauses.size(); clause++) {
+        if ((clause & 255) == 0 && timeout != null && timeout.shouldExit()) {
+          throw new DeadlineExceededException();
+        }
+        Clause c = clauses.get(clause);
         c.filter.test(docs, scratch);
         for (int i = 0; i < docs.length; i++) {
           switch (c.occur) {
