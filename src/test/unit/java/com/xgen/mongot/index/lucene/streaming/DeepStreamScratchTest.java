@@ -155,6 +155,33 @@ public class DeepStreamScratchTest {
   }
 
   @Test
+  public void open_blockedRunWithinAbandonedCursor_stillReclaimsSiblingRuns() throws Exception {
+    Path root = this.temp.getRoot().toPath().resolve("scratch");
+    try (var owner = new DeepStreamScratch(root, QUOTA, QUOTA)) {
+      assertThat(owner.reservedBytes()).isEqualTo(0);
+    }
+    Path abandoned = Files.createDirectory(root.resolve("cursor-1"));
+    // Alternate names so the outcome is independent of which name sorts first.
+    for (int i = 0; i < 2; i++) {
+      Path blocked = Files.createDirectory(abandoned.resolve("run-" + i + ".bin"));
+      Path marker = Files.writeString(blocked.resolve("diagnostic.txt"), "preserve");
+      Path valid = Files.write(abandoned.resolve("run-" + (1 - i) + ".bin"), new byte[4096]);
+
+      assertThrows(IOException.class, () -> new DeepStreamScratch(root, QUOTA, QUOTA));
+      assertThrows(IOException.class, () -> new DeepStreamScratch(root, QUOTA, QUOTA));
+
+      assertThat(Files.readString(marker)).isEqualTo("preserve");
+      assertThat(Files.exists(valid)).isFalse();
+      Files.delete(marker);
+      Files.delete(blocked);
+    }
+    try (var recovered = new DeepStreamScratch(root, QUOTA, QUOTA)) {
+      assertThat(Files.exists(abandoned)).isFalse();
+      assertThat(recovered.reservedBytes()).isEqualTo(0);
+    }
+  }
+
+  @Test
   public void open_oneUnreclaimableCursor_stillCleansIndependentAbandonedCursors()
       throws Exception {
     Path root = this.temp.getRoot().toPath().resolve("scratch");

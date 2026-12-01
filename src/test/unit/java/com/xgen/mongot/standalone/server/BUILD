@@ -12,6 +12,7 @@ mongot_java_unit_test_suite(
         "//src/main/java/com/xgen/mongot/config/manager",
         "//src/main/java/com/xgen/mongot/cursor",
         "//src/main/java/com/xgen/mongot/cursor/batch",
+        "//src/main/java/com/xgen/mongot/cursor/serialization",
         "//src/main/java/com/xgen/mongot/extensions/join",
         "//src/main/java/com/xgen/mongot/featureflag",
         "//src/main/java/com/xgen/mongot/featureflag/dynamic",

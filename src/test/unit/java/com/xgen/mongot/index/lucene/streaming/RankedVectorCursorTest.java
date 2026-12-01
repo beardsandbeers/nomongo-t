@@ -949,6 +949,31 @@ public class RankedVectorCursorTest {
   }
 
   @Test
+  public void open_selectiveConjunctionWithOneNodeBudget_usesUniqueTermInEitherOrder()
+      throws Exception {
+    var config = openEndedOptions("{initialScoreBudget:1,maxCachedNodes:1,lookaheadHits:1}");
+    var group = new TermQuery(new Term("group", "0"));
+    var id = new TermQuery(new Term("id", "102"));
+    var uniqueFirst =
+        new BooleanQuery.Builder().add(id, Occur.FILTER).add(group, Occur.FILTER).build();
+    var groupFirst =
+        new BooleanQuery.Builder().add(group, Occur.FILTER).add(id, Occur.FILTER).build();
+    var expected = exhaustive(uniqueFirst);
+    assertThat(expected).hasSize(1);
+    assertThat(exhaustive(groupFirst)).isEqualTo(expected);
+
+    try (var control = RankedVectorCursor.open(this.searcher, "v", TARGET, uniqueFirst, config)) {
+      assertThat(drain(control, 1, 1)).isEqualTo(expected);
+      assertThat(control.cachedNodes()).isEqualTo(1);
+    }
+
+    try (var reordered = RankedVectorCursor.open(this.searcher, "v", TARGET, groupFirst, config)) {
+      assertThat(drain(reordered, 1, 1)).isEqualTo(expected);
+      assertThat(reordered.cachedNodes()).isEqualTo(1);
+    }
+  }
+
+  @Test
   public void open_rareRequiredTerm_scoresOnlyBoundedLead() throws Exception {
     var filter =
         new BooleanQuery.Builder()

@@ -34,6 +34,7 @@ import com.xgen.mongot.index.lucene.searcher.LuceneSearcherManager;
 import com.xgen.mongot.index.lucene.searcher.QueryCacheProvider;
 import com.xgen.mongot.index.lucene.util.LuceneDocumentIdEncoder;
 import com.xgen.mongot.index.lucene.writer.SingleLuceneIndexWriter;
+import com.xgen.mongot.index.query.DeadlineExceededException;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.MaterializedVectorSearchQuery;
 import com.xgen.mongot.index.query.QueryExecutionContext;
@@ -252,11 +253,45 @@ public class LuceneVectorIndexReaderTest {
     }
 
     @Test
+    public void query_deadlineExpiresWithBufferedSuffix_rejectsNextPage() throws Exception {
+      var parsed = indexNativeStream(16);
+      var query =
+          new MaterializedVectorSearchQuery(parsed, parsed.criteria().queryVector().orElseThrow());
+      var options = new QueryCursorOptions(Optional.empty(), Optional.of(16), false);
+      long deadline = System.currentTimeMillis() + 3000;
+      try (var producer =
+          this.reader.query(
+                  query,
+                  QueryExecutionContext.withDeadline(Optional.of(deadline)),
+                  options,
+                  BatchSizeStrategySelector.forQuery(parsed, options),
+                  QueryOptimizationFlags.DEFAULT_OPTIONS)
+              .vectorBatchProducer) {
+        var bytes = Bytes.ofBytes(256);
+        producer.execute(bytes, options);
+        var first = producer.getNextBatch(bytes);
+        assertThat(first).isNotEmpty();
+        assertThat(first.size()).isLessThan(16);
+        assertThat(producer.isExhausted()).isFalse();
+        // The native deadline is absolute. Expire it after ranking and the BSON byte cutoff.
+        Thread.sleep(Math.max(0, deadline - System.currentTimeMillis() + 1));
+        assertThat(new DeadlineQueryTimeout(deadline).shouldExit()).isTrue();
+
+        Assert.assertThrows(
+            DeadlineExceededException.class,
+            () -> {
+              producer.execute(bytes, options);
+              producer.getNextBatch(bytes);
+            });
+      }
+    }
+
+    @Test
     public void query_zeroSizedGetMoreAfterByteCut_preservesContinuation() throws Exception {
       assertNativeStreamDrain(64, true);
     }
 
-    private void assertNativeStreamDrain(int total, boolean requestEmptyBatch) throws Exception {
+    private VectorSearchQuery indexNativeStream(int total) throws Exception {
       var path = FieldPath.parse("unquantized.vector.path");
       String field = FieldName.TypeField.KNN_VECTOR.getLuceneFieldName(path, Optional.empty());
       for (int id = 0; id < total; id++) {
@@ -271,10 +306,13 @@ public class LuceneVectorIndexReaderTest {
       }
       this.writer.commit();
       this.reader.refresh();
-      var parsed =
-          VectorSearchQuery.fromBson(
-              BsonDocument.parse(
-                  "{index:'i',path:'unquantized.vector.path',queryVector:[1,0,1],stream:true}"));
+      return VectorSearchQuery.fromBson(
+          BsonDocument.parse(
+              "{index:'i',path:'unquantized.vector.path',queryVector:[1,0,1],stream:true}"));
+    }
+
+    private void assertNativeStreamDrain(int total, boolean requestEmptyBatch) throws Exception {
+      var parsed = indexNativeStream(total);
       var options = new QueryCursorOptions(Optional.empty(), Optional.of(Integer.MAX_VALUE), false);
       var strategy = BatchSizeStrategySelector.forQuery(parsed, options);
       var query =

@@ -12,6 +12,7 @@ import com.xgen.mongot.config.manager.DefaultConfigManager;
 import com.xgen.mongot.config.manager.QuarantinedIndex;
 import com.xgen.mongot.cursor.CursorQuery;
 import com.xgen.mongot.cursor.batch.QueryCursorOptions;
+import com.xgen.mongot.cursor.serialization.MongotCursorBatch;
 import com.xgen.mongot.featureflag.Feature;
 import com.xgen.mongot.featureflag.FeatureFlags;
 import com.xgen.mongot.featureflag.dynamic.DynamicFeatureFlagConfig;
@@ -22,6 +23,7 @@ import com.xgen.mongot.index.IndexMetricValuesSupplier;
 import com.xgen.mongot.index.SearchIndexReader;
 import com.xgen.mongot.index.SearchIndexReader.QuerySnapshot;
 import com.xgen.mongot.index.SearchIndexReader.SearchProducerAndMetaResults;
+import com.xgen.mongot.index.Variables;
 import com.xgen.mongot.index.definition.IndexDefinitionGeneration;
 import com.xgen.mongot.index.lucene.field.FieldName;
 import com.xgen.mongot.index.lucene.vector.Similarity;
@@ -63,6 +65,7 @@ import com.xgen.mongot.standalone.grpc.UpdateIndexRequest;
 import com.xgen.mongot.standalone.grpc.UpsertRequest;
 import com.xgen.mongot.standalone.runtime.StandaloneRuntime;
 import com.xgen.mongot.util.Bytes;
+import com.xgen.mongot.util.bson.BsonArrayBuilder;
 import com.xgen.mongot.util.bson.BsonVectorParser;
 import com.xgen.mongot.util.bson.FloatVector;
 import com.xgen.mongot.util.bson.Vector;
@@ -6440,6 +6443,83 @@ public class StandaloneGrpcServerTest {
   }
 
   @Test
+  public void getMore_hitFitsOnlyWithoutFirstBatchMetadata_returnsHitForEitherPartitionLayout()
+      throws Exception {
+    Similarity.load();
+    try (var f = new Fixture(data())) {
+      var manager = new NativeCursorManager(f.runtime.cursors());
+      var options = new QueryCursorOptions(Optional.empty(), Optional.of(1), false);
+      var flags = QueryOptimizationFlags.DEFAULT_OPTIONS;
+      for (int partitions : List.of(2, 1)) {
+        String name = "metadata-boundary-" + partitions;
+        var id =
+            f.create(
+                name,
+                "{numPartitions:"
+                    + partitions
+                    + ",storedSource:true,mappings:{fields:{v:{type:'vector',"
+                    + "numDimensions:2,similarity:'euclidean'}}}}");
+        f.upsert(id, "{_id:0,v:[1,0],body:'" + "x".repeat(256) + "'}");
+        var index = f.runtime.reads().resolve(id, "").getDefinition();
+        var query =
+            new CursorQuery.Search(
+                SearchQuery.fromBson(
+                    BsonDocument.parse(
+                        "{index:'"
+                            + name
+                            + "',returnStoredSource:true,"
+                            + "vectorSearch:{path:'v',queryVector:[1,0],stream:true}}"),
+                    flags));
+        var control =
+            manager.newCursor(
+                index.getDatabase(),
+                index.getLastObservedCollectionName(),
+                index.getCollectionUuid(),
+                Optional.empty(),
+                query,
+                options,
+                flags,
+                Optional.empty());
+        var expected =
+            manager.getNextBatch(control.cursorId, Bytes.ofMebi(1), options).batch.asArray();
+        var measured = BsonArrayBuilder.unlimited();
+        assertThat(expected).hasSize(1);
+        assertThat(measured.append((RawBsonDocument) expected.getFirst())).isTrue();
+        var limit =
+            measured
+                .getDataSize()
+                .add(MongotCursorBatch.calculateEmptyBatchSize(Optional.empty(), Optional.empty()));
+        var cursor =
+            manager.newCursor(
+                index.getDatabase(),
+                index.getLastObservedCollectionName(),
+                index.getCollectionUuid(),
+                Optional.empty(),
+                query,
+                options,
+                flags,
+                Optional.empty());
+        var initialBytes =
+            limit.subtract(
+                MongotCursorBatch.calculateEmptyBatchSize(
+                    Optional.of(new Variables(cursor.metaResults).toRawBson()), Optional.empty()));
+        assertThat(initialBytes.toBytes()).isLessThan(measured.getDataSize().toBytes());
+
+        var first = manager.getNextBatch(cursor.cursorId, initialBytes, options);
+        assertThat(first.batch.asArray()).isEmpty();
+        assertThat(first.exhausted).isFalse();
+        var factory =
+            new GetMoreCommand.Factory(
+                manager, limit, new MetricsFactory("test", new SimpleMeterRegistry()));
+        var result = factory.create(BsonDocument.parse("{getMore:" + cursor.cursorId + "}")).run();
+
+        assertThat(result.getDocument("cursor").getArray("nextBatch")).isEqualTo(expected);
+        assertThat(f.hasOpenCursors(id)).isFalse();
+      }
+    }
+  }
+
+  @Test
   public void getMore_nativeDeepStreamWithOversizedStoredSource_retiresCursor() throws Exception {
     Similarity.load();
     try (var f = new Fixture(data())) {
@@ -6526,6 +6606,66 @@ public class StandaloneGrpcServerTest {
                   .build());
       assertThat(totalCount(page)).isEqualTo(0);
       assertStreamMatches(f, false, page, new BitSet(), 1);
+      assertThat(f.hasOpenCursors(id)).isFalse();
+    }
+  }
+
+  @Test
+  public void search_deepNumericInFilter_matchesExactSearchAndMetadata() throws Exception {
+    assertDeepCompoundFilter("{in:{path:'price',value:[2,4,6]}}", false);
+  }
+
+  @Test
+  public void vectorSearch_deepNumericInFilter_matchesExactSearchAcrossPages() throws Exception {
+    Similarity.load();
+    try (var f = new Fixture(data())) {
+      String id = createStreamIndex(f, true, 2, true);
+      f.upsert(id, "{_id:0,v:[1,0],price:18}");
+      f.upsert(id, "{_id:1,v:[2,0],price:[7,18]}");
+      f.upsert(id, "{_id:2,v:[3,0],price:30}");
+      f.upsert(id, "{_id:3,price:7}");
+      var expected = new BitSet();
+      expected.set(0, 2);
+      String query = "{path:'v',queryVector:[1,0],filter:{price:{$in:[7,18]}},%s}";
+      var request = QueryRequest.newBuilder().setIndexId(id).setBatchSize(1);
+      var exact =
+          f.queries.vectorSearch(
+              request.setQueryBson(bson(query.formatted("exact:true,limit:4"))).build());
+      assertStreamMatches(f, true, exact, expected, 1);
+
+      var stream =
+          f.queries.vectorSearch(
+              request.setQueryBson(bson(query.formatted("stream:true"))).build());
+
+      assertStreamMatches(f, true, stream, expected, 1);
+    }
+  }
+
+  @Test
+  public void search_firstBatchLargerThanDiscoveryCap_deliversBufferedHitBeforeCapError()
+      throws Exception {
+    Similarity.load();
+    try (var f = new Fixture(data())) {
+      String id = createStreamIndex(f, false, 1);
+      upsertStreamVectors(f, id, 3);
+      var request =
+          streamRequest(id, false, "{initialScoreBudget:1,lookaheadHits:1,maxCachedNodes:1}");
+      var control = f.queries.search(request);
+      var expected = hitIds(new RawBsonDocument(control.getBatchBson().toByteArray()));
+      assertThat(expected).hasSize(1);
+      f.queries.killCursor(
+          KillCursorRequest.newBuilder().setCursorId(control.getCursorId()).build());
+
+      var first = f.queries.search(request.toBuilder().setBatchSize(2).build());
+
+      assertThat(hitIds(new RawBsonDocument(first.getBatchBson().toByteArray())))
+          .isEqualTo(expected);
+      assertThat(first.getCursorId()).isNotEqualTo(0L);
+      var error =
+          assertThrows(
+              StatusRuntimeException.class,
+              () -> f.queries.getMore(streamPage(first.getCursorId(), 1)));
+      assertThat(error).hasMessageThat().contains("maxCachedNodes=1");
       assertThat(f.hasOpenCursors(id)).isFalse();
     }
   }
