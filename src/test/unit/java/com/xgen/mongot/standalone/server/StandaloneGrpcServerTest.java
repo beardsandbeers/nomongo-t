@@ -6304,13 +6304,20 @@ public class StandaloneGrpcServerTest {
 
   private static String createStreamIndex(Fixture f, boolean vectorStage, int partitions)
       throws Exception {
+    return createStreamIndex(f, vectorStage, partitions, false);
+  }
+
+  private static String createStreamIndex(
+      Fixture f, boolean vectorStage, int partitions, boolean withFilters) throws Exception {
     if (!vectorStage) {
       return f.create(
           "stream-search",
           "{numPartitions:"
               + partitions
               + ",mappings:{dynamic:false,fields:{v:{type:'vector',numDimensions:2,"
-              + "similarity:'euclidean'}}}}");
+              + "similarity:'euclidean'}"
+              + (withFilters ? ",price:{type:'number'},tag:{type:'token'}" : "")
+              + "}}}");
     }
     var id =
         f.catalog
@@ -6323,7 +6330,11 @@ public class StandaloneGrpcServerTest {
                             "{numPartitions:"
                                 + partitions
                                 + ",fields:[{type:'vector',path:'v',numDimensions:2,"
-                                + "similarity:'euclidean'}]}"))
+                                + "similarity:'euclidean'}"
+                                + (withFilters
+                                    ? ",{type:'filter',path:'price'},{type:'filter',path:'tag'}"
+                                    : "")
+                                + "]}"))
                     .build())
             .getIndexId();
     f.ready(id, 1);
@@ -6370,6 +6381,156 @@ public class StandaloneGrpcServerTest {
       var metadata = new RawBsonDocument(first.getMetadataBson().toByteArray());
       assertCompleteStream(f, false, first, 512, 97);
       assertThat(metadata.getDocument("count").getInt64("total").getValue()).isEqualTo(512);
+    }
+  }
+
+  @Test
+  public void search_filteredStream_countsAndDrainsMatchingLiveVectorsAcrossRefresh()
+      throws Exception {
+    assertFilteredStream(false, 1);
+  }
+
+  @Test
+  public void search_partitionedFilteredStream_countsAndDrainsMatchingLiveVectorsAcrossRefresh()
+      throws Exception {
+    assertFilteredStream(false, 2);
+  }
+
+  @Test
+  public void vectorSearch_partitionedFilteredStream_drainsMatchingLiveVectorsAcrossRefresh()
+      throws Exception {
+    assertFilteredStream(true, 2);
+  }
+
+  private static long totalCount(QueryResponse response) {
+    return new RawBsonDocument(response.getMetadataBson().toByteArray())
+        .getDocument("count")
+        .getInt64("total")
+        .getValue();
+  }
+
+  private void assertFilteredStream(boolean vectorStage, int partitions) throws Exception {
+    Similarity.load();
+    try (var f = new Fixture(data())) {
+      int size = 384;
+      String id = createStreamIndex(f, vectorStage, partitions, true);
+      var docs =
+          UpsertRequest.newBuilder()
+              .setIndexId(id)
+              .setWriteConcern(DocumentWriteConcern.DOCUMENT_WRITE_CONCERN_VISIBLE);
+      var expected = new BitSet(size);
+      var disjunction = new BitSet(size);
+      for (int i = 0; i < size; i++) {
+        boolean hasVector = i % 5 != 0;
+        boolean hasPrice = i % 7 != 0;
+        boolean hasTag = i % 11 != 0;
+        boolean blue = i % 2 == 0;
+        int price = i % 13;
+        docs.addDocumentsBson(
+            bson(
+                "{_id:"
+                    + i
+                    + (hasVector ? ",v:[" + (i + 1) + ",0]" : "")
+                    + (hasPrice ? ",price:" + price : "")
+                    + (hasTag ? ",tag:'" + (blue ? "blue" : "red") + "'" : "")
+                    + "}"));
+        if (hasVector && hasPrice && hasTag && blue && price >= 3 && price <= 8) {
+          expected.set(i);
+        }
+        if (hasVector
+            && hasPrice
+            && price >= 4
+            && price != 7
+            && ((hasTag && !blue) || price == 6)) {
+          disjunction.set(i);
+        }
+      }
+      assertThat(f.docs.upsert(docs.build()).getIndexedCount()).isEqualTo(size);
+      f.docs.delete(
+          DeleteRequest.newBuilder()
+              .setIndexId(id)
+              .addIdsBson(bson("{_id:4}"))
+              .setWriteConcern(DocumentWriteConcern.DOCUMENT_WRITE_CONCERN_VISIBLE)
+              .build());
+      expected.clear(4);
+      String filter =
+          vectorStage
+              ? "{tag:'%s',price:{$gte:3,$lte:8}}"
+              : "{compound:{filter:[{equals:{path:'tag',value:'%s'}},"
+                  + "{range:{path:'price',gte:3,lte:8}}]}}";
+      String criteria = "{path:'v',queryVector:[1,0],stream:true,filter:" + filter + "}";
+      String body = vectorStage ? criteria : "{vectorSearch:" + criteria + ",count:{type:'total'}}";
+      var request = QueryRequest.newBuilder().setIndexId(id).setBatchSize(1);
+      String otherFilter =
+          vectorStage
+              ? "{$and:[{$or:[{tag:'red'},{price:6}]},{price:{$gte:4}},{price:{$ne:7}}]}"
+              : "{compound:{should:[{equals:{path:'tag',value:'red'}},"
+                  + "{equals:{path:'price',value:6}}],"
+                  + "minimumShouldMatch:1,filter:[{range:{path:'price',gte:4}}],"
+                  + "mustNot:[{equals:{path:'price',value:7}}]}}";
+      String otherCriteria = "{path:'v',queryVector:[1,0],stream:true,filter:" + otherFilter + "}";
+      var otherRequest =
+          request
+              .setQueryBson(
+                  bson(
+                      vectorStage
+                          ? otherCriteria
+                          : "{vectorSearch:" + otherCriteria + ",count:{type:'total'}}"))
+              .build();
+      var other =
+          vectorStage ? f.queries.vectorSearch(otherRequest) : f.queries.search(otherRequest);
+      if (!vectorStage) {
+        assertThat(totalCount(other)).isEqualTo(disjunction.cardinality());
+      }
+      assertStreamMatches(f, vectorStage, other, disjunction, 5);
+      var absent = request.setQueryBson(bson(body.formatted("green"))).build();
+      var empty = vectorStage ? f.queries.vectorSearch(absent) : f.queries.search(absent);
+      assertStreamMatches(f, vectorStage, empty, new BitSet(), 1);
+      if (!vectorStage) {
+        assertThat(totalCount(empty)).isEqualTo(0);
+        var meta = metaRequest(body.formatted("blue")).toBuilder().setTargetIndexId(id);
+        assertThat(
+                metadata(f.queries.searchMeta(meta.build()))
+                    .getDocument("count")
+                    .getInt64("total")
+                    .getValue())
+            .isEqualTo(expected.cardinality());
+        String lowerBound =
+            "{vectorSearch:"
+                + criteria.formatted("blue")
+                + ",count:{type:'lowerBound',threshold:%d}}";
+        for (int threshold : List.of(1, size)) {
+          var count =
+              metadata(
+                      f.queries.searchMeta(
+                          meta.setQueryBson(bson(lowerBound.formatted(threshold))).build()))
+                  .getDocument("count")
+                  .getInt64("lowerBound")
+                  .getValue();
+          assertThat(count).isAtLeast((long) Math.min(threshold, expected.cardinality()));
+          assertThat(count).isAtMost((long) expected.cardinality());
+        }
+      }
+
+      var matching = request.setQueryBson(bson(body.formatted("blue"))).build();
+      var first = vectorStage ? f.queries.vectorSearch(matching) : f.queries.search(matching);
+      assertThat(first.getCursorId()).isNotEqualTo(0);
+      if (!vectorStage) {
+        assertThat(totalCount(first)).isEqualTo(expected.cardinality());
+      }
+      f.upsert(id, "{_id:16,v:[17,0],price:3,tag:'red'}");
+      f.upsert(id, "{_id:17,v:[18,0],price:3,tag:'blue'}");
+      f.upsert(id, "{_id:1000,v:[1001,0],price:8,tag:'blue'}");
+      assertStreamMatches(f, vectorStage, first, expected, 7);
+      expected.clear(16);
+      expected.set(17);
+      expected.set(1000);
+      var fresh = vectorStage ? f.queries.vectorSearch(matching) : f.queries.search(matching);
+      if (!vectorStage) {
+        assertThat(totalCount(fresh)).isEqualTo(expected.cardinality());
+      }
+      assertStreamMatches(f, vectorStage, fresh, expected, 13);
+      assertThat(f.hasOpenCursors(id)).isFalse();
     }
   }
 
@@ -6448,16 +6609,23 @@ public class StandaloneGrpcServerTest {
 
   private static void assertCompleteStream(
       Fixture f, boolean vectorStage, QueryResponse first, int count, int batchSize) {
-    var seen = new BitSet(count);
+    var expected = new BitSet(count);
+    expected.set(0, count);
+    assertStreamMatches(f, vectorStage, first, expected, batchSize);
+  }
+
+  private static void assertStreamMatches(
+      Fixture f, boolean vectorStage, QueryResponse first, BitSet expected, int batchSize) {
+    var seen = new BitSet();
     String score = vectorStage ? "$vectorSearchScore" : "$searchScore";
     @Var var page = first;
-    for (int i = 0; i <= count; i++) {
+    for (int i = 0; i <= expected.cardinality(); i++) {
       var batch = new RawBsonDocument(page.getBatchBson().toByteArray());
       for (var hit : batch.getArray("results")) {
         var doc = hit.asDocument();
         int id = doc.getNumber("_id").intValue();
         assertThat(id).isAtLeast(0);
-        assertThat(id).isLessThan(count);
+        assertWithMessage("unexpected document %s", id).that(expected.get(id)).isTrue();
         assertWithMessage("duplicate document %s", id).that(seen.get(id)).isFalse();
         seen.set(id);
         float squaredDistance = (float) id * id;
@@ -6473,7 +6641,7 @@ public class StandaloneGrpcServerTest {
               .getMore(streamPage(page.getCursorId(), batchSize));
     }
     assertThat(page.getCursorId()).isEqualTo(0);
-    assertThat(seen.cardinality()).isEqualTo(count);
+    assertThat(seen).isEqualTo(expected);
   }
 
   @Test

@@ -83,7 +83,7 @@ class LuceneSearchManagerFactory {
 
     Count count = operatorQuery.count();
     if (operatorQuery.operator() instanceof VectorSearchOperator vectorSearchOperator) {
-      return newCachingVectorQueryManager(luceneQuery, vectorSearchOperator.criteria());
+      return newCachingVectorQueryManager(luceneQuery, vectorSearchOperator.criteria(), count);
     }
 
     return new MeteredLuceneSearchManager<>(
@@ -92,14 +92,14 @@ class LuceneSearchManagerFactory {
   }
 
   private LuceneSearchManager<QueryInfo> newCachingVectorQueryManager(
-      Query luceneQuery, VectorSearchCriteria criteria) {
+      Query luceneQuery, VectorSearchCriteria criteria, Count count) {
 
     VectorQuantization quantization = this.resolveQuantization(luceneQuery, criteria.path());
     boolean requiresRescoring = requiresRescoring(criteria, quantization);
     boolean requiresNestedAvgRescoring = requiresNestedAvgRescoring(criteria);
     LuceneSearchManager<QueryInfo> innerSearchManager =
         criteria.isUnboundedStream()
-            ? new LuceneStreamingSearchManager(luceneQuery)
+            ? new LuceneStreamingSearchManager(luceneQuery, Optional.of(count))
             : new LuceneCachingVectorSearchManager(
                 luceneQuery,
                 criteria,
@@ -119,7 +119,7 @@ class LuceneSearchManagerFactory {
     boolean requiresNestedAvgRescoring = requiresNestedAvgRescoring(criteria);
     LuceneSearchManager<QueryInfo> innerSearchManager =
         criteria.isUnboundedStream()
-            ? new LuceneStreamingSearchManager(luceneQuery)
+            ? new LuceneStreamingSearchManager(luceneQuery, Optional.empty())
             : new LuceneVectorSearchManager(
                 luceneQuery,
                 criteria,

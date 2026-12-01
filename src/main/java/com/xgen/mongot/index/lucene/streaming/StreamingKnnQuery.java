@@ -43,6 +43,8 @@ public final class StreamingKnnQuery {
   /** The search batch producer pins this reader until cursor close. */
   public interface Resumable {
     RankedVectorCursor openOnPinnedReader(IndexSearcher searcher) throws IOException;
+
+    TotalHits countMatches(IndexSearcher searcher, long stopAfter) throws IOException;
   }
 
   /** Query that can collect a candidate pool on one pinned leaf. */
@@ -95,6 +97,12 @@ public final class StreamingKnnQuery {
         String field, float[] target, int k, @Nullable Query filter, StreamingOptions options) {
       super(field, target.clone(), k, filter);
       this.options = options;
+    }
+
+    @Override
+    public TotalHits countMatches(IndexSearcher searcher, long stopAfter) throws IOException {
+      return StreamingMatchCount.count(
+          searcher, getField(), VectorEncoding.FLOAT32, getFilter(), stopAfter);
     }
 
     @Override
@@ -158,6 +166,12 @@ public final class StreamingKnnQuery {
         String field, byte[] target, int k, @Nullable Query filter, StreamingOptions options) {
       super(field, target.clone(), k, filter);
       this.options = options;
+    }
+
+    @Override
+    public TotalHits countMatches(IndexSearcher searcher, long stopAfter) throws IOException {
+      return StreamingMatchCount.count(
+          searcher, getField(), VectorEncoding.BYTE, getFilter(), stopAfter);
     }
 
     @Override

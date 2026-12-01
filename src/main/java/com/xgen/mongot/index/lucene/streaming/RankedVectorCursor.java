@@ -418,7 +418,8 @@ public final class RankedVectorCursor implements Closeable {
                 if (state.filter == CandidateFilter.NONE) {
                   return state;
                 }
-                var small = CandidateFilter.smallLead(ctx, filter, smallSetLimit);
+                var small =
+                    CandidateFilter.smallLead(ctx, filter, smallSetLimit, membershipTimeout);
                 if (this.plan != null && (small != null || vectors.graph().size() == 0)) {
                   state.scanVectors = vectors.values().iterator();
                   state.scan =
@@ -704,7 +705,9 @@ public final class RankedVectorCursor implements Closeable {
     doc.put("rescoreAll", BsonBoolean.valueOf(this.options.rescoreAll()));
     if (this.options.deep()) {
       doc.put("reservedMemoryBytes", new BsonInt64(this.memory.bytes()));
-      doc.put("hotQueueEntriesPerLeaf", new BsonInt32(this.queueEntries));
+      if (this.spillEnabled) {
+        doc.put("hotQueueEntriesPerLeaf", new BsonInt32(this.queueEntries));
+      }
     }
     if (execution) {
       // Segment counters reflect complete slices, including for explain on a live paged cursor.

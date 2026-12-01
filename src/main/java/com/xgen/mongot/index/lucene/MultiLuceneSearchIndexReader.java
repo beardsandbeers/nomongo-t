@@ -18,6 +18,7 @@ import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.index.lucene.facet.TokenFacetsStateCache;
 import com.xgen.mongot.index.lucene.query.MoreLikeThisQueryFactory.TermSelection;
 import com.xgen.mongot.index.query.CollectorQuery;
+import com.xgen.mongot.index.query.DeadlineExceededException;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.OperatorQuery;
 import com.xgen.mongot.index.query.Query;
@@ -209,12 +210,18 @@ public class MultiLuceneSearchIndexReader implements SearchIndexReader {
             ? new EmptySearchBatchProducer()
             : new SearchMergingBatchProducer(searchBatchProducers, vectorLimit(query));
     BatchProducer searchBatchProducer =
-        (this.shouldCollectMultiPartitionEmptyBatchProducer || snapshots.isPresent())
-            ? wrapWithAdditionalClosers(searchMergingBatchProducer, extraBatchProducersToClose)
-            : searchMergingBatchProducer;
+        wrapWithAdditionalClosers(searchMergingBatchProducer, extraBatchProducersToClose);
     // Vector search query or operator query doesn't have facet at all.
     return new SearchProducerAndMetaResults(
         searchBatchProducer, MetaResults.mergeCountResult(metaResultsList));
+  }
+
+  // A metadata-only deep search returns an empty producer owning the partition searcher.
+  private static boolean isDeepOperator(Query query) {
+    return query instanceof OperatorQuery operator
+        && operator.operator()
+            instanceof com.xgen.mongot.index.query.operators.VectorSearchOperator vector
+        && vector.criteria().isUnboundedStream();
   }
 
   private static long vectorLimit(Query query) {
@@ -324,9 +331,7 @@ public class MultiLuceneSearchIndexReader implements SearchIndexReader {
               ? new EmptySearchBatchProducer()
               : new SearchMergingBatchProducer(searchBatchProducers);
       BatchProducer searchBatchProducer =
-          (this.shouldCollectMultiPartitionEmptyBatchProducer || snapshots.isPresent())
-              ? wrapWithAdditionalClosers(searchMergingBatchProducer, extraBatchProducersToClose)
-              : searchMergingBatchProducer;
+          wrapWithAdditionalClosers(searchMergingBatchProducer, extraBatchProducersToClose);
       BatchProducer mergedMetaProducer;
       if (!facetBatchProducers.isEmpty()) {
         mergedMetaProducer = FacetMergingBatchProducer.create(facetBatchProducers);
@@ -608,16 +613,14 @@ public class MultiLuceneSearchIndexReader implements SearchIndexReader {
       BatchProducer producer,
       List<LuceneSearchBatchProducer> searchBatchProducers,
       List<BatchProducer> extraBatchProducersToClose,
-      boolean pinned) {
+      boolean retainEmptyProducer) {
     Objects.requireNonNull(producer, "producer");
     BatchProducer unwrapped =
         producer instanceof MeteredBatchProducer metered ? metered.unwrap() : producer;
     if (unwrapped instanceof LuceneSearchBatchProducer luceneSearchBatchProducer) {
       searchBatchProducers.add(luceneSearchBatchProducer);
-    } else {
-      if (this.shouldCollectMultiPartitionEmptyBatchProducer || pinned) {
-        extraBatchProducersToClose.add(producer);
-      }
+    } else if (this.shouldCollectMultiPartitionEmptyBatchProducer || retainEmptyProducer) {
+      extraBatchProducersToClose.add(producer);
     }
   }
 
@@ -754,7 +757,7 @@ public class MultiLuceneSearchIndexReader implements SearchIndexReader {
           result.searchBatchProducer,
           searchBatchProducers,
           extraBatchProducersToClose,
-          snapshots.isPresent());
+          snapshots.isPresent() || isDeepOperator(query));
 
       metaResultsList.add(result.metaResults);
     }
@@ -789,7 +792,7 @@ public class MultiLuceneSearchIndexReader implements SearchIndexReader {
           result.searchBatchProducer,
           searchBatchProducers,
           extraBatchProducersToClose,
-          snapshots.isPresent());
+          snapshots.isPresent() || isDeepOperator(query));
       if (result.metaBatchProducer
           instanceof LuceneFacetCollectorMetaBatchProducer facetMetaBatchProducer) {
         facetBatchProducers.add(facetMetaBatchProducer);
@@ -815,9 +818,11 @@ public class MultiLuceneSearchIndexReader implements SearchIndexReader {
       case InvalidQueryException invalidQueryException -> throw invalidQueryException;
       case InterruptedException interruptedException -> throw interruptedException;
       // Command handlers distinguish analyzer limits and cancellation from internal failures.
+      case QueryCancellation.OwnerClosedException closed -> throw closed;
+      case RegexInterruptedException interrupted -> throw interrupted;
+      case DeadlineExceededException deadline -> throw deadline;
       case RegexLimitExceededException regexLimitExceededException ->
           throw regexLimitExceededException;
-      case RegexInterruptedException regexInterruptedException -> throw regexInterruptedException;
       case RuntimeException runtimeException when pinned -> throw runtimeException;
       default -> throw new RuntimeException(e);
     }

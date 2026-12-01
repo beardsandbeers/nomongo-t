@@ -10,12 +10,19 @@ final class DeepStreamMemory implements AutoCloseable {
   private long reserved;
 
   void reserve(long bytes) throws VectorStreamResourceLimitException {
+    if (!tryReserve(bytes)) {
+      throw new VectorStreamResourceLimitException("Deep vector stream memory quota exceeded");
+    }
+  }
+
+  boolean tryReserve(long bytes) {
     synchronized (DeepStreamMemory.class) {
       if (bytes > LIMIT - total) {
-        throw new VectorStreamResourceLimitException("Deep vector stream memory quota exceeded");
+        return false;
       }
       total += bytes;
       this.reserved += bytes;
+      return true;
     }
   }
 

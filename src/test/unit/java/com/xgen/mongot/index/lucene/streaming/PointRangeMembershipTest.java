@@ -41,6 +41,14 @@ public class PointRangeMembershipTest {
 
         assertThrows(DeadlineExceededException.class, () -> membership.test(docs, interrupted));
         assertThat(interrupted[0]).isFalse();
+
+        expired.set(false);
+        try (var memory = new DeepStreamMemory()) {
+          var counting =
+              PointRangeMembership.compile(leaf, range, () -> expired.getAndSet(true), memory);
+          assertThrows(DeadlineExceededException.class, () -> counting.test(docs, interrupted));
+          assertThat(memory.bytes()).isGreaterThan(0L);
+        }
       }
     }
   }

@@ -8,6 +8,7 @@ import com.xgen.mongot.catalog.InitializedIndexCatalog;
 import com.xgen.mongot.cursor.batch.BatchCursorOptions;
 import com.xgen.mongot.cursor.batch.QueryCursorOptions;
 import com.xgen.mongot.index.IndexUnavailableException;
+import com.xgen.mongot.index.InitializedIndex;
 import com.xgen.mongot.index.ReaderClosedException;
 import com.xgen.mongot.index.lucene.explain.tracing.ExplainQueryState;
 import com.xgen.mongot.index.query.InvalidQueryException;
@@ -29,11 +30,10 @@ import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Collection;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
-import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
@@ -65,8 +65,10 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
   // Opens on a generation can run concurrently. Retirement waits for their IDs to be published
   // without taking the process-wide write lock or blocking pages on unrelated indexes.
   private final Striped<ReadWriteLock> registrations = Striped.lazyWeakReadWriteLock(1024);
-  // A detached manager remains owned by shutdown until its in-flight producers have closed.
-  private final Set<IndexCursorManager> retiring = ConcurrentHashMap.newKeySet();
+  // Shared by concurrent retirement callers until all producers have released their readers.
+  private final ConcurrentHashMap<GenerationId, CompletableFuture<Void>> retiring =
+      new ConcurrentHashMap<>();
+  private volatile boolean shutdownRequested;
 
   private java.util.function.Predicate<org.bson.types.ObjectId> namespaceAccess = id -> true;
 
@@ -218,9 +220,7 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
         throw new IllegalArgumentException(
             "Query index name does not match the requested generation");
       }
-      var manager =
-          this.indexManagers.computeIfAbsent(
-              generationId, unused -> new IndexCursorManagerImpl(index, this.cursorFactory));
+      var manager = managerFor(generationId, index);
       var definition = generation.getDefinition();
       var cursor =
           manager.createCursor(
@@ -345,8 +345,9 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
   @Override
   public boolean hasOpenCursors(GenerationId indexGenerationId) {
     return this.getIndexManager(indexGenerationId)
-        .map(IndexCursorManager::hasOpenCursors)
-        .orElse(Boolean.FALSE);
+            .map(IndexCursorManager::hasOpenCursors)
+            .orElse(false)
+        || this.retiring.containsKey(indexGenerationId);
   }
 
   @Override
@@ -392,40 +393,48 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
    */
   @Override
   public void killIndexCursors(GenerationId indexGenerationId) {
-    IndexCursorManager manager;
     try (var ignored = LockGuard.with(this.sharedLock)) {
       ensureOpen("killIndexCursors");
-      // Stop active pages even if an opening cursor still holds the registration lock.
-      getIndexManager(indexGenerationId).ifPresent(IndexCursorManager::requestCloseAll);
-      try (var registration =
-          LockGuard.with(this.registrations.get(indexGenerationId).writeLock())) {
-        manager = this.indexManagers.remove(indexGenerationId);
-        if (manager == null) {
-          return;
-        }
-        this.retiring.add(manager);
+      var completion = new CompletableFuture<Void>();
+      var existing = this.retiring.putIfAbsent(indexGenerationId, completion);
+      if (existing != null) {
+        existing.join();
+        return;
       }
-    }
-    try {
-      // Cover cursors that finished registering while retirement waited.
-      manager.requestCloseAll();
-      Collection<Long> killedIds = manager.killAll();
-      killedIds.forEach(this.cursorToIndex::remove);
-      killedIds.forEach(this.directCursorIds::remove);
-    } finally {
-      this.retiring.remove(manager);
+      try {
+        // Signal before waiting for opens that already hold the registration lock.
+        getIndexManager(indexGenerationId).ifPresent(IndexCursorManager::requestCloseAll);
+        IndexCursorManager manager;
+        try (var registration =
+            LockGuard.with(this.registrations.get(indexGenerationId).writeLock())) {
+          manager = this.indexManagers.remove(indexGenerationId);
+        }
+        if (manager != null) {
+          manager.requestCloseAll();
+          Collection<Long> killedIds = manager.killAll();
+          killedIds.forEach(this.cursorToIndex::remove);
+          killedIds.forEach(this.directCursorIds::remove);
+        }
+        completion.complete(null);
+      } catch (RuntimeException | Error failure) {
+        completion.completeExceptionally(failure);
+        throw failure;
+      } finally {
+        this.retiring.remove(indexGenerationId, completion);
+      }
     }
   }
 
   @Override
   public void close() {
     LOG.info("Shutting down.");
+    this.shutdownRequested = true;
+    this.indexManagers.values().forEach(IndexCursorManager::requestCloseAll);
     // we first wait for idleCursorKiller to finish as it requires the manager to be open.
     Executors.shutdownOrFail(this.idleCursorKiller);
 
     try (var ignored = LockGuard.with(this.exclusiveLock)) {
-      var managers = new HashSet<>(this.indexManagers.values());
-      managers.addAll(this.retiring);
+      var managers = this.indexManagers.values();
       managers.forEach(IndexCursorManager::requestCloseAll);
       managers.forEach(IndexCursorManager::killAll);
       this.nullIndexManager.killAll();
@@ -476,7 +485,8 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
       UUID uuid,
       Optional<String> view,
       Query query,
-      Optional<SearchEnvoyMetadata> metadata) {
+      Optional<SearchEnvoyMetadata> metadata)
+      throws IndexUnavailableException {
     if (metadata.isPresent() && metadata.get().getRoutedFromAnotherShard()) {
       LOG.atTrace()
           .addKeyValue("searchEnvoyMetadata", metadata.get())
@@ -504,8 +514,7 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
       }
       var initialized = this.initializedIndexCatalog.getIndex(id);
       if (initialized.isPresent()) {
-        return this.indexManagers.computeIfAbsent(
-            id, unused -> new IndexCursorManagerImpl(initialized.get(), this.cursorFactory));
+        return managerFor(id, initialized.get());
       }
       this.metrics
           .counter(
@@ -519,6 +528,22 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
         .addKeyValue("collectionName", collection)
         .log("No index in catalog");
     return this.nullIndexManager;
+  }
+
+  // Called under the registration read lock. Publish the manager before checking for a signal
+  // so an open racing the first retirement or shutdown cannot miss cancellation.
+  private IndexCursorManager managerFor(GenerationId id, InitializedIndex index)
+      throws IndexUnavailableException {
+    if (this.retiring.containsKey(id)) {
+      throw new IndexUnavailableException("Requested generation is retiring");
+    }
+    var manager =
+        this.indexManagers.computeIfAbsent(
+            id, unused -> new IndexCursorManagerImpl(index, this.cursorFactory));
+    if (this.shutdownRequested || this.retiring.containsKey(id)) {
+      throw new IndexUnavailableException("Requested generation is closing");
+    }
+    return manager;
   }
 
   private void checkCursorExhausted(MongotCursorResultInfo batch, long cursorId) {

@@ -1,0 +1,113 @@
+package com.xgen.mongot.index.lucene.streaming;
+
+import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
+
+import com.xgen.mongot.index.query.DeadlineExceededException;
+import java.io.IOException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.IntStream;
+import org.apache.lucene.document.Document;
+import org.apache.lucene.document.Field;
+import org.apache.lucene.document.KnnByteVectorField;
+import org.apache.lucene.document.LongPoint;
+import org.apache.lucene.document.StringField;
+import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.NoMergePolicy;
+import org.apache.lucene.index.Term;
+import org.apache.lucene.index.VectorEncoding;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
+import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.Query;
+import org.apache.lucene.search.TermQuery;
+import org.apache.lucene.search.TotalHits;
+import org.apache.lucene.store.ByteBuffersDirectory;
+import org.junit.Test;
+
+public class StreamingMatchCountTest {
+  @Test
+  public void count_sparseVectorsWithMultiplePointsAndDeletes_matchesDocumentOracle()
+      throws IOException {
+    try (var dir = new ByteBuffersDirectory();
+        var writer =
+            new IndexWriter(dir, new IndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE))) {
+      int size = 1600;
+      for (int i = 0; i < size; i++) {
+        var doc = new Document();
+        doc.add(new StringField("id", Integer.toString(i), Field.Store.NO));
+        if (i % 3 != 0) {
+          doc.add(new KnnByteVectorField("v", new byte[] {1, 0}));
+        }
+        // Some documents match on two values and some on only the second.
+        doc.add(new LongPoint("price", i % 9));
+        doc.add(new LongPoint("price", i % 5));
+        if (i % 4 != 0) {
+          doc.add(new StringField("tag", "blue", Field.Store.NO));
+        }
+        writer.addDocument(doc);
+        if (i == 799) {
+          writer.commit();
+        }
+      }
+      writer.deleteDocuments(new Term("id", "7"));
+      try (var reader = DirectoryReader.open(writer)) {
+        var searcher = new IndexSearcher(reader);
+        var range = LongPoint.newRangeQuery("price", 1, 3);
+        var tag =
+            new BooleanQuery.Builder()
+                .add(new TermQuery(new Term("tag", "blue")), BooleanClause.Occur.FILTER)
+                .build();
+        var query =
+            new BooleanQuery.Builder()
+                .add(range, BooleanClause.Occur.FILTER)
+                .add(tag, BooleanClause.Occur.FILTER)
+                .build();
+        long expected =
+            IntStream.range(0, size)
+                .filter(
+                    i ->
+                        i != 7
+                            && i % 3 != 0
+                            && i % 4 != 0
+                            && ((i % 9 >= 1 && i % 9 <= 3) || (i % 5 >= 1 && i % 5 <= 3)))
+                .count();
+        assertThat(count(searcher, query, Long.MAX_VALUE))
+            .isEqualTo(new TotalHits(expected, TotalHits.Relation.EQUAL_TO));
+        var limited = count(searcher, query, 10);
+        assertThat(limited.relation()).isEqualTo(TotalHits.Relation.GREATER_THAN_OR_EQUAL_TO);
+        assertThat(limited.value()).isAtLeast(10L);
+        assertThat(limited.value()).isLessThan(expected);
+        assertThat(count(searcher, null, Long.MAX_VALUE).value())
+            .isEqualTo(IntStream.range(0, size).filter(i -> i % 3 != 0 && i != 7).count());
+        assertThat(
+                StreamingMatchCount.count(
+                        searcher, "v", VectorEncoding.FLOAT32, null, Long.MAX_VALUE)
+                    .value())
+            .isEqualTo(0);
+
+        // The range comes before the nested tag filter. Leave just enough for the mandatory
+        // clauses. An optional point bitmap must not consume the tag filter's reservation.
+        try (var competing = new DeepStreamMemory()) {
+          competing.reserve(DeepStreamMemory.LIMIT - 3 * 512);
+          assertThat(count(searcher, query, Long.MAX_VALUE).value()).isEqualTo(expected);
+        }
+
+        // A deadline must fail the count and release its filter reservations.
+        var checks = new AtomicInteger();
+        searcher.setTimeout(() -> checks.incrementAndGet() >= 12);
+        assertThrows(DeadlineExceededException.class, () -> count(searcher, query, Long.MAX_VALUE));
+        try (var capacity = new DeepStreamMemory()) {
+          capacity.reserve(DeepStreamMemory.LIMIT);
+        }
+      }
+    }
+  }
+
+  private static TotalHits count(IndexSearcher searcher, Query query, long stopAfter)
+      throws IOException {
+    return StreamingMatchCount.count(searcher, "v", VectorEncoding.BYTE, query, stopAfter);
+  }
+}

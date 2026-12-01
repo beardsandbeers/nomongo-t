@@ -585,7 +585,7 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
         QueryOptimizationFlags flags)
         throws IOException, InvalidQueryException, InterruptedException {
       try (var ignored = LockGuard.with(LuceneSearchIndexReader.this.shutdownSharedLock);
-          var cancellation = QueryCancellation.openScope(this.cancellationCheck)) {
+          var cancellation = QueryCancellation.withAdditionalCheck(this.cancellationCheck)) {
         LuceneSearchIndexReader.this.ensureOpen("executePinnedQuery");
         checkState(!this.closed && !this.transferred, "Query snapshot was already consumed");
         validateStoredSource(query);
@@ -604,7 +604,7 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
         QueryOptimizationFlags flags)
         throws IOException, InvalidQueryException, InterruptedException {
       try (var ignored = LockGuard.with(LuceneSearchIndexReader.this.shutdownSharedLock);
-          var cancellation = QueryCancellation.openScope(this.cancellationCheck)) {
+          var cancellation = QueryCancellation.withAdditionalCheck(this.cancellationCheck)) {
         LuceneSearchIndexReader.this.ensureOpen("executePinnedQuery");
         checkState(!this.closed && !this.transferred, "Query snapshot was already consumed");
         validateStoredSource(query);

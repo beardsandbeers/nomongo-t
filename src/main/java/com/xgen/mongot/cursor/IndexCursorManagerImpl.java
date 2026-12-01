@@ -18,6 +18,7 @@ import com.xgen.mongot.index.query.SearchQuery;
 import com.xgen.mongot.index.query.VectorSearchQuery;
 import com.xgen.mongot.index.query.operators.VectorSearchOperator;
 import com.xgen.mongot.util.Bytes;
+import com.xgen.mongot.util.QueryCancellation;
 import com.xgen.mongot.util.concurrent.LockGuard;
 import io.micrometer.core.instrument.Timer;
 import java.io.IOException;
@@ -81,6 +82,12 @@ class IndexCursorManagerImpl implements IndexCursorManager {
     this.cursorFactory = cursorFactory;
   }
 
+  private void checkOpening() {
+    if (this.closing) {
+      throw new QueryCancellation.OwnerClosedException();
+    }
+  }
+
   @Override
   public SearchCursorInfo createCursor(
       String namespace,
@@ -92,7 +99,8 @@ class IndexCursorManagerImpl implements IndexCursorManager {
           IndexUnavailableException,
           InterruptedException,
           ReaderClosedException {
-    try (var ignored = LockGuard.with(this.sharedLock)) {
+    try (var ignored = LockGuard.with(this.sharedLock);
+        var cancellation = QueryCancellation.withAdditionalCheck(this::checkOpening)) {
       var cursorInfo =
           this.cursorFactory.createCursor(
               namespace, this.index, cursorQuery, queryCursorOptions, queryOptimizationFlags);
@@ -107,6 +115,8 @@ class IndexCursorManagerImpl implements IndexCursorManager {
           cursorId,
           new CursorAndStats(cursorInfo.cursor, new ActiveCursorStats(cursorQuery.getQuery())));
       return new SearchCursorInfo(cursorId, cursorInfo.metaResults);
+    } catch (QueryCancellation.OwnerClosedException e) {
+      throw new IndexUnavailableException("Index closed while opening the cursor");
     }
   }
 
@@ -118,7 +128,8 @@ class IndexCursorManagerImpl implements IndexCursorManager {
       QueryCursorOptions queryCursorOptions,
       QueryOptimizationFlags queryOptimizationFlags)
       throws IOException, InvalidQueryException, IndexUnavailableException, InterruptedException {
-    try (var ignored = LockGuard.with(this.sharedLock)) {
+    try (var ignored = LockGuard.with(this.sharedLock);
+        var cancellation = QueryCancellation.withAdditionalCheck(this::checkOpening)) {
       if (!(this.index instanceof InitializedSearchIndex searchIndex)) {
         throw new InvalidQueryException(
             "Cannot create intermediate cursors over vectorSearch index '%s'"
@@ -143,6 +154,8 @@ class IndexCursorManagerImpl implements IndexCursorManager {
       this.cursorAndStats.put(
           metaCursorId, new CursorAndStats(cursorInfo.metaCursor, new ActiveCursorStats(query)));
       return new IntermediateSearchCursorInfo(searchCursorId, metaCursorId);
+    } catch (QueryCancellation.OwnerClosedException e) {
+      throw new IndexUnavailableException("Index closed while opening the cursor");
     }
   }
 

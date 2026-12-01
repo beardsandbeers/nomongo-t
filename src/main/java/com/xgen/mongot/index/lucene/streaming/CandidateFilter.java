@@ -8,6 +8,7 @@ import java.util.Arrays;
 import java.util.List;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.PostingsEnum;
+import org.apache.lucene.index.QueryTimeout;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.index.TermsEnum;
 import org.apache.lucene.search.BooleanClause;
@@ -38,18 +39,22 @@ interface CandidateFilter {
 
   /** A cheap superset small enough to check exhaustively, or null when the size is unknown. */
   static @Nullable DocIdSetIterator smallLead(
-      LeafReaderContext leaf, @Nullable Query query, int limit) throws IOException {
+      LeafReaderContext leaf, @Nullable Query query, int limit, QueryTimeout timeout)
+      throws IOException {
+    if (timeout.shouldExit()) {
+      throw new DeadlineExceededException();
+    }
     if (query instanceof MatchNoDocsQuery) {
       return DocIdSetIterator.empty();
     }
     if (query instanceof BoostQuery q) {
-      return smallLead(leaf, q.getQuery(), limit);
+      return smallLead(leaf, q.getQuery(), limit, timeout);
     }
     if (query instanceof ConstantScoreQuery q) {
-      return smallLead(leaf, q.getQuery(), limit);
+      return smallLead(leaf, q.getQuery(), limit, timeout);
     }
     if (query instanceof IndexOrDocValuesQuery q) {
-      return smallLead(leaf, q.getIndexQuery(), limit);
+      return smallLead(leaf, q.getIndexQuery(), limit, timeout);
     }
     if (query instanceof TermQuery q && leaf.reader().docFreq(q.getTerm()) <= limit) {
       var postings = leaf.reader().postings(q.getTerm(), PostingsEnum.NONE);
@@ -57,8 +62,11 @@ interface CandidateFilter {
     }
     if (query instanceof BooleanQuery q) {
       for (var clause : q) {
+        if (timeout.shouldExit()) {
+          throw new DeadlineExceededException();
+        }
         if (clause.isRequired()) {
-          var lead = smallLead(leaf, clause.query(), limit);
+          var lead = smallLead(leaf, clause.query(), limit, timeout);
           if (lead != null) {
             return lead;
           }
@@ -79,6 +87,16 @@ interface CandidateFilter {
       @Nullable Query query,
       @Nullable DeepStreamMemory memory)
       throws IOException {
+    return compile(searcher, leaf, query, memory, false);
+  }
+
+  static CandidateFilter compile(
+      IndexSearcher searcher,
+      LeafReaderContext leaf,
+      @Nullable Query query,
+      @Nullable DeepStreamMemory memory,
+      boolean cachePointRanges)
+      throws IOException {
     if (query == null || query instanceof MatchAllDocsQuery) {
       return ALL;
     }
@@ -86,19 +104,19 @@ interface CandidateFilter {
       return NONE;
     }
     if (query instanceof BoostQuery q) {
-      return compile(searcher, leaf, q.getQuery(), memory);
+      return compile(searcher, leaf, q.getQuery(), memory, cachePointRanges);
     }
     if (query instanceof ConstantScoreQuery q) {
-      return compile(searcher, leaf, q.getQuery(), memory);
+      return compile(searcher, leaf, q.getQuery(), memory, cachePointRanges);
     }
     if (query instanceof BooleanQuery q) {
-      return compound(searcher, leaf, q, memory);
+      return compound(searcher, leaf, q, memory, cachePointRanges);
     }
     if (query instanceof IndexOrDocValuesQuery q) {
       if (q.getIndexQuery() instanceof PointRangeQuery) {
         return iterator(searcher, leaf, q.getRandomAccessQuery());
       }
-      return compile(searcher, leaf, q.getIndexQuery(), memory);
+      return compile(searcher, leaf, q.getIndexQuery(), memory, cachePointRanges);
     }
     if (query instanceof TermQuery || query instanceof FieldExistsQuery) {
       return iterator(searcher, leaf, query);
@@ -129,7 +147,8 @@ interface CandidateFilter {
       };
     }
     if (query instanceof PointRangeQuery p) {
-      return PointRangeMembership.compile(leaf.reader(), p, searcher.getTimeout());
+      return PointRangeMembership.compile(
+          leaf.reader(), p, searcher.getTimeout(), cachePointRanges ? memory : null);
     }
     throw new IllegalArgumentException(
         "Streaming does not support candidate membership for " + query);
@@ -205,7 +224,8 @@ interface CandidateFilter {
       IndexSearcher searcher,
       LeafReaderContext leaf,
       BooleanQuery q,
-      @Nullable DeepStreamMemory memory)
+      @Nullable DeepStreamMemory memory,
+      boolean cachePointRanges)
       throws IOException {
     record Clause(BooleanClause.Occur occur, CandidateFilter filter) {}
 
@@ -221,7 +241,8 @@ interface CandidateFilter {
       if ((clauses.size() & 255) == 0 && timeout != null && timeout.shouldExit()) {
         throw new DeadlineExceededException();
       }
-      clauses.add(new Clause(c.occur(), compile(searcher, leaf, c.query(), memory)));
+      clauses.add(
+          new Clause(c.occur(), compile(searcher, leaf, c.query(), memory, cachePointRanges)));
       required |= c.isRequired();
     }
     int minimum = Math.max(q.getMinimumNumberShouldMatch(), required ? 0 : 1);

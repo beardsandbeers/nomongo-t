@@ -21,6 +21,7 @@ import com.xgen.mongot.catalog.DefaultIndexCatalog;
 import com.xgen.mongot.catalog.InitializedIndexCatalog;
 import com.xgen.mongot.cursor.batch.QueryCursorOptions;
 import com.xgen.mongot.index.IndexGeneration;
+import com.xgen.mongot.index.IndexUnavailableException;
 import com.xgen.mongot.index.InitializedIndex;
 import com.xgen.mongot.index.autoembedding.UnresolvedAutoEmbeddingIndexGeneration;
 import com.xgen.mongot.index.definition.VectorIndexDefinition;
@@ -271,16 +272,23 @@ public class MongotCursorManagerImplTest {
   @Test
   public void killIndexCursors_deepSearchStillOpening_interruptsTraversalBeforeRegistration()
       throws Exception {
-    assertOpeningTraversalCancelled(false);
+    assertOpeningTraversalCancelled(false, false);
   }
 
   @Test
   public void close_deepSearchStillOpening_interruptsTraversalBeforeRegistration()
       throws Exception {
-    assertOpeningTraversalCancelled(true);
+    assertOpeningTraversalCancelled(true, false);
   }
 
-  private static void assertOpeningTraversalCancelled(boolean shutdown) throws Exception {
+  @Test
+  public void killIndexCursors_intermediateSearchStillOpening_interruptsBeforeRegistration()
+      throws Exception {
+    assertOpeningTraversalCancelled(false, true);
+  }
+
+  private static void assertOpeningTraversalCancelled(boolean shutdown, boolean intermediate)
+      throws Exception {
     var cursor =
         openDeepCursor(
             com.xgen.mongot.util.concurrent.Executors.singleThreadScheduledExecutor(
@@ -289,21 +297,26 @@ public class MongotCursorManagerImplTest {
     var entered = new CountDownLatch(1);
     var stopped = new CountDownLatch(1);
     var release = new CountDownLatch(1);
-    org.mockito.Mockito.doAnswer(
-            call -> {
-              entered.countDown();
-              try {
-                while (!release.await(10, TimeUnit.MILLISECONDS)) {
-                  QueryCancellation.check();
-                }
-              } catch (RuntimeException cancelled) {
-                stopped.countDown();
-                throw cancelled;
-              }
-              throw new IOException("Fixture released the opening reader");
-            })
-        .when(cursor.reader())
-        .query(any(), any(), any(), any());
+    org.mockito.stubbing.Answer<Object> waitingForCancellation =
+        call -> {
+          entered.countDown();
+          try {
+            while (!release.await(10, TimeUnit.MILLISECONDS)) {
+              QueryCancellation.check();
+            }
+          } catch (RuntimeException cancelled) {
+            stopped.countDown();
+            throw cancelled;
+          }
+          throw new IOException("Fixture released the opening reader");
+        };
+    var reader = org.mockito.Mockito.doAnswer(waitingForCancellation).when(cursor.reader());
+    if (intermediate) {
+      reader.intermediateQuery(any(), any(), any(), any());
+    } else {
+      reader.query(any(), any(), any(), any());
+    }
+
     var query =
         com.xgen.mongot.index.query.SearchQuery.fromBson(
             org.bson.BsonDocument.parse("{vectorSearch:{path:'v',queryVector:[1.0],stream:true}}"));
@@ -311,7 +324,21 @@ public class MongotCursorManagerImplTest {
     try (var workers = Executors.newFixedThreadPool(2)) {
       var opening =
           workers.submit(
-              () ->
+              () -> {
+                if (intermediate) {
+                  cursor
+                      .manager()
+                      .newIntermediateCursors(
+                          MOCK_INDEX_DATABASE_NAME,
+                          MOCK_INDEX_LAST_OBSERVED_COLLECTION_NAME,
+                          MOCK_INDEX_COLLECTION_UUID,
+                          Optional.empty(),
+                          query,
+                          INTERMEDIATE_PROTOCOL_VERSION,
+                          QueryCursorOptions.empty(),
+                          QueryOptimizationFlags.DEFAULT_OPTIONS,
+                          Optional.empty());
+                } else {
                   cursor
                       .manager()
                       .newCursor(
@@ -322,7 +349,10 @@ public class MongotCursorManagerImplTest {
                           query,
                           QueryCursorOptions.empty(),
                           QueryOptimizationFlags.DEFAULT_OPTIONS,
-                          Optional.empty()));
+                          Optional.empty());
+                }
+                return null;
+              });
       try {
         assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
         cursor.catalog().removeIndex(generation.indexId);
@@ -336,7 +366,9 @@ public class MongotCursorManagerImplTest {
                   }
                 });
         assertThat(stopped.await(2, TimeUnit.SECONDS)).isTrue();
-        Assert.assertThrows(ExecutionException.class, () -> opening.get(5, TimeUnit.SECONDS));
+        var failure =
+            Assert.assertThrows(ExecutionException.class, () -> opening.get(5, TimeUnit.SECONDS));
+        assertThat(failure.getCause()).isInstanceOf(IndexUnavailableException.class);
         retiring.get(5, TimeUnit.SECONDS);
       } finally {
         release.countDown();

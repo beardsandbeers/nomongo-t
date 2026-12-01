@@ -1,4 +1,5 @@
 import com.xgen.mongot.index.lucene.streaming.RankedVectorCursor;
+import com.xgen.mongot.index.lucene.streaming.StreamingKnnQuery;
 import com.xgen.mongot.index.query.VectorSearchQuery;
 import com.xgen.mongot.index.query.operators.ApproximateVectorSearchCriteria;
 import java.nio.file.Files;
@@ -17,6 +18,7 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexOrDocValuesQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.store.FSDirectory;
 import org.apache.lucene.util.NumericUtils;
 import org.bson.BsonDocument;
@@ -77,6 +79,16 @@ public class DeepStreamOracle {
                         "{index:'catalog',path:'vector',queryVector:[1],stream:true}"))
                 .criteria();
     int expected = truth.matches().cardinality();
+    var stream =
+        new StreamingKnnQuery.Bytes(FIELD, query, 1, filter, criteria.streaming().orElseThrow());
+    long countStart = System.nanoTime();
+    var count = stream.countMatches(searcher, Long.MAX_VALUE);
+    if (count.value() != expected || count.relation() != TotalHits.Relation.EQUAL_TO) {
+      throw new AssertionError("Exact count " + count + " disagrees with " + expected);
+    }
+    System.out.printf(
+        "query=%d exactCount=%d countMs=%.1f%n",
+        index, count.value(), (System.nanoTime() - countStart) / 1e6);
     long started = System.nanoTime();
     try (var cursor =
         RankedVectorCursor.open(

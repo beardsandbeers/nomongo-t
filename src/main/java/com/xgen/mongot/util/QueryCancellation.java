@@ -1,5 +1,7 @@
 package com.xgen.mongot.util;
 
+import java.util.concurrent.CancellationException;
+
 /** Transport-independent cancellation for counting and reduction work outside Lucene search. */
 public final class QueryCancellation {
   private static final Runnable NOOP = QueryCancellation::noOp;
@@ -18,10 +20,29 @@ public final class QueryCancellation {
     CURRENT.get().run();
   }
 
+  /** Add a lifetime check without discarding the caller's transport or cursor cancellation. */
+  public static Scope withAdditionalCheck(Runnable check) {
+    var previous = CURRENT.get();
+    return openScope(
+        previous == NOOP || previous == check
+            ? check
+            : () -> {
+              previous.run();
+              check.run();
+            });
+  }
+
   public static Scope openScope(Runnable check) {
     var previous = CURRENT.get();
     CURRENT.set(check);
     return new Scope(previous);
+  }
+
+  /** A query owner closed while work was still running, possibly on a partition worker. */
+  public static final class OwnerClosedException extends CancellationException {
+    public OwnerClosedException() {
+      super("Index cursors are closing");
+    }
   }
 
   public static final class Scope implements AutoCloseable {

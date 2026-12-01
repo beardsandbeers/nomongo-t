@@ -27,6 +27,8 @@ import com.xgen.mongot.featureflag.FeatureFlags;
 import com.xgen.mongot.featureflag.dynamic.DynamicFeatureFlagRegistry;
 import com.xgen.mongot.featureflag.dynamic.DynamicFeatureFlags;
 import com.xgen.mongot.index.BatchProducer;
+import com.xgen.mongot.index.CountMetaBatchProducer;
+import com.xgen.mongot.index.CountResult;
 import com.xgen.mongot.index.DocumentEvent;
 import com.xgen.mongot.index.DocumentMetadata;
 import com.xgen.mongot.index.FacetBucket;
@@ -49,6 +51,7 @@ import com.xgen.mongot.index.lucene.merge.InstrumentedConcurrentMergeScheduler;
 import com.xgen.mongot.index.lucene.searcher.LuceneIndexSearcher;
 import com.xgen.mongot.index.lucene.searcher.QueryCacheProvider;
 import com.xgen.mongot.index.query.CollectorQuery;
+import com.xgen.mongot.index.query.DeadlineExceededException;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.OperatorQuery;
 import com.xgen.mongot.index.query.QueryOptimizationFlags;
@@ -1052,6 +1055,54 @@ public class MultiLuceneSearchIndexReaderTest {
     }
   }
 
+  @Theory
+  public void deepCountOnly_withoutPinnedSnapshot_ownsEmptyPartitionProducers(
+      @FromDataPoints("allQueryTypes") QueryType queryType) throws Exception {
+    var readers = List.of(mock(LuceneSearchIndexReader.class), mock(LuceneSearchIndexReader.class));
+    var producers = List.of(mock(BatchProducer.class), mock(BatchProducer.class));
+    var multi =
+        new MultiLuceneSearchIndexReader(
+            readers, mock(DynamicFeatureFlagRegistry.class), Optional.empty());
+    var flags = new QueryOptimizationFlags(true);
+    var query =
+        SearchQuery.fromBson(
+            BsonDocument.parse(
+                "{vectorSearch:{path:'v',queryVector:[1],stream:true},count:{type:'total'}}"));
+    var options = QueryCursorOptions.empty();
+    var sizing = BatchSizeStrategySelector.forQuery(query, options);
+    for (int i = 0; i < readers.size(); i++) {
+      int count = i + 2;
+      Mockito.when(readers.get(i).query(any(), any(), any(), any()))
+          .thenReturn(
+              new SearchProducerAndMetaResults(
+                  producers.get(i), new MetaResults(CountResult.totalCount(count))));
+      Mockito.when(readers.get(i).intermediateQuery(any(), any(), any(), any()))
+          .thenReturn(
+              new SearchProducerAndMetaProducer(
+                  producers.get(i), new CountMetaBatchProducer(count)));
+    }
+    switch (queryType) {
+      case NON_INTERMEDIATE -> {
+        var result = multi.query(query, options, sizing, flags);
+        result.searchBatchProducer.close();
+        assertEquals(5L, result.metaResults.count().getTotalOrLower().longValue());
+      }
+      case INTERMEDIATE -> {
+        var result = multi.intermediateQuery(query, options, sizing, flags);
+        result.searchBatchProducer.close();
+        var size = Bytes.ofKibi(16);
+        result.metaBatchProducer.execute(size, BatchCursorOptions.empty());
+        var count =
+            result.metaBatchProducer.getNextBatch(size).get(0).asDocument().getInt64("count");
+        assertEquals(5L, count.getValue());
+        result.metaBatchProducer.close();
+      }
+    }
+    for (var producer : producers) {
+      verify(producer).close();
+    }
+  }
+
   @Test
   public void testOmitResultsClosesSearcherReferencesForAllPartitions() throws Exception {
     @Var SearchIndexReader reader = this.searchIndexWithPartitions.getReader();
@@ -1742,13 +1793,29 @@ public class MultiLuceneSearchIndexReaderTest {
   // ============================================================================
 
   @Theory
+  public void query_concurrentCancellation_preservesRetirementAndDeadlineTypes(
+      @FromDataPoints("allQueryTypes") QueryType queryType) throws Exception {
+    var closing = new QueryCancellation.OwnerClosedException();
+    var sibling = new QueryCancellation.OwnerClosedException();
+    Truth.assertThat(
+            concurrentPartitionFailure(
+                queryType, closing, sibling, QueryCancellation.OwnerClosedException.class))
+        .isAnyOf(closing, sibling);
+    var deadline = new DeadlineExceededException();
+    var other = new DeadlineExceededException();
+    Truth.assertThat(
+            concurrentPartitionFailure(queryType, deadline, other, DeadlineExceededException.class))
+        .isAnyOf(deadline, other);
+  }
+
+  @Theory
   public void query_concurrentRegexLimit_preservesExceptionType(
       @FromDataPoints("allQueryTypes") QueryType queryType) throws Exception {
     var first = new RegexLimitExceededException();
     var second = new RegexLimitExceededException();
 
     var thrown =
-        concurrentRegexFailure(queryType, first, second, RegexLimitExceededException.class);
+        concurrentPartitionFailure(queryType, first, second, RegexLimitExceededException.class);
 
     Truth.assertThat(thrown).isAnyOf(first, second);
     Assert.assertEquals(1, thrown.getSuppressed().length);
@@ -1760,13 +1827,14 @@ public class MultiLuceneSearchIndexReaderTest {
     var first = new RegexInterruptedException();
     var second = new RegexInterruptedException();
 
-    var thrown = concurrentRegexFailure(queryType, first, second, RegexInterruptedException.class);
+    var thrown =
+        concurrentPartitionFailure(queryType, first, second, RegexInterruptedException.class);
 
     Truth.assertThat(thrown).isAnyOf(first, second);
     Assert.assertEquals(1, thrown.getSuppressed().length);
   }
 
-  private RuntimeException concurrentRegexFailure(
+  private RuntimeException concurrentPartitionFailure(
       QueryType queryType,
       RuntimeException first,
       RuntimeException second,

@@ -3,6 +3,7 @@ package com.xgen.mongot.index.lucene.streaming;
 import com.xgen.mongot.index.query.DeadlineExceededException;
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.function.IntConsumer;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.PointValues;
 import org.apache.lucene.index.PointValues.Relation;
@@ -22,6 +23,15 @@ final class PointRangeMembership {
 
   static CandidateFilter compile(
       LeafReader leaf, PointRangeQuery range, @Nullable QueryTimeout timeout) throws IOException {
+    return compile(leaf, range, timeout, null);
+  }
+
+  static CandidateFilter compile(
+      LeafReader leaf,
+      PointRangeQuery range,
+      @Nullable QueryTimeout timeout,
+      @Nullable DeepStreamMemory countMemory)
+      throws IOException {
     var points = leaf.getPointValues(range.getField());
     if (points == null) {
       return CandidateFilter.NONE;
@@ -41,6 +51,43 @@ final class PointRangeMembership {
     if (bounds == Relation.CELL_INSIDE_QUERY && points.getDocCount() == leaf.maxDoc()) {
       return CandidateFilter.ALL;
     }
+    var batch = batchMembership(points, lower, upper, timeout);
+    if (countMemory == null) {
+      return batch;
+    }
+    // Count batches run serially. Allocate an optional leaf bitmap only after all mandatory
+    // filter clauses have reserved memory, so a cache cannot prevent the query from running.
+    return new CandidateFilter() {
+      private @Nullable CandidateFilter selected;
+
+      @Override
+      public void test(int[] docs, boolean[] matches) throws IOException {
+        if (this.selected == null) {
+          this.selected =
+              countMemory.tryReserve(
+                      64L + Long.BYTES * (long) FixedBitSet.bits2words(leaf.maxDoc()))
+                  ? bitmapMembership(points, lower, upper, timeout, leaf.maxDoc())
+                  : batch;
+        }
+        this.selected.test(docs, matches);
+      }
+    };
+  }
+
+  private static CandidateFilter bitmapMembership(
+      PointValues points, byte[] lower, byte[] upper, @Nullable QueryTimeout timeout, int maxDoc)
+      throws IOException {
+    var members = new FixedBitSet(maxDoc);
+    intersect(points, lower, upper, timeout, members::set);
+    return (docs, matches) -> {
+      for (int i = 0; i < docs.length; i++) {
+        matches[i] = members.get(docs[i]);
+      }
+    };
+  }
+
+  private static CandidateFilter batchMembership(
+      PointValues points, byte[] lower, byte[] upper, @Nullable QueryTimeout timeout) {
     return (docs, matches) -> {
       Arrays.fill(matches, false);
       if (docs.length == 0) {
@@ -50,12 +97,12 @@ final class PointRangeMembership {
       for (int doc : docs) {
         candidates.set(doc & (BUCKETS - 1));
       }
-      var visitor =
-          new PointValues.IntersectVisitor() {
+      var batch =
+          new IntConsumer() {
             int remaining = docs.length;
 
             @Override
-            public void visit(int doc) {
+            public void accept(int doc) {
               if (!candidates.get(doc & (BUCKETS - 1))) {
                 return;
               }
@@ -67,29 +114,59 @@ final class PointRangeMembership {
                 }
               }
             }
-
-            @Override
-            public void visit(int doc, byte[] value) {
-              if (Arrays.compareUnsigned(value, lower) >= 0
-                  && Arrays.compareUnsigned(value, upper) <= 0) {
-                visit(doc);
-              }
-            }
-
-            @Override
-            public Relation compare(byte[] min, byte[] max) {
-              if (timeout != null && timeout.shouldExit()) {
-                throw new DeadlineExceededException();
-              }
-              return PointRangeMembership.compare(lower, upper, min, max);
-            }
           };
       try {
-        points.intersect(visitor);
+        intersect(points, lower, upper, timeout, batch);
       } catch (CollectionTerminatedException allMatched) {
         // Remaining cells cannot change any result in this batch.
       }
     };
+  }
+
+  private static void intersect(
+      PointValues points,
+      byte[] lower,
+      byte[] upper,
+      @Nullable QueryTimeout timeout,
+      IntConsumer accept)
+      throws IOException {
+    points.intersect(
+        new PointValues.IntersectVisitor() {
+          int visited;
+
+          private void checkTime() {
+            if (timeout != null && timeout.shouldExit()) {
+              throw new DeadlineExceededException();
+            }
+          }
+
+          private void checkVisit() {
+            if ((this.visited++ & 255) == 0) {
+              checkTime();
+            }
+          }
+
+          @Override
+          public void visit(int doc) {
+            checkVisit();
+            accept.accept(doc);
+          }
+
+          @Override
+          public void visit(int doc, byte[] value) {
+            checkVisit();
+            if (Arrays.compareUnsigned(value, lower) >= 0
+                && Arrays.compareUnsigned(value, upper) <= 0) {
+              accept.accept(doc);
+            }
+          }
+
+          @Override
+          public Relation compare(byte[] min, byte[] max) {
+            checkTime();
+            return PointRangeMembership.compare(lower, upper, min, max);
+          }
+        });
   }
 
   private static Relation compare(byte[] lower, byte[] upper, byte[] min, byte[] max) {
