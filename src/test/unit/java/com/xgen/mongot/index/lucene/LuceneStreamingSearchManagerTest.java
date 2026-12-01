@@ -3,19 +3,23 @@ package com.xgen.mongot.index.lucene;
 import static com.google.common.truth.Truth.assertThat;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
-import com.xgen.mongot.cursor.batch.BatchSizeStrategy;
 import com.xgen.mongot.cursor.batch.BatchSizeStrategySelector;
 import com.xgen.mongot.cursor.batch.QueryCursorOptions;
 import com.xgen.mongot.index.lucene.searcher.LuceneIndexSearcher;
 import com.xgen.mongot.index.lucene.streaming.RankedVectorCursor;
 import com.xgen.mongot.index.lucene.streaming.StreamingKnnQuery;
 import com.xgen.mongot.index.query.VectorSearchQuery;
+import com.xgen.mongot.index.query.counts.Count;
 import java.util.ArrayList;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.lucene.search.ConstantScoreQuery;
+import org.apache.lucene.search.TotalHits;
 import org.bson.BsonDocument;
 import org.junit.Test;
 import org.mockito.MockMakers;
@@ -23,7 +27,7 @@ import org.mockito.MockMakers;
 public class LuceneStreamingSearchManagerTest {
   @Test
   public void oversizedNativeFirstBatch_leavesUndeliveredHitsOnTheCursor() throws Exception {
-    int total = BatchSizeStrategy.MAXIMUM_BATCH_SIZE * 2;
+    int total = LuceneStreamingSearchManager.MAX_PAGE_HITS * 2;
     var emitted = new AtomicInteger();
     var cursor = mock(RankedVectorCursor.class, withSettings().mockMaker(MockMakers.INLINE));
     when(cursor.poll(anyInt(), anyInt()))
@@ -51,12 +55,43 @@ public class LuceneStreamingSearchManagerTest {
 
     var initial = manager.initialSearch(ref, strategy.adviseNextBatchSize());
 
-    assertThat(emitted.get()).isAtMost(BatchSizeStrategy.MAXIMUM_BATCH_SIZE);
+    assertThat(emitted.get()).isAtMost(LuceneStreamingSearchManager.MAX_PAGE_HITS);
     assertThat(initial.luceneExhausted).isFalse();
     var first = initial.topDocs.scoreDocs;
     assertThat(first.length).isAtLeast(1);
     var next = manager.getMoreTopDocs(ref, first[first.length - 1], 1);
     assertThat(next.scoreDocs).hasLength(1);
     assertThat(next.scoreDocs[0].doc).isEqualTo(first.length);
+
+    // The walk reaches EOF while offering this page. BSON accepts only its first hit.
+    var last = manager.getMoreTopDocs(ref, next.scoreDocs[0], Integer.MAX_VALUE);
+    assertThat(manager.isLastPage(last, Integer.MAX_VALUE)).isTrue();
+    var smaller = manager.getMoreTopDocs(ref, last.scoreDocs[0], 1);
+    assertThat(smaller.scoreDocs[0].doc).isEqualTo(last.scoreDocs[0].doc + 1);
+    assertThat(manager.isLastPage(smaller, 1)).isFalse();
+    var suffix = manager.getMoreTopDocs(ref, smaller.scoreDocs[0], Integer.MAX_VALUE);
+    assertThat(manager.isLastPage(suffix, Integer.MAX_VALUE)).isTrue();
+    assertThat(suffix.scoreDocs[0].doc).isEqualTo(smaller.scoreDocs[0].doc + 1);
+    assertThat(suffix.scoreDocs[suffix.scoreDocs.length - 1].doc).isEqualTo(total - 1);
+  }
+
+  @Test
+  public void initialSearch_metadataOnly_returnsCountWithoutOpeningRankedCursor() throws Exception {
+    var query = mock(StreamingKnnQuery.Floats.class, withSettings().mockMaker(MockMakers.INLINE));
+    var ref = mock(LuceneIndexSearcherReference.class);
+    var searcher = mock(LuceneIndexSearcher.class);
+    when(ref.getIndexSearcher()).thenReturn(searcher);
+    var total = new TotalHits(307, TotalHits.Relation.EQUAL_TO);
+    when(query.countMatches(searcher, Long.MAX_VALUE)).thenReturn(total);
+    var manager =
+        new LuceneStreamingSearchManager(
+            new ConstantScoreQuery(query), Optional.of(new Count(Count.Type.TOTAL, 1000)));
+
+    var result = manager.initialSearch(ref, Integer.MAX_VALUE);
+
+    assertThat(result.topDocs.totalHits).isEqualTo(total);
+    assertThat(result.topDocs.scoreDocs).isEmpty();
+    assertThat(result.luceneExhausted).isTrue();
+    verify(query, never()).openOnPinnedReader(searcher);
   }
 }

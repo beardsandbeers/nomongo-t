@@ -67,7 +67,7 @@ class LuceneSearchBatchProducer implements BatchProducer {
 
   private record InitInfo(TopDocs topDocs, boolean luceneExhausted) {}
 
-  private final InitInfo initInfo;
+  private Optional<InitInfo> initInfo;
   private final BatchSizeStrategy batchSizeStrategy;
 
   private final LuceneIndexSearcherReference searcherReference;
@@ -156,7 +156,7 @@ class LuceneSearchBatchProducer implements BatchProducer {
     this.firstBatchExceeds = false;
     this.firstHit = true;
     this.firstBatch = true;
-    this.initInfo = new InitInfo(initDocs, luceneExhausted);
+    this.initInfo = Optional.of(new InitInfo(initDocs, luceneExhausted));
     this.lastIterValue = Optional.empty();
     this.avgDocSize = Optional.empty();
     this.state = State.INITIALIZED;
@@ -183,8 +183,10 @@ class LuceneSearchBatchProducer implements BatchProducer {
       case INITIALIZED -> {
         // We have been initialized with metaResults and cachedInitialDocs already.  Use the
         // cached docs for topDocs, clear the cached docs, and moved to GET_MORE state.
-        topDocs = this.initInfo.topDocs;
-        luceneExhausted = this.initInfo.luceneExhausted;
+        var initial = this.initInfo.orElseThrow();
+        topDocs = initial.topDocs;
+        luceneExhausted = initial.luceneExhausted;
+        this.initInfo = Optional.empty();
         this.state = State.GET_MORE;
         // if cursor options are populated, calculate oversubscription metrics
         this.firstBatchCursorOptions
@@ -205,7 +207,7 @@ class LuceneSearchBatchProducer implements BatchProducer {
         topDocs =
             this.searchManager.getMoreTopDocs(
                 this.searcherReference, this.lastIterValue.get().scoreDoc, batchSize);
-        luceneExhausted = isLuceneExhausted(topDocs, batchSize);
+        luceneExhausted = this.searchManager.isLastPage(topDocs, batchSize);
       }
       default -> throw Check.unreachableError();
     }
@@ -451,10 +453,6 @@ class LuceneSearchBatchProducer implements BatchProducer {
       }
     }
     return true;
-  }
-
-  private static boolean isLuceneExhausted(TopDocs topDocs, int batchSize) {
-    return topDocs.scoreDocs.length < batchSize;
   }
 
   private boolean allDocsFitInTheBatch(TopDocs topDocs, BsonArray results, boolean skippedHead) {

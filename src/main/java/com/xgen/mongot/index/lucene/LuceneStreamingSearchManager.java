@@ -6,8 +6,7 @@ import com.xgen.mongot.index.lucene.streaming.StreamingKnnQuery;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.counts.Count;
 import java.io.IOException;
-import java.util.ArrayList;
-import java.util.List;
+import java.util.ArrayDeque;
 import java.util.Optional;
 import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.Query;
@@ -22,12 +21,14 @@ import org.jetbrains.annotations.Nullable;
  */
 final class LuceneStreamingSearchManager
     implements LuceneSearchManager<LuceneSearchManager.QueryInfo> {
+  // The byte limit is applied after hydration. Bound the number of unencoded hits per reader.
+  static final int MAX_PAGE_HITS = 1024;
   private final Query query;
   private final boolean countOnly;
   private final Optional<Count> count;
   private @Nullable TotalHits resultCount;
   private @Nullable RankedVectorCursor cursor;
-  private List<ScoreDoc> page = List.of();
+  private final ArrayDeque<ScoreDoc> page = new ArrayDeque<>();
   private boolean exhausted;
   private long discovered;
   private long startupNanos;
@@ -43,6 +44,11 @@ final class LuceneStreamingSearchManager
   @Override
   public boolean permitsScoreInversions() {
     return true;
+  }
+
+  @Override
+  public boolean isLastPage(TopDocs offered, int requested) {
+    return this.exhausted && offered.scoreDocs.length == this.page.size();
   }
 
   @Override
@@ -69,30 +75,30 @@ final class LuceneStreamingSearchManager
     this.cursor = stream.openOnPinnedReader(ref.getIndexSearcher());
     ref.attachCursor(this.cursor);
     this.startupNanos = System.nanoTime() - start;
-    return new QueryInfo(next(List.of(), size), this.exhausted);
+    return new QueryInfo(next(size), this.exhausted);
   }
 
   @Override
   public TopDocs getMoreTopDocs(LuceneIndexSearcherReference ref, ScoreDoc after, int size)
       throws IOException {
-    int last = this.page.indexOf(after);
-    if (last < 0) {
+    if (!this.page.contains(after)) {
       throw new IllegalStateException("Unknown stream continuation");
     }
-    return next(this.page.subList(last + 1, this.page.size()), size);
+    while (this.page.removeFirst() != after) {
+      // Discard the consumed prefix, retaining every hit past the BSON cutoff.
+    }
+    return next(size);
   }
 
-  private TopDocs next(List<ScoreDoc> pending, int size) throws IOException {
-    // A previous BSON batch can end at any hit. Keep its suffix even if the next request is
-    // smaller.
+  private TopDocs next(int requested) throws IOException {
     long start = System.nanoTime();
+    int size = Math.min(requested, MAX_PAGE_HITS);
     var stream = this.cursor;
-    var docs = new ArrayList<>(pending);
-    while (docs.size() < size && stream != null && !this.exhausted) {
+    while (this.page.size() < size && stream != null && !this.exhausted) {
       com.xgen.mongot.util.QueryCancellation.check();
-      var batch = stream.poll(size - docs.size(), 256);
+      var batch = stream.poll(size - this.page.size(), 256);
       for (var hit : batch.hits()) {
-        docs.add(new ScoreDoc(hit.doc(), hit.score()));
+        this.page.addLast(new ScoreDoc(hit.doc(), hit.score()));
       }
       this.discovered += batch.hits().size();
       this.exhausted = batch.exhausted();
@@ -105,8 +111,11 @@ final class LuceneStreamingSearchManager
         this.cursor = null;
       }
     }
-    this.page = docs;
-    int count = Math.min(size, docs.size());
+    var offered = new ScoreDoc[Math.min(size, this.page.size())];
+    var iter = this.page.iterator();
+    for (int i = 0; i < offered.length; i++) {
+      offered[i] = iter.next();
+    }
     var hits =
         this.resultCount != null && !this.exhausted && this.resultCount.value() >= this.discovered
             ? this.resultCount
@@ -115,6 +124,6 @@ final class LuceneStreamingSearchManager
                 this.exhausted
                     ? TotalHits.Relation.EQUAL_TO
                     : TotalHits.Relation.GREATER_THAN_OR_EQUAL_TO);
-    return new TopDocs(hits, docs.subList(0, count).toArray(ScoreDoc[]::new));
+    return new TopDocs(hits, offered);
   }
 }

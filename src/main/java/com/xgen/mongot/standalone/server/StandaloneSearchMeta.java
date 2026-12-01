@@ -72,6 +72,8 @@ final class StandaloneSearchMeta {
       }
       var index = desired.get();
       try (var lease = acquire(index, request);
+          var pinnedCancellation =
+              QueryCancellation.openScope(() -> checkCancellation(context, lease));
           var explain =
               Explain.setup(
                   verbosity, Optional.of(lease.index().getDefinition().getNumPartitions()))) {
@@ -136,7 +138,7 @@ final class StandaloneSearchMeta {
         snapshot = this.runtime.acquireQuerySnapshot(lease, query.concurrent());
         resources.snapshot = snapshot;
       }
-      snapshot.setCancellationCheck(() -> checkCancellation(context));
+      snapshot.setCancellationCheck(QueryCancellation.capture());
       var cursor =
           this.runtime
               .cursors()
@@ -156,11 +158,7 @@ final class StandaloneSearchMeta {
       if (join != null) {
         join.verifyDependencies();
       }
-      if (lease.retired()) {
-        throw Status.FAILED_PRECONDITION
-            .withDescription("Query generation was retired")
-            .asRuntimeException();
-      }
+      checkCancellation(context, lease);
       return checked(response.build(), context);
     }
   }
@@ -252,6 +250,15 @@ final class StandaloneSearchMeta {
     if (context.isCancelled()) {
       throw Optional.ofNullable(Contexts.statusFromCancelled(context))
           .orElse(Status.CANCELLED)
+          .asRuntimeException();
+    }
+  }
+
+  private static void checkCancellation(Context context, Lease lease) {
+    checkCancellation(context);
+    if (lease.retired()) {
+      throw Status.FAILED_PRECONDITION
+          .withDescription("Query generation was retired")
           .asRuntimeException();
     }
   }

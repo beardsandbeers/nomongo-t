@@ -18,8 +18,6 @@ record StreamPlan(
     int pilotWidth,
     int refillEvery,
     int refillExpansions) {
-  static final int MAX_DEEP_STARTUP = 65_536;
-
   static StreamPlan resolve(
       StreamingOptions options,
       int candidates,
@@ -48,7 +46,7 @@ record StreamPlan(
     var adaptive = options.adaptive().orElseThrow();
     int startupLimit =
         options.deep()
-            ? Math.min(options.maxCachedNodes(), MAX_DEEP_STARTUP)
+            ? Math.min(options.maxCachedNodes(), StreamingOptions.MAX_DEEP_STARTUP)
             : options.maxCachedNodes();
     int budget = adaptive.initialScoreBudget().orElse(Math.clamp(pilot + reserve, 1, startupLimit));
     int visits = (int) Math.min(visitLimit, Math.min(pilot, 3L * budget / 5) / leaves);

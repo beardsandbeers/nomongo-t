@@ -488,11 +488,6 @@ public final class RankedVectorCursor implements Closeable {
 
   private void reserveDeepMemory(StreamPlan streamPlan, String field, VectorEncoding encoding)
       throws IOException {
-    if (streamPlan.initialScoreBudget() > StreamPlan.MAX_DEEP_STARTUP
-        || streamPlan.lookaheadHits() > 10_240) {
-      throw new IllegalArgumentException(
-          "Deep vector stream startup or lookahead budget is too large");
-    }
     // Reserve fixed startup staging and the merged lookahead before dispatching leaf tasks.
     @Var long bytes = 256L * streamPlan.initialScoreBudget() + 128L * streamPlan.lookaheadHits();
     for (var ctx : this.reader.leaves()) {

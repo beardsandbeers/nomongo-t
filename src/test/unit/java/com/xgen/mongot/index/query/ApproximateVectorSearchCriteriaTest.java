@@ -7,7 +7,9 @@ import static org.junit.Assert.assertThrows;
 import com.xgen.mongot.index.query.operators.ApproximateVectorSearchCriteria;
 import com.xgen.mongot.util.FieldPath;
 import com.xgen.mongot.util.bson.Vector;
+import com.xgen.mongot.util.bson.parser.BsonParseException;
 import java.util.Optional;
+import org.bson.BsonDocument;
 import org.junit.Test;
 
 public class ApproximateVectorSearchCriteriaTest {
@@ -15,6 +17,31 @@ public class ApproximateVectorSearchCriteriaTest {
   private static final FieldPath PATH = FieldPath.newRoot("embedding");
   private static final Optional<Vector> QUERY_VECTOR =
       Optional.of(Vector.fromFloats(new float[] {1f, 2f, 3f}, NATIVE));
+
+  @Test
+  public void fromBson_openEndedBudgets_acceptsBoundsAndRejectsOverflowBeforeExecution()
+      throws Exception {
+    String body =
+        "{index:'i',path:'v',queryVector:[1,0],stream:{initialScoreBudget:%d,lookaheadHits:%d}}";
+    var valid = VectorSearchQuery.fromBson(BsonDocument.parse(body.formatted(65536, 10240)));
+    assertThat(valid.criteria().isUnboundedStream()).isTrue();
+    assertThat(
+            assertThrows(
+                BsonParseException.class,
+                () -> VectorSearchQuery.fromBson(BsonDocument.parse(body.formatted(65537, 10240)))))
+        .hasMessageThat()
+        .contains("initialScoreBudget");
+    assertThat(
+            assertThrows(
+                BsonParseException.class,
+                () -> VectorSearchQuery.fromBson(BsonDocument.parse(body.formatted(65536, 10241)))))
+        .hasMessageThat()
+        .contains("lookaheadHits");
+
+    var finite = BsonDocument.parse(body.formatted(65537, 10241));
+    finite.put("limit", new org.bson.BsonInt32(1));
+    assertThat(VectorSearchQuery.fromBson(finite).criteria().isUnboundedStream()).isFalse();
+  }
 
   @Test
   public void isAutoNumCandidates_returnsTrueWhenEmpty() {

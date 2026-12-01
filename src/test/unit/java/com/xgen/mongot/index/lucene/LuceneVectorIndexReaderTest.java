@@ -1,5 +1,6 @@
 package com.xgen.mongot.index.lucene;
 
+import static com.google.common.truth.Truth.assertThat;
 import static com.xgen.mongot.util.bson.FloatVector.OriginalType.NATIVE;
 import static com.xgen.testing.mongot.mock.index.SearchIndex.MOCK_INDEX_DEFINITION_GENERATION;
 import static com.xgen.testing.mongot.mock.index.SearchIndex.mockMetricsFactory;
@@ -10,6 +11,8 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
+import com.xgen.mongot.cursor.batch.BatchSizeStrategySelector;
+import com.xgen.mongot.cursor.batch.QueryCursorOptions;
 import com.xgen.mongot.featureflag.FeatureFlags;
 import com.xgen.mongot.featureflag.dynamic.DynamicFeatureFlagRegistry;
 import com.xgen.mongot.index.IndexMetricsUpdater;
@@ -19,6 +22,7 @@ import com.xgen.mongot.index.ReaderClosedException;
 import com.xgen.mongot.index.definition.IndexDefinition;
 import com.xgen.mongot.index.lucene.directory.IndexDirectoryFactory;
 import com.xgen.mongot.index.lucene.directory.IndexDirectoryHelper;
+import com.xgen.mongot.index.lucene.extension.KnnFloatVectorField;
 import com.xgen.mongot.index.lucene.field.FieldName;
 import com.xgen.mongot.index.lucene.field.FieldValue;
 import com.xgen.mongot.index.lucene.merge.InstrumentedConcurrentMergeScheduler;
@@ -32,9 +36,11 @@ import com.xgen.mongot.index.lucene.writer.SingleLuceneIndexWriter;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.MaterializedVectorSearchQuery;
 import com.xgen.mongot.index.query.QueryExecutionContext;
+import com.xgen.mongot.index.query.QueryOptimizationFlags;
 import com.xgen.mongot.index.query.VectorSearchQuery;
 import com.xgen.mongot.index.version.IndexFormatVersion;
 import com.xgen.mongot.util.AtomicDirectoryRemover;
+import com.xgen.mongot.util.Bytes;
 import com.xgen.mongot.util.FieldPath;
 import com.xgen.mongot.util.bson.Vector;
 import com.xgen.mongot.util.concurrent.Executors;
@@ -49,7 +55,9 @@ import com.xgen.testing.mongot.mock.index.SearchIndex;
 import com.xgen.testing.mongot.mock.index.VectorIndex;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Optional;
+import java.util.stream.IntStream;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.StringField;
@@ -57,6 +65,7 @@ import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.TieredMergePolicy;
+import org.apache.lucene.index.VectorSimilarityFunction;
 import org.bson.BsonArray;
 import org.bson.BsonDocument;
 import org.bson.BsonInt32;
@@ -233,6 +242,60 @@ public class LuceneVectorIndexReaderTest {
               Field.Store.NO));
       this.writer.addDocument(doc);
       return docId;
+    }
+
+    @Test
+    public void query_largeNativeBatchWithEarlyByteCut_drainsEveryHitAcrossShortPages()
+        throws Exception {
+      int total = 2 * LuceneStreamingSearchManager.MAX_PAGE_HITS + 13;
+      var path = FieldPath.parse("unquantized.vector.path");
+      String field = FieldName.TypeField.KNN_VECTOR.getLuceneFieldName(path, Optional.empty());
+      for (int id = 0; id < total; id++) {
+        var doc = new Document();
+        doc.add(
+            LuceneDocumentIdEncoder.documentIdField(
+                LuceneDocumentIdEncoder.encodeDocumentId(new BsonInt32(id))));
+        doc.add(
+            new KnnFloatVectorField(
+                field, new float[] {1, id, 1}, VectorSimilarityFunction.COSINE));
+        this.writer.addDocument(doc);
+      }
+      this.writer.commit();
+      this.reader.refresh();
+      var parsed =
+          VectorSearchQuery.fromBson(
+              BsonDocument.parse(
+                  "{index:'i',path:'unquantized.vector.path',queryVector:[1,0,1],stream:true}"));
+      var options = new QueryCursorOptions(Optional.empty(), Optional.of(Integer.MAX_VALUE), false);
+      var strategy = BatchSizeStrategySelector.forQuery(parsed, options);
+      var query =
+          new MaterializedVectorSearchQuery(parsed, parsed.criteria().queryVector().orElseThrow());
+      var ids = new ArrayList<Integer>();
+      try (var producer =
+          this.reader.query(
+                  query,
+                  QueryExecutionContext.empty(),
+                  options,
+                  strategy,
+                  QueryOptimizationFlags.DEFAULT_OPTIONS)
+              .vectorBatchProducer) {
+        var small = Bytes.ofBytes(256);
+        producer.execute(small, options);
+        var first = producer.getNextBatch(small);
+        assertThat(first).isNotEmpty();
+        assertThat(first.size()).isLessThan(LuceneStreamingSearchManager.MAX_PAGE_HITS);
+        first.forEach(hit -> ids.add(hit.asDocument().getInt32("_id").getValue()));
+        var large = Bytes.ofMebi(1);
+        while (!producer.isExhausted()) {
+          producer.execute(large, options);
+          var batch = producer.getNextBatch(large);
+          assertThat(batch.size()).isAtMost(LuceneStreamingSearchManager.MAX_PAGE_HITS);
+          assertThat(batch).isNotEmpty();
+          batch.forEach(hit -> ids.add(hit.asDocument().getInt32("_id").getValue()));
+          assertThat(ids.size()).isAtMost(total);
+        }
+      }
+      assertThat(ids).containsExactlyElementsIn(IntStream.range(0, total).boxed().toList());
     }
 
     private void addChildDoc(int id) throws IOException {

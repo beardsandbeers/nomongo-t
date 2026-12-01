@@ -5,16 +5,17 @@ import com.xgen.mongot.index.query.DeadlineExceededException;
 import com.xgen.mongot.util.QueryCancellation;
 import java.io.IOException;
 import java.util.Arrays;
-import java.util.List;
 import java.util.concurrent.CancellationException;
 import org.apache.lucene.index.KnnVectorValues;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.QueryTimeout;
 import org.apache.lucene.index.VectorEncoding;
-import org.apache.lucene.search.ConjunctionUtils;
+import org.apache.lucene.search.BoostQuery;
+import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.Bits;
 import org.jetbrains.annotations.Nullable;
@@ -72,18 +73,30 @@ final class StreamingMatchCount {
     if (vectors == null) {
       return 0;
     }
+    // A dense, undeleted vector field makes a term's document frequency the exact intersection.
+    // On sparse or deleted segments this same shortcut would count ineligible documents.
+    var term = singleTerm(filter);
+    if (term != null && vectors.size() == leaf.maxDoc() && !leaf.hasDeletions()) {
+      return leaf.docFreq(term.getTerm());
+    }
     var local = new IndexSearcher(leaf);
     local.setQueryCache(null);
     local.setTimeout(timeout);
     try (var memory = new DeepStreamMemory()) {
-      var lead = CandidateFilter.smallLead(ctx, filter, BATCH, timeout);
+      var lead = CandidateFilter.postingsLead(ctx, filter, vectors.size(), timeout, true);
       var membership =
-          CandidateFilter.compile(
-              local, leaf.getContext(), filter, memory, lead == null && vectors.size() > BATCH);
+          term != null && lead != null
+              ? CandidateFilter.ALL
+              : CandidateFilter.compile(
+                  local,
+                  leaf.getContext(),
+                  filter,
+                  memory,
+                  vectors.size() > BATCH && (lead == null || lead.cost() > BATCH));
       if (membership == CandidateFilter.NONE) {
         return 0;
       }
-      if (membership == CandidateFilter.ALL) {
+      if (membership == CandidateFilter.ALL && lead == null) {
         if (!leaf.hasDeletions()) {
           return vectors.size();
         }
@@ -91,17 +104,26 @@ final class StreamingMatchCount {
           return leaf.numDocs();
         }
       }
-      var vectorDocs = vectors.iterator();
-      var candidates =
-          lead == null
-              ? vectorDocs
-              : ConjunctionUtils.intersectIterators(List.of(vectorDocs, lead));
-      return countBatches(candidates, leaf.getLiveDocs(), membership, stopAfter, timeout);
+      var candidates = lead == null ? vectors.iterator() : lead;
+      var requiredVectors =
+          lead != null && vectors.size() < leaf.maxDoc() ? vectors.iterator() : null;
+      return countBatches(
+          candidates, requiredVectors, leaf.getLiveDocs(), membership, stopAfter, timeout);
     }
+  }
+
+  private static @Nullable TermQuery singleTerm(@Nullable Query filter) {
+    return switch (filter) {
+      case TermQuery term -> term;
+      case BoostQuery boost -> singleTerm(boost.getQuery());
+      case ConstantScoreQuery constant -> singleTerm(constant.getQuery());
+      case null, default -> null;
+    };
   }
 
   private static long countBatches(
       DocIdSetIterator docs,
+      @Nullable DocIdSetIterator requiredVectors,
       @Nullable Bits live,
       CandidateFilter membership,
       long stopAfter,
@@ -112,9 +134,18 @@ final class StreamingMatchCount {
     @Var long total = 0;
     @Var int size = 0;
     @Var int visited = 0;
-    for (int doc = docs.nextDoc(); ; doc = docs.nextDoc()) {
+    for (int doc = docs.nextDoc(); ; ) {
       if ((visited++ & 255) == 0) {
         checkTime(timeout);
+      }
+      // Check cancellation even if the postings and vector IDs never intersect.
+      if (doc != DocIdSetIterator.NO_MORE_DOCS && requiredVectors != null) {
+        int vectorDoc =
+            requiredVectors.docID() < doc ? requiredVectors.advance(doc) : requiredVectors.docID();
+        if (vectorDoc > doc) {
+          doc = vectorDoc == DocIdSetIterator.NO_MORE_DOCS ? vectorDoc : docs.advance(vectorDoc);
+          continue;
+        }
       }
       if (doc != DocIdSetIterator.NO_MORE_DOCS && (live == null || live.get(doc))) {
         ids[size++] = doc;
@@ -133,6 +164,7 @@ final class StreamingMatchCount {
         }
         size = 0;
       }
+      doc = docs.nextDoc();
     }
   }
 

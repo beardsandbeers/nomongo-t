@@ -22,6 +22,11 @@ public interface LuceneSearchManager<T> {
     return false;
   }
 
+  /** Whether the last offered getMore page includes the end of the result set. */
+  default boolean isLastPage(TopDocs page, int requested) {
+    return page.scoreDocs.length < requested;
+  }
+
   T initialSearch(LuceneIndexSearcherReference searcherReference, int batchSize)
       throws IOException, InvalidQueryException;
 

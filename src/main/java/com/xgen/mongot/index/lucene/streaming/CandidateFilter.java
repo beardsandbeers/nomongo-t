@@ -41,6 +41,17 @@ interface CandidateFilter {
   static @Nullable DocIdSetIterator smallLead(
       LeafReaderContext leaf, @Nullable Query query, int limit, QueryTimeout timeout)
       throws IOException {
+    return postingsLead(leaf, query, limit, timeout, false);
+  }
+
+  /** Counting visits the whole intersection and benefits from the rarest required term. */
+  static @Nullable DocIdSetIterator postingsLead(
+      LeafReaderContext leaf,
+      @Nullable Query query,
+      int limit,
+      QueryTimeout timeout,
+      boolean chooseCheapest)
+      throws IOException {
     if (timeout.shouldExit()) {
       throw new DeadlineExceededException();
     }
@@ -48,30 +59,36 @@ interface CandidateFilter {
       return DocIdSetIterator.empty();
     }
     if (query instanceof BoostQuery q) {
-      return smallLead(leaf, q.getQuery(), limit, timeout);
+      return postingsLead(leaf, q.getQuery(), limit, timeout, chooseCheapest);
     }
     if (query instanceof ConstantScoreQuery q) {
-      return smallLead(leaf, q.getQuery(), limit, timeout);
+      return postingsLead(leaf, q.getQuery(), limit, timeout, chooseCheapest);
     }
     if (query instanceof IndexOrDocValuesQuery q) {
-      return smallLead(leaf, q.getIndexQuery(), limit, timeout);
+      return postingsLead(leaf, q.getIndexQuery(), limit, timeout, chooseCheapest);
     }
     if (query instanceof TermQuery q && leaf.reader().docFreq(q.getTerm()) <= limit) {
       var postings = leaf.reader().postings(q.getTerm(), PostingsEnum.NONE);
       return postings == null ? DocIdSetIterator.empty() : postings;
     }
     if (query instanceof BooleanQuery q) {
+      @Var DocIdSetIterator best = null;
       for (var clause : q) {
         if (timeout.shouldExit()) {
           throw new DeadlineExceededException();
         }
         if (clause.isRequired()) {
-          var lead = smallLead(leaf, clause.query(), limit, timeout);
+          int maxCost = best == null ? limit : (int) Math.min(limit, best.cost() - 1);
+          var lead = postingsLead(leaf, clause.query(), maxCost, timeout, chooseCheapest);
           if (lead != null) {
-            return lead;
+            if (!chooseCheapest || lead.cost() == 0) {
+              return lead;
+            }
+            best = lead;
           }
         }
       }
+      return best;
     }
     return null;
   }

@@ -65,12 +65,74 @@ public class StreamingMatchCountTest {
               reads.set(0);
               assertThat(count(searcher, new TermQuery(term), stopAfter))
                   .isEqualTo(new TotalHits(expected, TotalHits.Relation.EQUAL_TO));
-              // Allow two iterator steps per matching posting and an exhaustion probe.
               assertWithMessage("vector iterator steps for %s matching postings", expected)
                   .that(reads.get())
-                  .isAtMost(expected * 2 + 1);
+                  .isEqualTo(0);
             }
           }
+        }
+      }
+    }
+  }
+
+  @Test
+  public void count_sparseVectorsAndDeletes_usesRarestRequiredTermInEitherOrder()
+      throws IOException {
+    try (var dir = new ByteBuffersDirectory();
+        var writer =
+            new IndexWriter(dir, new IndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE))) {
+      for (int i = 0; i < 4096; i++) {
+        var doc = new Document();
+        if (i % 8 != 0) {
+          doc.add(new KnnByteVectorField("v", new byte[] {1, 0}));
+        } else {
+          doc.add(new StringField("tag", "noVector", Field.Store.NO));
+        }
+        if (i < 3000) {
+          doc.add(new StringField("tag", "common", Field.Store.NO));
+        }
+        if (i < 514) {
+          doc.add(new StringField("tag", "rare", Field.Store.NO));
+        }
+        if (i == 2) {
+          doc.add(new StringField("drop", "yes", Field.Store.NO));
+        }
+        writer.addDocument(doc);
+      }
+      writer.commit();
+      writer.deleteDocuments(new Term("drop", "yes"));
+      try (var reader = DirectoryReader.open(writer)) {
+        assertThat(reader.leaves()).hasSize(1);
+        var leaf = reader.leaves().getFirst().reader();
+        var reads = new AtomicInteger();
+        leaf.incRef();
+        try (var observed = countingVectorReads(leaf, reads)) {
+          var rare = new TermQuery(new Term("tag", "rare"));
+          var common = new TermQuery(new Term("tag", "common"));
+          var searcher = new IndexSearcher(observed);
+          long expected = IntStream.range(0, 514).filter(i -> i % 8 != 0 && i != 2).count();
+          for (Query query :
+              java.util.List.of(
+                  rare,
+                  new BooleanQuery.Builder()
+                      .add(common, BooleanClause.Occur.FILTER)
+                      .add(rare, BooleanClause.Occur.MUST)
+                      .build(),
+                  new BooleanQuery.Builder()
+                      .add(rare, BooleanClause.Occur.MUST)
+                      .add(common, BooleanClause.Occur.FILTER)
+                      .build())) {
+            reads.set(0);
+            assertThat(count(searcher, query, Long.MAX_VALUE))
+                .isEqualTo(new TotalHits(expected, TotalHits.Relation.EQUAL_TO));
+            assertThat(reads.get()).isAtMost(514 * 2 + 1);
+          }
+          reads.set(0);
+          searcher.setTimeout(() -> reads.get() >= 128);
+          assertThrows(
+              DeadlineExceededException.class,
+              () -> count(searcher, new TermQuery(new Term("tag", "noVector")), Long.MAX_VALUE));
+          assertThat(reads.get()).isAtMost(256);
         }
       }
     }

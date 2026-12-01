@@ -23,6 +23,8 @@ public record StreamingOptions(
     boolean rescoreAll,
     Optional<Adaptive> adaptive)
     implements DocumentEncodable {
+  public static final int MAX_DEEP_STARTUP = 65_536;
+  private static final int MAX_DEEP_LOOKAHEAD = 10_240;
   private static final Field.Optional<Integer> WIDTH = positive("warmupWidth", 10000);
   private static final Field.Optional<Integer> VISITS = positive("warmupVisits", 1000000);
   private static final Field.Optional<Integer> EVERY = positive("refillEvery", 10000);
@@ -41,6 +43,17 @@ public record StreamingOptions(
       boolean automatic,
       boolean deep,
       boolean explicitCache) {
+    public Adaptive {
+      if (deep && initialScoreBudget.orElse(0) > MAX_DEEP_STARTUP) {
+        throw new IllegalArgumentException(
+            "initialScoreBudget cannot exceed " + MAX_DEEP_STARTUP + " for an open-ended stream");
+      }
+      if (deep && lookaheadHits.orElse(0) > MAX_DEEP_LOOKAHEAD) {
+        throw new IllegalArgumentException(
+            "lookaheadHits cannot exceed " + MAX_DEEP_LOOKAHEAD + " for an open-ended stream");
+      }
+    }
+
     public Adaptive(Optional<Integer> initialScoreBudget, Optional<Integer> lookaheadHits) {
       this(initialScoreBudget, lookaheadHits, false);
     }

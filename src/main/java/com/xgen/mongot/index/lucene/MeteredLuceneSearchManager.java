@@ -24,6 +24,11 @@ public class MeteredLuceneSearchManager<T> implements LuceneSearchManager<T> {
   }
 
   @Override
+  public boolean isLastPage(TopDocs page, int requested) {
+    return this.searchManager.isLastPage(page, requested);
+  }
+
+  @Override
   public T initialSearch(LuceneIndexSearcherReference searcherReference, int batchSize)
       throws IOException, InvalidQueryException {
     return Timed.<T, IOException, InvalidQueryException>supplier2(

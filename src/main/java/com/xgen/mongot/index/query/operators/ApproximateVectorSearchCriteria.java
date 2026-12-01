@@ -189,18 +189,22 @@ public record ApproximateVectorSearchCriteria(
     // (they can only be combined with AND)
     VectorSearchCriteria.validateFilterAndParentFilter(parser, filter, parentFilter);
 
-    return new ApproximateVectorSearchCriteria(
-        path,
-        vector,
-        queryInput,
-        filter,
-        parentFilter,
-        limit,
-        numCandidates,
-        parser.getField(Fields.EXPLAIN_OPTIONS).unwrap(),
-        parser.getField(Fields.STORED_SOURCE).unwrap(),
-        parser.getField(Fields.NESTED_OPTIONS).unwrap(),
-        streaming);
+    try {
+      return new ApproximateVectorSearchCriteria(
+          path,
+          vector,
+          queryInput,
+          filter,
+          parentFilter,
+          limit,
+          numCandidates,
+          parser.getField(Fields.EXPLAIN_OPTIONS).unwrap(),
+          parser.getField(Fields.STORED_SOURCE).unwrap(),
+          parser.getField(Fields.NESTED_OPTIONS).unwrap(),
+          streaming);
+    } catch (IllegalArgumentException e) {
+      throw parser.getContext().deserializationException(e.getMessage());
+    }
   }
 
   @Override
