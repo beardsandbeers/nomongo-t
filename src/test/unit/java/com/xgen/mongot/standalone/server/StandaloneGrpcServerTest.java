@@ -6356,6 +6356,108 @@ public class StandaloneGrpcServerTest {
   }
 
   @Test
+  public void searchMeta_deepCountOnRetiringReader_stopsInsidePinnedQuery() throws Exception {
+    Similarity.load();
+    try (var f = new Fixture(data())) {
+      String id = createStreamIndex(f, false, 1, true);
+      var docs =
+          UpsertRequest.newBuilder()
+              .setIndexId(id)
+              .setWriteConcern(DocumentWriteConcern.DOCUMENT_WRITE_CONCERN_VISIBLE);
+      for (int i = 0; i < 512; i++) {
+        docs.addDocumentsBson(bson("{_id:" + i + ",v:[1,0],price:" + i + "}"));
+      }
+      f.docs.upsert(docs.build());
+      var request =
+          metaRequest(
+                  "{vectorSearch:{path:'v',queryVector:[1,0],stream:true,"
+                      + "filter:{range:{path:'price',gte:250}}},count:{type:'total'}}")
+              .toBuilder()
+              .setTargetIndexId(id)
+              .build();
+      assertThat(
+              metadata(f.queries.searchMeta(request))
+                  .getDocument("count")
+                  .getInt64("total")
+                  .getValue())
+          .isEqualTo(262);
+      var retired = new AtomicBoolean();
+      var completedQuery = new AtomicBoolean();
+      captureSnapshot(
+          f,
+          id,
+          (actual, observed) -> {
+            Mockito.doAnswer(
+                    call -> {
+                      Runnable check = call.getArgument(0);
+                      actual.setCancellationCheck(
+                          () -> {
+                            if (retired.compareAndSet(false, true)) {
+                              f.runtime.reads().invalidate(id);
+                            }
+                            check.run();
+                          });
+                      return null;
+                    })
+                .when(observed)
+                .setCancellationCheck(ArgumentMatchers.any());
+            Mockito.doAnswer(
+                    call -> {
+                      var result =
+                          actual.query(
+                              call.getArgument(0),
+                              call.getArgument(1),
+                              call.getArgument(2),
+                              call.getArgument(3));
+                      completedQuery.set(true);
+                      return result;
+                    })
+                .when(observed)
+                .query(
+                    ArgumentMatchers.any(),
+                    ArgumentMatchers.any(),
+                    ArgumentMatchers.any(),
+                    ArgumentMatchers.any());
+          });
+      var error = assertThrows(StatusRuntimeException.class, () -> f.queries.searchMeta(request));
+
+      assertThat(error.getStatus().getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+      assertThat(retired.get()).isTrue();
+      assertThat(f.hasOpenCursors(id)).isFalse();
+      assertWithMessage("retired generation finished its pinned query")
+          .that(completedQuery.get())
+          .isFalse();
+    }
+  }
+
+  @Test
+  public void searchMeta_oversizedDeepBudget_matchesSearchValidation() throws Exception {
+    Similarity.load();
+    try (var f = new Fixture(data())) {
+      String id = createStreamIndex(f, false, 1);
+      upsertStreamVectors(f, id, 8);
+      var accepted = new ArrayList<String>();
+      for (String budget : List.of("initialScoreBudget:65537", "lookaheadHits:10241")) {
+        String body =
+            "{vectorSearch:{path:'v',queryVector:[1,0],stream:{"
+                + budget
+                + "}},count:{type:'total'}}";
+        var search = QueryRequest.newBuilder().setIndexId(id).setQueryBson(bson(body)).build();
+        var meta = metaRequest(body).toBuilder().setTargetIndexId(id).build();
+        var error = assertThrows(StatusRuntimeException.class, () -> f.queries.search(search));
+        assertThat(error.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+        try {
+          f.queries.searchMeta(meta);
+          accepted.add(budget);
+        } catch (StatusRuntimeException metaError) {
+          assertThat(metaError.getStatus().getCode()).isEqualTo(error.getStatus().getCode());
+        }
+      }
+      assertWithMessage("out-of-range budgets accepted by SearchMeta").that(accepted).isEmpty();
+    }
+  }
+
+  @Test
   public void search_partitionedOpenEndedStreamWithTotalCount_countsBeyondFirstPage()
       throws Exception {
     assertOpenEndedTotal(2);

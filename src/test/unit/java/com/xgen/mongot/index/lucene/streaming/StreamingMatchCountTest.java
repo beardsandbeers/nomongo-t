@@ -1,7 +1,11 @@
 package com.xgen.mongot.index.lucene.streaming;
 
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.truth.Truth.assertWithMessage;
 import static org.junit.Assert.assertThrows;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 
 import com.xgen.mongot.index.query.DeadlineExceededException;
 import java.io.IOException;
@@ -12,9 +16,13 @@ import org.apache.lucene.document.Field;
 import org.apache.lucene.document.KnnByteVectorField;
 import org.apache.lucene.document.LongPoint;
 import org.apache.lucene.document.StringField;
+import org.apache.lucene.index.ByteVectorValues;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.FilterLeafReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.KnnVectorValues.DocIndexIterator;
+import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.index.VectorEncoding;
@@ -28,6 +36,104 @@ import org.apache.lucene.store.ByteBuffersDirectory;
 import org.junit.Test;
 
 public class StreamingMatchCountTest {
+  @Test
+  public void count_selectiveTermCrossingOneBatch_boundsVectorReads() throws IOException {
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      for (int i = 0; i < 8192; i++) {
+        var doc = new Document();
+        doc.add(new KnnByteVectorField("v", new byte[] {1, 0}));
+        if (i < 256) {
+          doc.add(new StringField("tag", "control", Field.Store.NO));
+        }
+        if (i < 257) {
+          doc.add(new StringField("tag", "oneMore", Field.Store.NO));
+        }
+        writer.addDocument(doc);
+      }
+      writer.forceMerge(1);
+      try (var reader = DirectoryReader.open(writer)) {
+        var leaf = reader.leaves().getFirst().reader();
+        var reads = new AtomicInteger();
+        leaf.incRef();
+        try (var observed = countingVectorReads(leaf, reads)) {
+          var searcher = new IndexSearcher(observed);
+          for (String tag : new String[] {"control", "oneMore"}) {
+            var term = new Term("tag", tag);
+            int expected = reader.docFreq(term);
+            for (long stopAfter : new long[] {1001, Long.MAX_VALUE}) {
+              reads.set(0);
+              assertThat(count(searcher, new TermQuery(term), stopAfter))
+                  .isEqualTo(new TotalHits(expected, TotalHits.Relation.EQUAL_TO));
+              // Allow two iterator steps per matching posting and an exhaustion probe.
+              assertWithMessage("vector iterator steps for %s matching postings", expected)
+                  .that(reads.get())
+                  .isAtMost(expected * 2 + 1);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private static LeafReader countingVectorReads(LeafReader leaf, AtomicInteger reads) {
+    return new FilterLeafReader(leaf) {
+      @Override
+      public ByteVectorValues getByteVectorValues(String field) throws IOException {
+        var values = super.getByteVectorValues(field);
+        if (values == null) {
+          return null;
+        }
+        var wrapped = mock(ByteVectorValues.class, delegatesTo(values));
+        doAnswer(
+                call -> {
+                  var iterator = values.iterator();
+                  return new DocIndexIterator() {
+                    @Override
+                    public int index() {
+                      return iterator.index();
+                    }
+
+                    @Override
+                    public int docID() {
+                      return iterator.docID();
+                    }
+
+                    @Override
+                    public long cost() {
+                      return iterator.cost();
+                    }
+
+                    @Override
+                    public int advance(int target) throws IOException {
+                      reads.incrementAndGet();
+                      return iterator.advance(target);
+                    }
+
+                    @Override
+                    public int nextDoc() throws IOException {
+                      reads.incrementAndGet();
+                      return iterator.nextDoc();
+                    }
+                  };
+                })
+            .when(wrapped)
+            .iterator();
+        return wrapped;
+      }
+
+      @Override
+      public CacheHelper getCoreCacheHelper() {
+        return null;
+      }
+
+      @Override
+      public CacheHelper getReaderCacheHelper() {
+        return null;
+      }
+    };
+  }
+
   @Test
   public void count_sparseVectorsWithMultiplePointsAndDeletes_matchesDocumentOracle()
       throws IOException {

@@ -75,6 +75,7 @@ mongot_java_unit_test_suite(
         "//src/main/java/com/xgen/mongot/index/lucene/searcher",
         "//src/main/java/com/xgen/mongot/index/lucene/similarity",
         "//src/main/java/com/xgen/mongot/index/lucene/sort",
+        "//src/main/java/com/xgen/mongot/index/lucene/streaming",
         "//src/main/java/com/xgen/mongot/index/lucene/synonym",
         "//src/main/java/com/xgen/mongot/index/lucene/util",
         "//src/main/java/com/xgen/mongot/index/lucene/writer",
