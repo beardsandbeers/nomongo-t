@@ -13,8 +13,6 @@ import org.apache.lucene.index.KnnVectorValues;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.VectorEncoding;
 import org.apache.lucene.search.BooleanQuery;
-import org.apache.lucene.search.BoostQuery;
-import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.FieldExistsQuery;
 import org.apache.lucene.search.IndexOrDocValuesQuery;
 import org.apache.lucene.search.IndexSearcher;
@@ -188,18 +186,12 @@ public record StreamRouting(List<Segment> segments, int limit, int candidates) {
 
   // A 98%-passing standalone rating range was cheap to prepare in the segment sweep.
   private static boolean standaloneRange(@Nullable Query filter) {
-    if (filter instanceof ConstantScoreQuery q) {
-      return standaloneRange(q.getQuery());
-    }
-    if (filter instanceof BoostQuery q) {
-      return standaloneRange(q.getQuery());
-    }
-    if (filter instanceof BooleanQuery q && q.clauses().size() == 1) {
+    var query = CandidateFilter.unwrap(filter);
+    if (query instanceof BooleanQuery q && q.clauses().size() == 1) {
       var clause = q.clauses().getFirst();
       return !clause.isProhibited() && standaloneRange(clause.query());
     }
-    return filter instanceof IndexOrDocValuesQuery q
-        && q.getIndexQuery() instanceof PointRangeQuery;
+    return query instanceof IndexOrDocValuesQuery q && q.getIndexQuery() instanceof PointRangeQuery;
   }
 
   private static boolean calibrated(
@@ -236,15 +228,10 @@ public record StreamRouting(List<Segment> segments, int limit, int candidates) {
         .append("segments", new BsonArray(this.segments.stream().map(Segment::describe).toList()));
   }
 
-  private static boolean cheapMembership(Query q) {
+  private static boolean cheapMembership(Query filter) {
+    var q = CandidateFilter.unwrap(filter);
     if (q instanceof BooleanQuery b) {
       return b.clauses().stream().allMatch(c -> cheapMembership(c.query()));
-    }
-    if (q instanceof BoostQuery b) {
-      return cheapMembership(b.getQuery());
-    }
-    if (q instanceof ConstantScoreQuery c) {
-      return cheapMembership(c.getQuery());
     }
     if (q instanceof IndexOrDocValuesQuery d) {
       return d.getIndexQuery() instanceof PointRangeQuery || cheapMembership(d.getIndexQuery());

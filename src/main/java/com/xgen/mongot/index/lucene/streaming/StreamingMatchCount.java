@@ -10,12 +10,11 @@ import org.apache.lucene.index.KnnVectorValues;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.QueryTimeout;
 import org.apache.lucene.index.VectorEncoding;
-import org.apache.lucene.search.BoostQuery;
-import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexOrDocValuesQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.TermInSetQuery;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.Bits;
@@ -76,8 +75,10 @@ final class StreamingMatchCount {
     }
     // A dense, undeleted vector field makes a term's document frequency the exact intersection.
     // On sparse or deleted segments this same shortcut would count ineligible documents.
-    var term = singleTerm(filter);
-    if (term != null && vectors.size() == leaf.maxDoc() && !leaf.hasDeletions()) {
+    var predicate = postingsPredicate(filter);
+    if (predicate instanceof TermQuery term
+        && vectors.size() == leaf.maxDoc()
+        && !leaf.hasDeletions()) {
       return leaf.docFreq(term.getTerm());
     }
     var lead = CandidateFilter.postingsLead(ctx, filter, vectors.size(), timeout, true);
@@ -89,7 +90,7 @@ final class StreamingMatchCount {
     local.setTimeout(timeout);
     try (var memory = new DeepStreamMemory()) {
       var membership =
-          term != null && lead != null
+          predicate != null && lead != null
               ? CandidateFilter.ALL
               : CandidateFilter.compile(
                   local,
@@ -116,12 +117,11 @@ final class StreamingMatchCount {
     }
   }
 
-  private static @Nullable TermQuery singleTerm(@Nullable Query filter) {
-    return switch (filter) {
+  private static @Nullable Query postingsPredicate(@Nullable Query filter) {
+    return switch (CandidateFilter.unwrap(filter)) {
       case TermQuery term -> term;
-      case BoostQuery boost -> singleTerm(boost.getQuery());
-      case ConstantScoreQuery constant -> singleTerm(constant.getQuery());
-      case IndexOrDocValuesQuery alternatives -> singleTerm(alternatives.getIndexQuery());
+      case TermInSetQuery terms -> terms;
+      case IndexOrDocValuesQuery alternatives -> postingsPredicate(alternatives.getIndexQuery());
       case null, default -> null;
     };
   }

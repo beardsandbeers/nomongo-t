@@ -24,6 +24,7 @@ java_test_suite(
         "//src/main/java/com/xgen/mongot/config/backup",
         "//src/main/java/com/xgen/mongot/config/manager",
         "//src/main/java/com/xgen/mongot/cursor",
+        "//src/main/java/com/xgen/mongot/cursor/batch",
         "//src/main/java/com/xgen/mongot/cursor/serialization",
         "//src/main/java/com/xgen/mongot/embedding",
         "//src/main/java/com/xgen/mongot/embedding/config",

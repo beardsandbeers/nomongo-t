@@ -136,24 +136,40 @@ public final class DeepStreamScratch implements Closeable {
       }
       this.lock = acquired;
       verifyRootSignature();
-      try (var entries = Files.newDirectoryStream(this.root)) {
-        for (Path entry : entries) {
-          var name = entry.getFileName().toString();
-          if (name.equals(LOCK)) {
-            continue;
-          }
-          if (!name.matches("cursor-[0-9]+")
-              || !Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)
-              || !Files.getFileStore(entry).equals(Files.getFileStore(this.root))) {
-            throw new IOException("Unexpected entry in vector stream scratch root: " + entry);
-          }
-          reclaim(entry);
-        }
-      }
+      recoverAbandonedCursors();
     } catch (IOException | RuntimeException | Error e) {
       IOUtils.closeWhileHandlingException(this.channel);
       forgetRoot();
       throw e;
+    }
+  }
+
+  private void recoverAbandonedCursors() throws IOException {
+    var fileStore = Files.getFileStore(this.root);
+    @Var IOException firstFailure = null;
+    try (var entries = Files.newDirectoryStream(this.root)) {
+      for (Path entry : entries) {
+        var name = entry.getFileName().toString();
+        if (name.equals(LOCK)) {
+          continue;
+        }
+        try {
+          if (!name.matches("cursor-[0-9]+")
+              || !Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)
+              || !Files.getFileStore(entry).equals(fileStore)) {
+            throw new IOException("Unexpected entry in vector stream scratch root: " + entry);
+          }
+          reclaim(entry);
+        } catch (IOException e) {
+          if (firstFailure == null) {
+            firstFailure = e;
+          }
+        }
+      }
+    }
+    // Keep spill admission closed until every abandoned directory can be reclaimed.
+    if (firstFailure != null) {
+      throw firstFailure;
     }
   }
 

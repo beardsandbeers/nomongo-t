@@ -31,6 +31,7 @@ import com.xgen.mongot.index.query.sort.SequenceToken;
 import com.xgen.mongot.trace.Tracing;
 import com.xgen.mongot.util.Bytes;
 import com.xgen.mongot.util.Check;
+import com.xgen.mongot.util.QueryCancellation;
 import com.xgen.mongot.util.bson.BsonArrayBuilder;
 import com.xgen.mongot.util.timers.InvocationCountingTimer;
 import java.io.IOException;
@@ -558,6 +559,7 @@ class LuceneSearchBatchProducer implements BatchProducer {
         // Index out of bound, leave currentValue as empty.
         return;
       }
+      QueryCancellation.check();
       ScoreDoc scoreDoc = this.scoreDocs[index];
       // Hydrate the scoreDoc.
       // Used for tie breaking during query result merging for index partitions.

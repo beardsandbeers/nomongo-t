@@ -6484,19 +6484,15 @@ public class StandaloneGrpcServerTest {
         assertThat(first.exhausted).isFalse();
         var args =
             BsonDocument.parse("{getMore:" + cursor.cursorId + ",cursorOptions:{batchSize:1}}");
-        // Every native getMore has the same maximum available bytes, even on a retry.
-        var outcomes = new ArrayList<BsonDocument>();
-        for (int attempt = 0; attempt < 2; attempt++) {
-          var response = getMore.create(args).run();
-          outcomes.add(response);
-          if (response.getNumber("ok").intValue() == 0) {
-            assertThat(response.getString("errmsg").getValue()).contains("BSON size limit");
-            break;
-          }
-        }
-        assertWithMessage("native getMore responses for %s partitions: %s", partitions, outcomes)
-            .that(outcomes.getLast().getNumber("ok").intValue())
+        var response = getMore.create(args).run();
+        var retry = getMore.create(args).run();
+
+        assertWithMessage("native getMore for %s partitions: %s", partitions, response)
+            .that(response.getNumber("ok").intValue())
             .isEqualTo(0);
+        assertThat(response.getString("errmsg").getValue()).contains("BSON size limit");
+        assertThat(retry.getNumber("ok").intValue()).isEqualTo(0);
+        assertThat(retry.getString("errmsg").getValue()).contains("cursorId:");
         assertThat(f.hasOpenCursors(id)).isFalse();
       }
     }

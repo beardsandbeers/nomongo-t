@@ -1,6 +1,8 @@
 package com.xgen.mongot.index.lucene.streaming;
 
 import com.google.errorprone.annotations.Var;
+import com.xgen.mongot.index.lucene.query.custom.WrappedQuery;
+import com.xgen.mongot.index.lucene.query.util.DisableBulkScorerQuery;
 import com.xgen.mongot.index.query.DeadlineExceededException;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -15,6 +17,9 @@ import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.ConstantScoreQuery;
+import org.apache.lucene.search.ConstantScoreScorer;
+import org.apache.lucene.search.DisiWrapper;
+import org.apache.lucene.search.DisjunctionDISIApproximation;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.FieldExistsQuery;
 import org.apache.lucene.search.IndexOrDocValuesQuery;
@@ -32,10 +37,23 @@ import org.jetbrains.annotations.Nullable;
 
 /** Membership of an ascending batch of leaf-local IDs. Iterators are fresh for each batch. */
 interface CandidateFilter {
+  int MAX_TERM_ITERATORS = 16;
+
   void test(int[] docs, boolean[] matches) throws IOException;
 
   CandidateFilter ALL = (docs, matches) -> Arrays.fill(matches, true);
   CandidateFilter NONE = (docs, matches) -> Arrays.fill(matches, false);
+
+  /** Remove wrappers that only affect scoring, execution strategy or explain attribution. */
+  static @Nullable Query unwrap(@Nullable Query query) {
+    return switch (query) {
+      case BoostQuery q -> unwrap(q.getQuery());
+      case ConstantScoreQuery q -> unwrap(q.getQuery());
+      case WrappedQuery q -> unwrap(q.getQuery());
+      case DisableBulkScorerQuery q -> unwrap(q.innerQuery());
+      case null, default -> query;
+    };
+  }
 
   /** A cheap superset small enough to check exhaustively, or null when the size is unknown. */
   static @Nullable DocIdSetIterator smallLead(
@@ -47,7 +65,7 @@ interface CandidateFilter {
   /** Counting visits the whole intersection and benefits from the rarest required term. */
   static @Nullable DocIdSetIterator postingsLead(
       LeafReaderContext leaf,
-      @Nullable Query query,
+      @Nullable Query filter,
       int limit,
       QueryTimeout timeout,
       boolean chooseCheapest)
@@ -55,14 +73,9 @@ interface CandidateFilter {
     if (timeout.shouldExit()) {
       throw new DeadlineExceededException();
     }
+    var query = unwrap(filter);
     if (query instanceof MatchNoDocsQuery) {
       return DocIdSetIterator.empty();
-    }
-    if (query instanceof BoostQuery q) {
-      return postingsLead(leaf, q.getQuery(), limit, timeout, chooseCheapest);
-    }
-    if (query instanceof ConstantScoreQuery q) {
-      return postingsLead(leaf, q.getQuery(), limit, timeout, chooseCheapest);
     }
     if (query instanceof IndexOrDocValuesQuery q) {
       return postingsLead(leaf, q.getIndexQuery(), limit, timeout, chooseCheapest);
@@ -70,6 +83,9 @@ interface CandidateFilter {
     if (query instanceof TermQuery q && leaf.reader().docFreq(q.getTerm()) <= limit) {
       var postings = leaf.reader().postings(q.getTerm(), PostingsEnum.NONE);
       return postings == null ? DocIdSetIterator.empty() : postings;
+    }
+    if (chooseCheapest && query instanceof TermInSetQuery q) {
+      return termSetLead(leaf, q, limit, timeout);
     }
     if (query instanceof BooleanQuery q) {
       @Var DocIdSetIterator best = null;
@@ -93,6 +109,40 @@ interface CandidateFilter {
     return null;
   }
 
+  private static @Nullable DocIdSetIterator termSetLead(
+      LeafReaderContext leaf, TermInSetQuery query, int limit, QueryTimeout timeout)
+      throws IOException {
+    var terms = leaf.reader().terms(query.getField());
+    if (terms == null) {
+      return DocIdSetIterator.empty();
+    }
+    var dictionary = terms.iterator();
+    var requested = query.getBytesRefIterator();
+    var postings = new ArrayList<DisiWrapper>();
+    @Var long cost = 0;
+    @Var int checked = 0;
+    for (BytesRef term; (term = requested.next()) != null; ) {
+      if ((checked++ & 255) == 0 && timeout.shouldExit()) {
+        throw new DeadlineExceededException();
+      }
+      if (!dictionary.seekExact(term)) {
+        continue;
+      }
+      cost += dictionary.docFreq();
+      // Only retain a bounded set of postings and use it when its total work beats a vector scan.
+      if (postings.size() >= MAX_TERM_ITERATORS || cost > limit) {
+        return null;
+      }
+      var scorer =
+          new ConstantScoreScorer(
+              0f, ScoreMode.COMPLETE_NO_SCORES, dictionary.postings(null, PostingsEnum.NONE));
+      postings.add(new DisiWrapper(scorer, false));
+    }
+    return postings.isEmpty()
+        ? DocIdSetIterator.empty()
+        : DisjunctionDISIApproximation.of(postings, Long.MAX_VALUE);
+  }
+
   static CandidateFilter compile(
       IndexSearcher searcher, LeafReaderContext leaf, @Nullable Query query) throws IOException {
     return compile(searcher, leaf, query, null);
@@ -110,21 +160,16 @@ interface CandidateFilter {
   static CandidateFilter compile(
       IndexSearcher searcher,
       LeafReaderContext leaf,
-      @Nullable Query query,
+      @Nullable Query filter,
       @Nullable DeepStreamMemory memory,
       boolean cachePointRanges)
       throws IOException {
+    var query = unwrap(filter);
     if (query == null || query instanceof MatchAllDocsQuery) {
       return ALL;
     }
     if (query instanceof MatchNoDocsQuery) {
       return NONE;
-    }
-    if (query instanceof BoostQuery q) {
-      return compile(searcher, leaf, q.getQuery(), memory, cachePointRanges);
-    }
-    if (query instanceof ConstantScoreQuery q) {
-      return compile(searcher, leaf, q.getQuery(), memory, cachePointRanges);
     }
     if (query instanceof BooleanQuery q) {
       return compound(searcher, leaf, q, memory, cachePointRanges);
@@ -139,7 +184,7 @@ interface CandidateFilter {
       return iterator(searcher, leaf, query);
     }
     if (query instanceof TermInSetQuery terms) {
-      if (memory != null && terms.getTermsCount() > 16) {
+      if (memory != null && terms.getTermsCount() > MAX_TERM_ITERATORS) {
         return termSetMembership(searcher, leaf, terms, memory);
       }
       var clauses = new ArrayList<CandidateFilter>();

@@ -64,6 +64,11 @@ public class BatchCursorOptions {
     return new BatchCursorOptions(Optional.empty(), Optional.of(batchSize), true);
   }
 
+  /** Applies a fixed response budget while retaining the caller's document-count options. */
+  public BatchCursorOptions withHardByteLimit() {
+    return new BatchCursorOptions(this.docsRequested, this.batchSize, true);
+  }
+
   public boolean hasHardByteLimit() {
     return this.hardByteLimit;
   }

@@ -10,6 +10,7 @@ import com.xgen.mongot.cursor.batch.QueryCursorOptions;
 import com.xgen.mongot.index.IndexUnavailableException;
 import com.xgen.mongot.index.InitializedIndex;
 import com.xgen.mongot.index.ReaderClosedException;
+import com.xgen.mongot.index.SearchResultTooLargeException;
 import com.xgen.mongot.index.lucene.explain.tracing.ExplainQueryState;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.Query;
@@ -294,7 +295,8 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
     try {
       batch = indexManager.getNextBatch(cursorId, resultsSizeLimit, queryCursorOptions);
     } catch (IOException | RuntimeException | Error e) {
-      if (indexManager.shouldCloseOnBatchFailure(cursorId)) {
+      if ((queryCursorOptions.hasHardByteLimit() && e instanceof SearchResultTooLargeException)
+          || indexManager.shouldCloseOnBatchFailure(cursorId)) {
         try {
           killCursor(cursorId);
         } catch (RuntimeException | Error cleanupFailure) {

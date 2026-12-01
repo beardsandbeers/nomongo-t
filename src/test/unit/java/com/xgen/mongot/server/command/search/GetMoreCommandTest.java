@@ -5,6 +5,7 @@ import static com.xgen.testing.mongot.mock.cursor.MongotCursorBatches.MOCK_SEARC
 import static com.xgen.testing.mongot.mock.cursor.MongotCursorBatches.mockMongotCursorBatch;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -15,6 +16,7 @@ import com.xgen.mongot.cursor.MongotCursorManager;
 import com.xgen.mongot.cursor.MongotCursorNotFoundException;
 import com.xgen.mongot.cursor.MongotCursorResultInfo;
 import com.xgen.mongot.cursor.QueryBatchTimerRecorder;
+import com.xgen.mongot.cursor.batch.BatchCursorOptions;
 import com.xgen.mongot.cursor.serialization.MongotCursorBatch;
 import com.xgen.mongot.cursor.serialization.MongotCursorResult;
 import com.xgen.mongot.index.definition.IndexDefinition;
@@ -47,6 +49,7 @@ import org.bson.BsonString;
 import org.junit.Assert;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.junit.MockitoJUnitRunner;
 
 @RunWith(MockitoJUnitRunner.class)
@@ -227,21 +230,27 @@ public class GetMoreCommandTest {
   }
 
   @Test
+  @SuppressWarnings("removal")
   public void testValidGetMoreCommandWithCursorOptions() throws Exception {
     BsonDocument mockArgs =
         new BsonDocument()
             .append(GetMoreCommandDefinition.NAME, new BsonInt64(MOCK_SEARCH_CURSOR_ID))
             .append("cursorOptions", new BsonDocument().append("docsRequested", new BsonInt32(25)));
 
+    var cursorManager = getCursorManager();
     CommandFactory commandFactory =
         new GetMoreCommand.Factory(
-            getCursorManager(), CursorConfig.DEFAULT_BSON_SIZE_SOFT_LIMIT, this.metricsFactory);
+            cursorManager, CursorConfig.DEFAULT_BSON_SIZE_SOFT_LIMIT, this.metricsFactory);
 
     Command command = commandFactory.create(mockArgs);
     BsonDocument result = command.run();
     BsonDocument expected = mockMongotCursorBatch().toBson();
 
     Assert.assertEquals(expected, result);
+    var options = ArgumentCaptor.forClass(BatchCursorOptions.class);
+    verify(cursorManager).getNextBatch(eq(MOCK_SEARCH_CURSOR_ID), any(), options.capture());
+    Truth.assertThat(options.getValue().getDocsRequested()).hasValue(25);
+    Truth.assertThat(options.getValue().hasHardByteLimit()).isTrue();
   }
 
   @Test

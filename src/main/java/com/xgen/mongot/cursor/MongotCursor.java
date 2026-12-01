@@ -120,6 +120,7 @@ class MongotCursor {
               ? getExplainEnabledNextBatch(resultsSizeLimit, queryCursorOptions)
               : getExplainDisabledNextBatch(resultsSizeLimit, queryCursorOptions);
 
+      QueryCancellation.check();
       return new MongotCursorResultInfo(
           this.batchProducer.isExhausted(), nextBatch, Explain.collect(), this.namespace);
     } catch (CancellationException e) {

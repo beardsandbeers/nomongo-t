@@ -108,6 +108,46 @@ public class StreamingMatchCountTest {
   }
 
   @Test
+  public void count_sparseVectorsWithOverlappingTermPostings_excludesDeletedAndMissingVectors()
+      throws IOException {
+    try (var dir = new ByteBuffersDirectory();
+        var writer =
+            new IndexWriter(dir, new IndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE))) {
+      for (int i = 0; i < 128; i++) {
+        var doc = new Document();
+        doc.add(new StringField("id", Integer.toString(i), Field.Store.NO));
+        doc.add(new LongPoint("price", i));
+        if (i % 2 == 0) {
+          doc.add(new KnnByteVectorField("v", new byte[] {1, 0}));
+        }
+        if (i < 5) {
+          doc.add(new StringField("tag", "blue", Field.Store.NO));
+        }
+        if (i >= 4 && i < 9) {
+          doc.add(new StringField("tag", "red", Field.Store.NO));
+        }
+        writer.addDocument(doc);
+      }
+      writer.commit();
+      writer.deleteDocuments(new Term("id", "2"));
+      try (var reader = DirectoryReader.open(writer)) {
+        var searcher = new IndexSearcher(reader);
+        var tags = new TermInSetQuery("tag", List.of(new BytesRef("blue"), new BytesRef("red")));
+        var filtered =
+            new BooleanQuery.Builder()
+                .add(tags, BooleanClause.Occur.FILTER)
+                .add(LongPoint.newRangeQuery("price", 3, 7), BooleanClause.Occur.FILTER)
+                .build();
+
+        assertThat(count(searcher, tags, Long.MAX_VALUE))
+            .isEqualTo(new TotalHits(4, TotalHits.Relation.EQUAL_TO)); // 0, 4, 6, 8
+        assertThat(count(searcher, filtered, Long.MAX_VALUE))
+            .isEqualTo(new TotalHits(2, TotalHits.Relation.EQUAL_TO)); // 4, 6
+      }
+    }
+  }
+
+  @Test
   public void count_selectiveTermCrossingOneBatch_boundsVectorReads() throws IOException {
     try (var dir = new ByteBuffersDirectory();
         var writer = new IndexWriter(dir, new IndexWriterConfig())) {

@@ -69,6 +69,10 @@ final class LuceneStreamingSearchManager
       long stopAfter =
           requested.type() == Count.Type.TOTAL ? Long.MAX_VALUE : (long) requested.threshold() + 1;
       this.resultCount = stream.countMatches(ref.getIndexSearcher(), stopAfter);
+      if (this.resultCount.value() == 0
+          && this.resultCount.relation() == TotalHits.Relation.EQUAL_TO) {
+        return completedWithoutHits(this.resultCount);
+      }
     }
     if (this.countOnly
         || Explain.getQueryInfo()

@@ -8,6 +8,7 @@ import com.xgen.mongot.cursor.batch.BatchCursorOptions;
 import com.xgen.mongot.cursor.serialization.MongotCursorBatch;
 import com.xgen.mongot.cursor.serialization.MongotCursorResult;
 import com.xgen.mongot.index.IndexUnavailableException;
+import com.xgen.mongot.index.SearchResultTooLargeException;
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.index.lucene.explain.tracing.ExplainQueryState;
 import com.xgen.mongot.index.query.InvalidQueryException;
@@ -82,7 +83,8 @@ public class GetMoreCommand implements Command {
                 this.definition
                     .cursorOptions()
                     .map(BatchOptionsDefinition::toQueryCursorOptions)
-                    .orElse(BatchCursorOptions.empty()));
+                    .orElse(BatchCursorOptions.empty())
+                    .withHardByteLimit());
 
         MongotCursorResult cursorResult =
             cursorResultInfo.toCursorResult(this.definition.cursorId(), Optional.empty());
@@ -100,7 +102,9 @@ public class GetMoreCommand implements Command {
     } catch (RegexInterruptedException e) {
       this.cursorManager.killCursor(this.definition.cursorId());
       return MessageUtils.createErrorBody(e);
-    } catch (MongotCursorNotFoundException | IndexUnavailableException e) {
+    } catch (MongotCursorNotFoundException
+        | IndexUnavailableException
+        | SearchResultTooLargeException e) {
       return MessageUtils.createErrorBody(e);
     } catch (Exception e) {
       // we didn't expect this error, so we will log the entire stack trace for diagnostics
