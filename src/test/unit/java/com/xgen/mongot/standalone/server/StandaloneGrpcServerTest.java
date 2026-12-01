@@ -6431,6 +6431,71 @@ public class StandaloneGrpcServerTest {
   }
 
   @Test
+  public void search_deepStreamScoreDetails_matchReturnedScoresAcrossPages() throws Exception {
+    Similarity.load();
+    try (var f = new Fixture(data())) {
+      String id = createStreamIndex(f, false, 1);
+      upsertStreamVectors(f, id, 3);
+      var query = bson("{vectorSearch:{path:'v',queryVector:[1,0],stream:true},scoreDetails:true}");
+      var first =
+          f.queries.search(
+              QueryRequest.newBuilder().setIndexId(id).setBatchSize(2).setQueryBson(query).build());
+      assertThat(first.getCursorId()).isNotEqualTo(0);
+      var last = f.queries.getMore(streamPage(first.getCursorId(), 2));
+      var ids = new ArrayList<Integer>();
+      for (var page : List.of(first, last)) {
+        for (var result :
+            new RawBsonDocument(page.getBatchBson().toByteArray()).getArray("results")) {
+          var hit = result.asDocument();
+          int doc = hit.getInt32("_id").getValue();
+          ids.add(doc);
+          double score = hit.getNumber("$searchScore").doubleValue();
+          assertThat(score).isEqualTo((double) (1f / (1 + doc * doc)));
+          assertThat(hit.getDocument("$searchScoreDetails").getNumber("value").doubleValue())
+              .isEqualTo(score);
+        }
+      }
+      assertThat(ids).containsExactly(0, 1, 2);
+      assertThat(last.getCursorId()).isEqualTo(0);
+      assertThat(f.hasOpenCursors(id)).isFalse();
+    }
+  }
+
+  @Test
+  public void search_queryPlannerOnCappedDeepStream_doesNotSpendDiscoveryBudget() throws Exception {
+    assertDeepPlannerOnly(false);
+  }
+
+  @Test
+  public void vectorSearch_queryPlannerOnCappedDeepStream_doesNotSpendDiscoveryBudget()
+      throws Exception {
+    assertDeepPlannerOnly(true);
+  }
+
+  private void assertDeepPlannerOnly(boolean vectorStage) throws Exception {
+    Similarity.load();
+    try (var f = new Fixture(data())) {
+      String id = createStreamIndex(f, vectorStage, 1);
+      upsertStreamVectors(f, id, 16);
+      String criteria = "{path:'v',queryVector:[1,0],stream:{maxCachedNodes:1}}";
+      var request =
+          QueryRequest.newBuilder()
+              .setIndexId(id)
+              .setQueryBson(bson(vectorStage ? criteria : "{vectorSearch:" + criteria + "}"))
+              .setExplainVerbosity(ExplainVerbosity.EXPLAIN_VERBOSITY_QUERY_PLANNER);
+      for (int batchSize : List.of(1, 8)) {
+        var explain = request.setBatchSize(batchSize).build();
+        var plan = vectorStage ? f.queries.vectorSearch(explain) : f.queries.search(explain);
+        assertThat(plan.getExplainBson().isEmpty()).isFalse();
+        assertThat(new RawBsonDocument(plan.getBatchBson().toByteArray()).getArray("results"))
+            .isEmpty();
+        assertThat(plan.getCursorId()).isEqualTo(0);
+        assertThat(f.hasOpenCursors(id)).isFalse();
+      }
+    }
+  }
+
+  @Test
   public void searchMeta_oversizedDeepBudget_matchesSearchValidation() throws Exception {
     Similarity.load();
     try (var f = new Fixture(data())) {

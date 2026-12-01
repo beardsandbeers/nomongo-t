@@ -30,12 +30,47 @@ import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.TermInSetQuery;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.store.ByteBuffersDirectory;
+import org.apache.lucene.util.BytesRef;
 import org.junit.Test;
 
 public class StreamingMatchCountTest {
+  @Test
+  public void count_absentRequiredTerm_canFinishWithNoBitmapCapacity() throws IOException {
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      var doc = new Document();
+      doc.add(new KnnByteVectorField("v", new byte[] {1, 0}));
+      doc.add(new StringField("tag", "0", Field.Store.NO));
+      writer.addDocument(doc);
+      try (var reader = DirectoryReader.open(writer)) {
+        var searcher = new IndexSearcher(reader);
+        var members =
+            new TermInSetQuery(
+                "tag",
+                IntStream.range(0, 17).mapToObj(i -> new BytesRef(Integer.toString(i))).toList());
+        var absent = new TermQuery(new Term("tag", "absent"));
+        for (boolean absentFirst : new boolean[] {true, false}) {
+          var filter =
+              new BooleanQuery.Builder()
+                  .add(absentFirst ? absent : members, BooleanClause.Occur.FILTER)
+                  .add(absentFirst ? members : absent, BooleanClause.Occur.FILTER)
+                  .build();
+          assertThat(searcher.count(filter)).isEqualTo(0);
+          assertThat(count(searcher, filter, Long.MAX_VALUE).value()).isEqualTo(0);
+          try (var competing = new DeepStreamMemory()) {
+            competing.reserve(DeepStreamMemory.LIMIT - 2 * 512);
+            assertThat(count(searcher, filter, Long.MAX_VALUE))
+                .isEqualTo(new TotalHits(0, TotalHits.Relation.EQUAL_TO));
+          }
+        }
+      }
+    }
+  }
+
   @Test
   public void count_selectiveTermCrossingOneBatch_boundsVectorReads() throws IOException {
     try (var dir = new ByteBuffersDirectory();

@@ -1,7 +1,11 @@
 package com.xgen.mongot.index.lucene.query;
 
+import static com.google.common.truth.Truth.assertThat;
+
 import com.xgen.mongot.index.definition.DocumentFieldDefinition;
+import com.xgen.mongot.index.lucene.streaming.StreamingKnnQuery;
 import com.xgen.mongot.index.query.InvalidQueryException;
+import com.xgen.mongot.index.query.operators.StreamingOptions;
 import com.xgen.mongot.index.query.points.DatePoint;
 import com.xgen.mongot.index.query.points.DoublePoint;
 import com.xgen.mongot.index.query.points.LongPoint;
@@ -10,14 +14,30 @@ import com.xgen.testing.mongot.index.definition.DocumentFieldDefinitionBuilder;
 import com.xgen.testing.mongot.index.definition.FieldDefinitionBuilder;
 import com.xgen.testing.mongot.index.definition.TokenFieldDefinitionBuilder;
 import com.xgen.testing.mongot.index.query.operators.OperatorBuilder;
+import java.io.IOException;
 import java.util.Calendar;
 import java.util.Optional;
 import java.util.TimeZone;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.lucene.document.Document;
+import org.apache.lucene.document.Field;
+import org.apache.lucene.document.KnnByteVectorField;
 import org.apache.lucene.document.SortedSetDocValuesField;
+import org.apache.lucene.document.StringField;
+import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.FilterLeafReader;
+import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.PostingsEnum;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.index.Terms;
+import org.apache.lucene.index.TermsEnum;
 import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.IndexOrDocValuesQuery;
+import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.TermQuery;
+import org.apache.lucene.search.TotalHits;
+import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.util.BytesRef;
 import org.bson.types.ObjectId;
 import org.junit.Assert;
@@ -106,6 +126,78 @@ public class EqualsQueryFactoryTest {
             .build();
 
     LuceneSearchTranslation.mapped(mappings).assertTranslatedTo(operator, expectedOperator);
+  }
+
+  @Test
+  public void translatedTokenEquals_denseVectorCountUsesDocumentFrequency() throws Exception {
+    var mappings =
+        DocumentFieldDefinitionBuilder.builder()
+            .field(
+                "a",
+                FieldDefinitionBuilder.builder()
+                    .token(TokenFieldDefinitionBuilder.builder().build())
+                    .build())
+            .build();
+    var operator = OperatorBuilder.equals().path("a").value("blue").build();
+    var filter = LuceneSearchTranslation.mapped(mappings).translate(operator);
+    String field = "$type:token/a";
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      for (int i = 0; i < 2048; i++) {
+        var doc = new Document();
+        doc.add(new KnnByteVectorField("v", new byte[] {1, 0}));
+        String tag = i % 2 == 0 ? "blue" : "red";
+        doc.add(new StringField(field, tag, Field.Store.NO));
+        doc.add(new SortedSetDocValuesField(field, new BytesRef(tag)));
+        writer.addDocument(doc);
+      }
+      writer.forceMerge(1);
+      try (var reader = DirectoryReader.open(writer)) {
+        var leaf = reader.leaves().getFirst().reader();
+        var postingsOpened = new AtomicInteger();
+        leaf.incRef();
+        try (var observed =
+            new FilterLeafReader(leaf) {
+              @Override
+              public Terms terms(String name) throws IOException {
+                var terms = super.terms(name);
+                if (!name.equals(field) || terms == null) {
+                  return terms;
+                }
+                return new FilterTerms(terms) {
+                  @Override
+                  public TermsEnum iterator() throws IOException {
+                    return new FilterTermsEnum(super.iterator()) {
+                      @Override
+                      public PostingsEnum postings(PostingsEnum reuse, int flags)
+                          throws IOException {
+                        postingsOpened.incrementAndGet();
+                        return super.postings(reuse, flags);
+                      }
+                    };
+                  }
+                };
+              }
+
+              @Override
+              public CacheHelper getCoreCacheHelper() {
+                return null;
+              }
+
+              @Override
+              public CacheHelper getReaderCacheHelper() {
+                return null;
+              }
+            }) {
+          var stream =
+              new StreamingKnnQuery.Bytes(
+                  "v", new byte[] {1, 0}, 256, filter, StreamingOptions.defaults());
+          assertThat(stream.countMatches(new IndexSearcher(observed), Long.MAX_VALUE))
+              .isEqualTo(new TotalHits(1024, TotalHits.Relation.EQUAL_TO));
+          assertThat(postingsOpened.get()).isEqualTo(0);
+        }
+      }
+    }
   }
 
   @Test

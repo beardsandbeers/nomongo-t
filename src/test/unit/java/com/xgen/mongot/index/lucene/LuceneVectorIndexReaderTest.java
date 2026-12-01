@@ -11,6 +11,7 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
+import com.xgen.mongot.cursor.batch.BatchCursorOptions;
 import com.xgen.mongot.cursor.batch.BatchSizeStrategySelector;
 import com.xgen.mongot.cursor.batch.QueryCursorOptions;
 import com.xgen.mongot.featureflag.FeatureFlags;
@@ -247,7 +248,15 @@ public class LuceneVectorIndexReaderTest {
     @Test
     public void query_largeNativeBatchWithEarlyByteCut_drainsEveryHitAcrossShortPages()
         throws Exception {
-      int total = 2 * LuceneStreamingSearchManager.MAX_PAGE_HITS + 13;
+      assertNativeStreamDrain(2 * LuceneStreamingSearchManager.MAX_PAGE_HITS + 13, false);
+    }
+
+    @Test
+    public void query_zeroSizedGetMoreAfterByteCut_preservesContinuation() throws Exception {
+      assertNativeStreamDrain(64, true);
+    }
+
+    private void assertNativeStreamDrain(int total, boolean requestEmptyBatch) throws Exception {
       var path = FieldPath.parse("unquantized.vector.path");
       String field = FieldName.TypeField.KNN_VECTOR.getLuceneFieldName(path, Optional.empty());
       for (int id = 0; id < total; id++) {
@@ -286,6 +295,16 @@ public class LuceneVectorIndexReaderTest {
         assertThat(first.size()).isLessThan(LuceneStreamingSearchManager.MAX_PAGE_HITS);
         first.forEach(hit -> ids.add(hit.asDocument().getInt32("_id").getValue()));
         var large = Bytes.ofMebi(1);
+        if (requestEmptyBatch) {
+          assertThat(producer.isExhausted()).isFalse();
+          var empty = new BatchCursorOptions(Optional.empty(), Optional.of(0));
+          // MongotCursor applies each getMore's options to the shared strategy before execute.
+          strategy.adjust(empty);
+          producer.execute(large, empty);
+          assertThat(producer.getNextBatch(large)).isEmpty();
+          assertThat(producer.isExhausted()).isFalse();
+          strategy.adjust(options);
+        }
         while (!producer.isExhausted()) {
           producer.execute(large, options);
           var batch = producer.getNextBatch(large);
