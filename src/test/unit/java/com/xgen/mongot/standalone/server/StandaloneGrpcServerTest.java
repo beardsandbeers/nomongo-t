@@ -6340,6 +6340,40 @@ public class StandaloneGrpcServerTest {
   }
 
   @Test
+  public void search_openEndedStreamWithTotalCount_countsBeyondFirstPage() throws Exception {
+    assertOpenEndedTotal(1);
+  }
+
+  @Test
+  public void search_partitionedOpenEndedStreamWithTotalCount_countsBeyondFirstPage()
+      throws Exception {
+    assertOpenEndedTotal(2);
+  }
+
+  private void assertOpenEndedTotal(int partitions) throws Exception {
+    Similarity.load();
+    try (var f = new Fixture(data())) {
+      String id = createStreamIndex(f, false, partitions);
+      upsertStreamVectors(f, id, 512);
+      var first =
+          f.queries.search(
+              QueryRequest.newBuilder()
+                  .setIndexId(id)
+                  .setBatchSize(1)
+                  .setQueryBson(
+                      bson(
+                          "{vectorSearch:{path:'v',queryVector:[1,0],stream:true},"
+                              + "count:{type:'total'}}"))
+                  .build());
+
+      assertThat(first.getCursorId()).isNotEqualTo(0);
+      var metadata = new RawBsonDocument(first.getMetadataBson().toByteArray());
+      assertCompleteStream(f, false, first, 512, 97);
+      assertThat(metadata.getDocument("count").getInt64("total").getValue()).isEqualTo(512);
+    }
+  }
+
+  @Test
   public void getMore_vectorSearchAfterOpeningRpcDeadline_drainsWithFreshDeadline()
       throws Exception {
     assertResumeAfterDeadline(true, 1);

@@ -269,6 +269,139 @@ public class MongotCursorManagerImplTest {
   }
 
   @Test
+  public void killIndexCursors_deepSearchStillOpening_interruptsTraversalBeforeRegistration()
+      throws Exception {
+    assertOpeningTraversalCancelled(false);
+  }
+
+  @Test
+  public void close_deepSearchStillOpening_interruptsTraversalBeforeRegistration()
+      throws Exception {
+    assertOpeningTraversalCancelled(true);
+  }
+
+  private static void assertOpeningTraversalCancelled(boolean shutdown) throws Exception {
+    var cursor =
+        openDeepCursor(
+            com.xgen.mongot.util.concurrent.Executors.singleThreadScheduledExecutor(
+                "opening-cursor-test", new SimpleMeterRegistry()));
+    cursor.manager().killCursor(cursor.id());
+    var entered = new CountDownLatch(1);
+    var stopped = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    org.mockito.Mockito.doAnswer(
+            call -> {
+              entered.countDown();
+              try {
+                while (!release.await(10, TimeUnit.MILLISECONDS)) {
+                  QueryCancellation.check();
+                }
+              } catch (RuntimeException cancelled) {
+                stopped.countDown();
+                throw cancelled;
+              }
+              throw new IOException("Fixture released the opening reader");
+            })
+        .when(cursor.reader())
+        .query(any(), any(), any(), any());
+    var query =
+        com.xgen.mongot.index.query.SearchQuery.fromBson(
+            org.bson.BsonDocument.parse("{vectorSearch:{path:'v',queryVector:[1.0],stream:true}}"));
+    var generation = cursor.generation().getGenerationId();
+    try (var workers = Executors.newFixedThreadPool(2)) {
+      var opening =
+          workers.submit(
+              () ->
+                  cursor
+                      .manager()
+                      .newCursor(
+                          MOCK_INDEX_DATABASE_NAME,
+                          MOCK_INDEX_LAST_OBSERVED_COLLECTION_NAME,
+                          MOCK_INDEX_COLLECTION_UUID,
+                          Optional.empty(),
+                          query,
+                          QueryCursorOptions.empty(),
+                          QueryOptimizationFlags.DEFAULT_OPTIONS,
+                          Optional.empty()));
+      try {
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        cursor.catalog().removeIndex(generation.indexId);
+        var retiring =
+            workers.submit(
+                () -> {
+                  if (shutdown) {
+                    cursor.manager().close();
+                  } else {
+                    cursor.manager().killIndexCursors(generation);
+                  }
+                });
+        assertThat(stopped.await(2, TimeUnit.SECONDS)).isTrue();
+        Assert.assertThrows(ExecutionException.class, () -> opening.get(5, TimeUnit.SECONDS));
+        retiring.get(5, TimeUnit.SECONDS);
+      } finally {
+        release.countDown();
+      }
+    } finally {
+      if (!shutdown) {
+        cursor.manager().close();
+      }
+    }
+  }
+
+  @Test
+  public void hasOpenCursors_generationRetiring_remainsInUseUntilProducerCloses() throws Exception {
+    assertRetirementTracksClosingProducer(false);
+  }
+
+  @Test
+  public void killIndexCursors_generationAlreadyRetiring_waitsForProducerClose() throws Exception {
+    assertRetirementTracksClosingProducer(true);
+  }
+
+  private static void assertRetirementTracksClosingProducer(boolean secondRetirement)
+      throws Exception {
+    var cursor = openDeepCursor(mock(NamedScheduledExecutorService.class));
+    var closing = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    org.mockito.Mockito.doAnswer(
+            call -> {
+              closing.countDown();
+              assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+              return null;
+            })
+        .when(cursor.producer())
+        .close();
+    var generation = cursor.generation().getGenerationId();
+    cursor.catalog().removeIndex(generation.indexId);
+    try (var workers = Executors.newFixedThreadPool(2)) {
+      var retirement = workers.submit(() -> cursor.manager().killIndexCursors(generation));
+      try {
+        assertThat(closing.await(5, TimeUnit.SECONDS)).isTrue();
+        if (secondRetirement) {
+          var started = new CountDownLatch(1);
+          var second =
+              workers.submit(
+                  () -> {
+                    started.countDown();
+                    cursor.manager().killIndexCursors(generation);
+                  });
+          assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+          Assert.assertThrows(
+              java.util.concurrent.TimeoutException.class, () -> second.get(1, TimeUnit.SECONDS));
+          release.countDown();
+          second.get(5, TimeUnit.SECONDS);
+        } else {
+          assertThat(cursor.manager().hasOpenCursors(generation)).isTrue();
+        }
+      } finally {
+        release.countDown();
+      }
+      retirement.get(5, TimeUnit.SECONDS);
+      assertThat(cursor.manager().hasOpenCursors(generation)).isFalse();
+    }
+  }
+
+  @Test
   public void killIndexCursors_siblingOpening_signalsAlreadyRunningPageBeforeWaiting()
       throws Exception {
     var cursor = openDeepCursor(mock(NamedScheduledExecutorService.class));

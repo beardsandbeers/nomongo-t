@@ -318,6 +318,60 @@ public class RankedVectorCursorTest {
   }
 
   @Test
+  public void open_cancelledDuringSmallLeadSelection_stopsProbingRequiredTerms() throws Exception {
+    var probes = new java.util.concurrent.atomic.AtomicInteger();
+    var clauses = new BooleanQuery.Builder();
+    var doc = new Document();
+    doc.add(new KnnFloatVectorField("v", TARGET));
+    int clauseCount = 768;
+    java.util.stream.IntStream.range(0, clauseCount)
+        .forEach(
+            i -> {
+              String value = Integer.toString(i);
+              doc.add(new StringField("group", value, Field.Store.NO));
+              clauses.add(
+                  new TermQuery(new Term("group", value)) {
+                    @Override
+                    public Term getTerm() {
+                      probes.incrementAndGet();
+                      return super.getTerm();
+                    }
+                  },
+                  Occur.FILTER);
+            });
+    var options = openEndedOptions("{initialScoreBudget:1}");
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      // Every required term occurs twice, so none qualifies as a one-document scan lead.
+      writer.addDocument(doc);
+      writer.addDocument(doc);
+      var filter = clauses.build();
+      try (var snapshot = DirectoryReader.open(writer);
+          var scope =
+              QueryCancellation.openScope(
+                  () -> {
+                    if (probes.get() > 0) {
+                      throw new CancellationException("Cancelled during term dictionary lookup");
+                    }
+                  })) {
+        assertThrows(
+            CancellationException.class,
+            () ->
+                RankedVectorCursor.open(
+                        new IndexSearcher(snapshot),
+                        "v",
+                        TARGET,
+                        filter,
+                        options,
+                        RankedVectorCursor.Use.CURSOR,
+                        1)
+                    .close());
+      }
+    }
+    assertThat(probes.get()).isLessThan(clauseCount);
+  }
+
+  @Test
   public void compile_wideBooleanHonorsDeadlineWhileBuildingClauses() {
     var leaf = this.reader.leaves().getFirst();
     var local = new IndexSearcher(leaf.reader());
@@ -571,6 +625,33 @@ public class RankedVectorCursorTest {
         assertThat(stats.getInt64("reservedMemoryBytes").getValue()).isLessThan(1L << 20);
         assertThat(stats.getInt32("totalDistinctScored").getValue()).isEqualTo(2);
       }
+    }
+  }
+
+  @Test
+  public void explanation_memoryOnlyCursor_reportsEffectiveQueueCapacity() throws Exception {
+    var config = openEndedOptions("{initialScoreBudget:120,lookaheadHits:1}");
+    String pathKey = "mongot.vectorStream.scratchPath";
+    String capacityKey = "mongot.vectorStream.queueEntries";
+    String previousPath = System.clearProperty(pathKey);
+    String previousCapacity = System.setProperty(capacityKey, "16");
+    try (var cursor = RankedVectorCursor.open(this.searcher, "v", TARGET, null, config)) {
+      var stats = cursor.explanation(true, false);
+      // No page has been delivered. At most one accepted hit left its leaf for the lookahead.
+      int minimumResident =
+          stats.getArray("segments").stream()
+              .mapToInt(segment -> segment.asDocument().getInt32("filterAccepted").getValue() - 1)
+              .max()
+              .orElseThrow();
+      assertThat(stats.getInt64("peakScratchBytes").getValue()).isEqualTo(0);
+      assertThat(minimumResident).isGreaterThan(16);
+      var reportedLimit = stats.getInt32("hotQueueEntriesPerLeaf", null);
+      assertWithMessage("reported queue capacity must cover %s resident hits", minimumResident)
+          .that(reportedLimit == null || reportedLimit.getValue() >= minimumResident)
+          .isTrue();
+    } finally {
+      restoreProperty(pathKey, previousPath);
+      restoreProperty(capacityKey, previousCapacity);
     }
   }
 
