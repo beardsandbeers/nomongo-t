@@ -6756,6 +6756,57 @@ public class StandaloneGrpcServerTest {
   }
 
   @Test
+  public void search_readLeaseInvalidatedDuringOpeningPage_stopsBeforeCursorPublication()
+      throws Exception {
+    Similarity.load();
+    try (var f = new Fixture(data());
+        var caller = Executors.newSingleThreadExecutor()) {
+      String id = createStreamIndex(f, false, 1);
+      upsertStreamVectors(f, id, 512);
+      var entered = new CountDownLatch(1);
+      var release = new CountDownLatch(1);
+      captureSnapshot(
+          f,
+          id,
+          (actual, observed) ->
+              Mockito.doAnswer(
+                      call -> {
+                        Runnable cancellation = call.getArgument(0);
+                        actual.setCancellationCheck(
+                            () -> {
+                              entered.countDown();
+                              try {
+                                while (!release.await(10, TimeUnit.MILLISECONDS)) {
+                                  cancellation.run();
+                                }
+                              } catch (InterruptedException interrupted) {
+                                throw new AssertionError(interrupted);
+                              }
+                              cancellation.run();
+                            });
+                        return null;
+                      })
+                  .when(observed)
+                  .setCancellationCheck(ArgumentMatchers.any()));
+      var request = streamRequest(id, false, "{initialScoreBudget:128,lookaheadHits:2}");
+      var opening = caller.submit(() -> f.queries.search(request));
+      try {
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        f.runtime.reads().invalidate(id);
+        var failure =
+            assertThrows(
+                java.util.concurrent.ExecutionException.class,
+                () -> opening.get(2, TimeUnit.SECONDS));
+        assertThat(Status.fromThrowable(failure.getCause()).getCode())
+            .isEqualTo(Status.Code.UNAVAILABLE);
+      } finally {
+        release.countDown();
+      }
+      assertThat(f.hasOpenCursors(id)).isFalse();
+    }
+  }
+
+  @Test
   public void killCursor_activeSpillingGetMore_standaloneStopsBeforePageCompletes()
       throws Exception {
     assertActiveStop(CursorStop.KILL_RPC);

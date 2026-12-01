@@ -220,7 +220,12 @@ public class MongotCursorManagerImplTest {
   }
 
   private record DeepCursor(
-      MongotCursorManagerImpl manager, long id, com.xgen.mongot.index.BatchProducer producer) {}
+      MongotCursorManagerImpl manager,
+      long id,
+      com.xgen.mongot.index.BatchProducer producer,
+      DefaultIndexCatalog catalog,
+      IndexGeneration generation,
+      com.xgen.mongot.index.SearchIndexReader reader) {}
 
   private static DeepCursor openDeepCursor(NamedScheduledExecutorService sweeper) throws Exception {
     var generation = mockIndexGeneration();
@@ -260,7 +265,77 @@ public class MongotCursorManagerImplTest {
                 QueryOptimizationFlags.DEFAULT_OPTIONS,
                 Optional.empty())
             .cursorId;
-    return new DeepCursor(manager, cursorId, producer);
+    return new DeepCursor(manager, cursorId, producer, catalog, generation, index.getReader());
+  }
+
+  @Test
+  public void killIndexCursors_siblingOpening_signalsAlreadyRunningPageBeforeWaiting()
+      throws Exception {
+    var cursor = openDeepCursor(mock(NamedScheduledExecutorService.class));
+    var opening = new CountDownLatch(1);
+    var paging = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var generation = cursor.generation().getGenerationId();
+    var query =
+        new CursorQuery.Search(
+            com.xgen.mongot.index.query.SearchQuery.fromBson(
+                org.bson.BsonDocument.parse(
+                    "{vectorSearch:{path:'v',queryVector:[1.0],stream:true}}")));
+    var second = mock(com.xgen.mongot.index.BatchProducer.class);
+    org.mockito.Mockito.doAnswer(
+            call -> {
+              opening.countDown();
+              assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+              return new com.xgen.mongot.index.SearchIndexReader.SearchProducerAndMetaResults(
+                  second, com.xgen.mongot.index.MetaResults.EMPTY);
+            })
+        .when(cursor.reader())
+        .query(any(), any(), any(), any());
+    org.mockito.Mockito.doAnswer(
+            call -> {
+              paging.countDown();
+              while (!release.await(10, TimeUnit.MILLISECONDS)) {
+                QueryCancellation.check();
+              }
+              QueryCancellation.check();
+              return null;
+            })
+        .when(cursor.producer())
+        .execute(any(), any());
+    try (var workers = Executors.newFixedThreadPool(3)) {
+      var page =
+          workers.submit(
+              () ->
+                  cursor
+                      .manager()
+                      .getNextBatch(
+                          cursor.id(),
+                          CursorConfig.DEFAULT_BSON_SIZE_SOFT_LIMIT,
+                          QueryCursorOptions.empty()));
+      try {
+        assertThat(paging.await(5, TimeUnit.SECONDS)).isTrue();
+        workers.submit(
+            () ->
+                cursor
+                    .manager()
+                    .newCursor(
+                        generation,
+                        query,
+                        QueryCursorOptions.empty(),
+                        QueryOptimizationFlags.DEFAULT_OPTIONS));
+        assertThat(opening.await(5, TimeUnit.SECONDS)).isTrue();
+        cursor.catalog().removeIndex(generation.indexId);
+        var retiring = workers.submit(() -> cursor.manager().killIndexCursors(generation));
+        var failure =
+            Assert.assertThrows(ExecutionException.class, () -> page.get(2, TimeUnit.SECONDS));
+        assertThat(failure.getCause()).isInstanceOf(MongotCursorNotFoundException.class);
+        release.countDown();
+        retiring.get(5, TimeUnit.SECONDS);
+        assertThat(cursor.manager().hasOpenCursors(generation)).isFalse();
+      } finally {
+        release.countDown();
+      }
+    }
   }
 
   @Test

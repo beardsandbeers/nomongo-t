@@ -1603,6 +1603,67 @@ public class MultiLuceneSearchIndexReaderTest {
   }
 
   @Test
+  public void query_concurrentOpenEndedVector_propagatesCancellationToPartitionWorker()
+      throws Exception {
+    var query =
+        SearchQuery.fromBson(
+            BsonDocument.parse(
+                "{concurrent:true,vectorSearch:{path:'v',queryVector:[1.0],stream:true}}"));
+    var options = QueryCursorOptions.empty();
+    var workerEntered = new CountDownLatch(1);
+    var workerChecked = new java.util.concurrent.atomic.AtomicBoolean();
+    var commandThread = Thread.currentThread();
+    var firstReader = mock(LuceneSearchIndexReader.class);
+    var secondReader = mock(LuceneSearchIndexReader.class);
+    var firstProducer = mock(LuceneSearchBatchProducer.class);
+    var secondProducer = mock(LuceneSearchBatchProducer.class);
+    var pool = spy(Executors.fixedSizeThreadPool("vector-partition", 1, new SimpleMeterRegistry()));
+    try (var cancellation =
+        QueryCancellation.openScope(
+            () -> {
+              if (Thread.currentThread() != commandThread) {
+                workerChecked.set(true);
+              }
+            })) {
+      Mockito.doAnswer(
+              call -> {
+                call.callRealMethod();
+                awaitPartitionLatch(workerEntered);
+                return null;
+              })
+          .when(pool)
+          .execute(any());
+      Mockito.when(firstReader.query(any(), any(), any(), any()))
+          .thenAnswer(
+              call -> {
+                assertTrue(Thread.currentThread() != commandThread);
+                workerEntered.countDown();
+                QueryCancellation.check();
+                return new SearchProducerAndMetaResults(firstProducer, MetaResults.EMPTY);
+              });
+      Mockito.when(secondReader.query(any(), any(), any(), any()))
+          .thenReturn(new SearchProducerAndMetaResults(secondProducer, MetaResults.EMPTY));
+      var reader =
+          new MultiLuceneSearchIndexReader(
+              List.of(firstReader, secondReader),
+              drillSidewaysEnabledRegistry(),
+              Optional.of(pool));
+      var result =
+          reader.query(
+              query,
+              options,
+              BatchSizeStrategySelector.forQuery(query, options),
+              QueryOptimizationFlags.DEFAULT_OPTIONS);
+      result.searchBatchProducer.close();
+
+      assertTrue(
+          "partition worker must see the command cancellation callback", workerChecked.get());
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  @Test
   public void query_interruptedPartitionJoin_drainsAndClosesLateProducer() throws Exception {
     var workerEntered = new CountDownLatch(1);
     var callerFinished = new CountDownLatch(1);

@@ -49,6 +49,7 @@ import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.MultiReader;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.Term;
@@ -57,13 +58,17 @@ import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.search.BooleanClause.Occur;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.DocIdSetIterator;
+import org.apache.lucene.search.FilterWeight;
 import org.apache.lucene.search.IndexOrDocValuesQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.KnnFloatVectorQuery;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.ScoreMode;
+import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.TermInSetQuery;
 import org.apache.lucene.search.TermQuery;
+import org.apache.lucene.search.Weight;
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.hnsw.HnswGraph;
@@ -426,6 +431,116 @@ public class RankedVectorCursorTest {
           });
     }
     assertThat(this.reader.getRefCount()).isEqualTo(refs);
+  }
+
+  @Test
+  public void open_interruptedWithPilotStillRunning_holdsReaderUntilWorkerExits() throws Exception {
+    var config = openEndedOptions("{initialScoreBudget:1}");
+    int refs = this.reader.getRefCount();
+    var entered = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var callerJoined = new CountDownLatch(1);
+    var callingThread = new AtomicReference<Thread>();
+    try (var worker = Executors.newSingleThreadExecutor();
+        var caller = Executors.newSingleThreadExecutor()) {
+      var searcher =
+          new IndexSearcher(
+              this.reader,
+              task -> {
+                worker.execute(task);
+                awaitPilotLatch(entered);
+              });
+      var opening =
+          caller.submit(
+              () -> {
+                callingThread.set(Thread.currentThread());
+                try (var cursor =
+                    RankedVectorCursor.open(
+                        searcher,
+                        "v",
+                        TARGET,
+                        null,
+                        config,
+                        RankedVectorCursor.Use.CURSOR,
+                        1,
+                        vectors -> {
+                          if (Thread.currentThread() == callingThread.get()) {
+                            callerJoined.countDown();
+                            Thread.currentThread().interrupt();
+                          } else {
+                            entered.countDown();
+                            awaitPilotLatch(release);
+                          }
+                          return vectors;
+                        })) {
+                  return cursor.cachedNodes();
+                }
+              });
+      try {
+        awaitPilotLatch(callerJoined);
+        try {
+          opening.get(300, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException | java.util.concurrent.ExecutionException ignored) {
+          // Inspect the reader before the held worker is allowed to leave Lucene.
+        }
+        assertWithMessage("worker still owns the pinned reader")
+            .that(this.reader.getRefCount())
+            .isEqualTo(refs + 1);
+        assertThat(opening.isDone()).isFalse();
+      } finally {
+        release.countDown();
+      }
+      assertThrows(
+          java.util.concurrent.ExecutionException.class, () -> opening.get(5, TimeUnit.SECONDS));
+    }
+    assertThat(this.reader.getRefCount()).isEqualTo(refs);
+  }
+
+  private static void awaitPilotLatch(CountDownLatch latch) {
+    try {
+      assertThat(latch.await(5, TimeUnit.SECONDS)).isTrue();
+    } catch (InterruptedException interrupted) {
+      throw new AssertionError(interrupted);
+    }
+  }
+
+  @Test
+  public void test_wideBooleanDeadlineDuringFirstClause_stopsMembershipEvaluation()
+      throws Exception {
+    var leaf = this.reader.leaves().getFirst();
+    var local = new IndexSearcher(leaf.reader());
+    var expired = new AtomicBoolean();
+    var expireOnFirstClause = new AtomicBoolean();
+    local.setTimeout(expired::get);
+    var clauses = new BooleanQuery.Builder();
+    clauses.add(
+        new TermQuery(new Term("group", "0")) {
+          @Override
+          public Weight createWeight(IndexSearcher searcher, ScoreMode mode, float boost)
+              throws IOException {
+            return new FilterWeight(super.createWeight(searcher, mode, boost)) {
+              @Override
+              public ScorerSupplier scorerSupplier(LeafReaderContext context) throws IOException {
+                expired.set(expireOnFirstClause.get());
+                return super.scorerSupplier(context);
+              }
+            };
+          }
+        },
+        Occur.SHOULD);
+    for (int i = 1; i < 512; i++) {
+      clauses.add(new TermQuery(new Term("group", Integer.toString(i))), Occur.SHOULD);
+    }
+    try (var memory = new DeepStreamMemory()) {
+      var membership =
+          CandidateFilter.compile(local, leaf.reader().getContext(), clauses.build(), memory);
+      var docs = new int[] {0, 1, 2};
+      var matches = new boolean[docs.length];
+      membership.test(docs, matches);
+      assertThat(matches).isEqualTo(new boolean[] {true, true, true});
+      expireOnFirstClause.set(true);
+      assertThrows(DeadlineExceededException.class, () -> membership.test(docs, matches));
+    }
   }
 
   @Test
