@@ -11,7 +11,9 @@ import com.xgen.mongot.index.IndexUnavailableException;
 import com.xgen.mongot.index.SearchResultTooLargeException;
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.index.lucene.explain.tracing.ExplainQueryState;
+import com.xgen.mongot.index.query.DeadlineExceededException;
 import com.xgen.mongot.index.query.InvalidQueryException;
+import com.xgen.mongot.index.query.VectorStreamResourceLimitException;
 import com.xgen.mongot.metrics.MetricsFactory;
 import com.xgen.mongot.server.command.Command;
 import com.xgen.mongot.server.command.CommandFactory;
@@ -21,6 +23,7 @@ import com.xgen.mongot.server.message.MessageUtils;
 import com.xgen.mongot.util.Bytes;
 import com.xgen.mongot.util.bson.parser.BsonDocumentParser;
 import com.xgen.mongot.util.bson.parser.BsonParseException;
+import com.xgen.mongot.util.mongodb.Errors;
 import com.xgen.mongot.util.regex.RegexBudget;
 import com.xgen.mongot.util.regex.RegexInterruptedException;
 import com.xgen.mongot.util.regex.RegexLimitExceededException;
@@ -29,6 +32,7 @@ import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.Timer;
 import io.opentelemetry.context.Scope;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import org.bson.BsonDocument;
 import org.slf4j.Logger;
@@ -95,6 +99,12 @@ public class GetMoreCommand implements Command {
         queryBatchTimerRecorder.recordSample(sample);
         return batch.toBson();
       }
+    } catch (VectorStreamResourceLimitException e) {
+      return MessageUtils.createError(
+          Errors.ADMISSION_QUEUE_OVERFLOW, Objects.requireNonNull(e.getMessage()));
+    } catch (DeadlineExceededException e) {
+      return MessageUtils.createError(
+          Errors.MAX_TIME_MS_EXPIRED, Objects.requireNonNull(e.getMessage()));
     } catch (RegexLimitExceededException e) {
       this.regexAnalysisLimitExceeded.increment();
       this.cursorManager.killCursor(this.definition.cursorId());

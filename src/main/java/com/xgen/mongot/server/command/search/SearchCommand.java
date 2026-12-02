@@ -36,11 +36,13 @@ import com.xgen.mongot.index.lucene.explain.explainers.AggregationFeatureExplain
 import com.xgen.mongot.index.lucene.explain.explainers.MetadataFeatureExplainer;
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.index.lucene.explain.tracing.ExplainQueryState;
+import com.xgen.mongot.index.query.DeadlineExceededException;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.Query;
 import com.xgen.mongot.index.query.QueryOptimizationFlags;
 import com.xgen.mongot.index.query.SearchQuery;
 import com.xgen.mongot.index.query.SearchQueryParseOptions;
+import com.xgen.mongot.index.query.VectorStreamResourceLimitException;
 import com.xgen.mongot.metrics.MetricsFactory;
 import com.xgen.mongot.searchenvoy.grpc.SearchEnvoyMetadata;
 import com.xgen.mongot.server.command.Command;
@@ -56,6 +58,7 @@ import com.xgen.mongot.util.ErrorType;
 import com.xgen.mongot.util.UserFacingException;
 import com.xgen.mongot.util.bson.parser.BsonDocumentParser;
 import com.xgen.mongot.util.bson.parser.BsonParseException;
+import com.xgen.mongot.util.mongodb.Errors;
 import com.xgen.mongot.util.mongodb.MongoDbVersion;
 import com.xgen.mongot.util.regex.RegexBudget;
 import com.xgen.mongot.util.regex.RegexInterruptedException;
@@ -66,6 +69,7 @@ import io.micrometer.core.instrument.Timer;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
@@ -218,6 +222,12 @@ public class SearchCommand implements Command {
           return batch;
         }
       }
+    } catch (VectorStreamResourceLimitException e) {
+      return MessageUtils.createError(
+          Errors.ADMISSION_QUEUE_OVERFLOW, Objects.requireNonNull(e.getMessage()));
+    } catch (DeadlineExceededException e) {
+      return MessageUtils.createError(
+          Errors.MAX_TIME_MS_EXPIRED, Objects.requireNonNull(e.getMessage()));
     } catch (RegexLimitExceededException e) {
       this.metrics.regexAnalysisLimitExceeded.increment();
       return handleInvalidQueryException(new InvalidQueryException(e.getMessage()));

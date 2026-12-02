@@ -58,6 +58,7 @@ import com.xgen.testing.mongot.mock.index.VectorIndex;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.stream.IntStream;
 import org.apache.lucene.document.Document;
@@ -249,24 +250,33 @@ public class LuceneVectorIndexReaderTest {
     @Test
     public void query_largeNativeBatchWithEarlyByteCut_drainsEveryHitAcrossShortPages()
         throws Exception {
-      assertNativeStreamDrain(2 * LuceneStreamingSearchManager.MAX_PAGE_HITS + 13, false);
+      assertNativeStreamDrain(2 * LuceneStreamingSearchManager.MAX_PAGE_HITS + 13, false, false);
     }
 
     @Test
     public void query_deadlineExpiresWithBufferedSuffix_rejectsNextPage() throws Exception {
+      assertDeadlineWithBufferedSuffix(false);
+    }
+
+    @Test
+    public void query_mergedDeadlineExpiresWithBufferedSuffix_rejectsNextPage() throws Exception {
+      assertDeadlineWithBufferedSuffix(true);
+    }
+
+    private void assertDeadlineWithBufferedSuffix(boolean merged) throws Exception {
       var parsed = indexNativeStream(16);
       var query =
           new MaterializedVectorSearchQuery(parsed, parsed.criteria().queryVector().orElseThrow());
       var options = new QueryCursorOptions(Optional.empty(), Optional.of(16), false);
       long deadline = System.currentTimeMillis() + 3000;
-      try (var producer =
-          this.reader.query(
-                  query,
-                  QueryExecutionContext.withDeadline(Optional.of(deadline)),
-                  options,
-                  BatchSizeStrategySelector.forQuery(parsed, options),
-                  QueryOptimizationFlags.DEFAULT_OPTIONS)
-              .vectorBatchProducer) {
+      var stream =
+          this.reader.openStream(
+              query,
+              QueryExecutionContext.withDeadline(Optional.of(deadline)),
+              options,
+              BatchSizeStrategySelector.forQuery(parsed, options),
+              0);
+      try (var producer = merged ? new SearchMergingBatchProducer(List.of(stream)) : stream) {
         var bytes = Bytes.ofBytes(256);
         producer.execute(bytes, options);
         var first = producer.getNextBatch(bytes);
@@ -288,7 +298,13 @@ public class LuceneVectorIndexReaderTest {
 
     @Test
     public void query_zeroSizedGetMoreAfterByteCut_preservesContinuation() throws Exception {
-      assertNativeStreamDrain(64, true);
+      assertNativeStreamDrain(64, true, false);
+    }
+
+    @Test
+    public void query_byteLimitAfterNonemptyPage_preservesContinuationThroughRetry()
+        throws Exception {
+      assertNativeStreamDrain(64, true, true);
     }
 
     private VectorSearchQuery indexNativeStream(int total) throws Exception {
@@ -311,7 +327,8 @@ public class LuceneVectorIndexReaderTest {
               "{index:'i',path:'unquantized.vector.path',queryVector:[1,0,1],stream:true}"));
     }
 
-    private void assertNativeStreamDrain(int total, boolean requestEmptyBatch) throws Exception {
+    private void assertNativeStreamDrain(
+        int total, boolean requestEmptyBatch, boolean forceEmptyByteLimitedPage) throws Exception {
       var parsed = indexNativeStream(total);
       var options = new QueryCursorOptions(Optional.empty(), Optional.of(Integer.MAX_VALUE), false);
       var strategy = BatchSizeStrategySelector.forQuery(parsed, options);
@@ -333,6 +350,12 @@ public class LuceneVectorIndexReaderTest {
         assertThat(first.size()).isLessThan(LuceneStreamingSearchManager.MAX_PAGE_HITS);
         first.forEach(hit -> ids.add(hit.asDocument().getInt32("_id").getValue()));
         var large = Bytes.ofMebi(1);
+        if (forceEmptyByteLimitedPage) {
+          var tooSmall = Bytes.ofBytes(6);
+          producer.execute(tooSmall, options);
+          assertThat(producer.getNextBatch(tooSmall)).isEmpty();
+          assertThat(producer.isExhausted()).isFalse();
+        }
         if (requestEmptyBatch) {
           assertThat(producer.isExhausted()).isFalse();
           var empty = new BatchCursorOptions(Optional.empty(), Optional.of(0));

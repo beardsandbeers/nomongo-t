@@ -52,6 +52,8 @@ import com.xgen.mongot.index.lucene.explain.information.SearchExplainInformation
 import com.xgen.mongot.index.lucene.explain.information.SearchExplainInformationBuilder;
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.index.query.Query;
+import com.xgen.mongot.index.query.VectorSearchQuery;
+import com.xgen.mongot.index.query.VectorStreamResourceLimitException;
 import com.xgen.mongot.index.query.operators.VectorSearchFilter;
 import com.xgen.mongot.index.query.operators.mql.Clause;
 import com.xgen.mongot.index.status.IndexStatus;
@@ -604,6 +606,33 @@ public class DeprecatedVectorSearchCommandTest {
 
   @Test
   public void testValidQueryAgainstSearchIndexIfNoVectorIndex() throws Exception {
+    var command = searchIndexCommand(getCursorManager(), false);
+
+    BsonDocument result = command.run();
+
+    BsonDocument expected = mockInitialMongotCursorBatchForVectorSearch().toBson();
+    Assert.assertEquals(expected, result);
+    Assert.assertEquals(List.of(MOCK_SEARCH_CURSOR_ID), command.getCreatedCursorIds());
+  }
+
+  @Test
+  public void run_searchIndexVectorStreamQuotaExceeded_returnsAdmissionError() throws Exception {
+    var manager = mock(MongotCursorManager.class);
+    when(manager.newCursor(any(), any(), any(), any(), any(Query.class), any(), any(), any()))
+        .thenThrow(
+            new VectorStreamResourceLimitException("Deep vector stream memory quota exceeded"));
+    var command = searchIndexCommand(manager, true);
+
+    BsonDocument result = command.run();
+
+    Truth.assertThat(result.getNumber("ok").intValue()).isEqualTo(0);
+    Truth.assertThat(result.getNumber("code", new BsonInt32(0)).intValue()).isEqualTo(433);
+    Truth.assertThat(result.getString("codeName").getValue()).isEqualTo("AdmissionQueueOverflow");
+    Truth.assertThat(command.getCreatedCursorIds()).isEmpty();
+  }
+
+  private static DeprecatedVectorSearchCommand searchIndexCommand(
+      MongotCursorManager manager, boolean stream) throws Exception {
     var catalog = Mockito.mock(IndexCatalog.class);
     var initializedIndexCatalog = Mockito.mock(InitializedIndexCatalog.class);
     IndexGeneration indexGeneration = mockVectorIndexGeneration();
@@ -631,40 +660,39 @@ public class DeprecatedVectorSearchCommandTest {
     when(initializedIndexCatalog.getIndex(indexGeneration.getGenerationId()))
         .thenReturn(Optional.of(initializedIndex));
 
+    var query =
+        stream
+            ? VectorSearchQuery.fromBson(
+                BsonDocument.parse("{path:'v',queryVector:[1,0],stream:true}")
+                    .append("index", new BsonString(indexDefinition.getName())))
+            : VectorQueryBuilder.builder()
+                .index(indexDefinition.getName())
+                .criteria(
+                    ApproximateVectorQueryCriteriaBuilder.builder()
+                        .limit(LIMIT)
+                        .numCandidates(NUM_CANDIDATES)
+                        .queryVector(QUERY_VECTOR)
+                        .path(PATH)
+                        .filter(getFilter())
+                        .build())
+                .build();
     var definition =
         VectorSearchCommandDefinitionBuilder.builder()
             .db(indexDefinition.getDatabase())
             .collectionName(indexDefinition.getLastObservedCollectionName())
             .collectionUuid(indexDefinition.getCollectionUuid())
-            .vectorSearchQuery(
-                VectorQueryBuilder.builder()
-                    .index(indexDefinition.getName())
-                    .criteria(
-                        ApproximateVectorQueryCriteriaBuilder.builder()
-                            .limit(LIMIT)
-                            .numCandidates(NUM_CANDIDATES)
-                            .queryVector(QUERY_VECTOR)
-                            .path(PATH)
-                            .filter(getFilter())
-                            .build())
-                    .build())
+            .vectorSearchQuery(query)
             .build();
 
-    DeprecatedVectorSearchCommand command =
-        new DeprecatedVectorSearchCommand(
-            getCursorManager(),
-            definition,
-            CursorConfig.DEFAULT_BSON_SIZE_SOFT_LIMIT,
-            catalog,
-            initializedIndexCatalog,
-            new IncompatibleIndexes(TestMeterRegistry.get()),
-            mock(VectorSearchCommand.Factory.class),
-            BOOTSTRAPPER_METADATA);
-
-    BsonDocument result = command.run();
-    BsonDocument expected = mockInitialMongotCursorBatchForVectorSearch().toBson();
-    Assert.assertEquals(expected, result);
-    Assert.assertEquals(List.of(MOCK_SEARCH_CURSOR_ID), command.getCreatedCursorIds());
+    return new DeprecatedVectorSearchCommand(
+        manager,
+        definition,
+        CursorConfig.DEFAULT_BSON_SIZE_SOFT_LIMIT,
+        catalog,
+        initializedIndexCatalog,
+        new IncompatibleIndexes(TestMeterRegistry.get()),
+        mock(VectorSearchCommand.Factory.class),
+        BOOTSTRAPPER_METADATA);
   }
 
   @Test

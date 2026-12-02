@@ -155,6 +155,35 @@ public class MeteredSearchIndexReaderTest {
     }
 
     @Test
+    public void query_streamQuotaFailure_countsRejectionWithoutInternalFailure() throws Exception {
+      var indexReader = mock(SearchIndexReader.class);
+      var batches = new ConstantBatchSizeStrategy();
+      var quota = new com.xgen.mongot.index.query.VectorStreamResourceLimitException("quota");
+      when(indexReader.query(
+              QUERY_DEFINITION,
+              QueryCursorOptions.empty(),
+              batches,
+              QueryOptimizationFlags.DEFAULT_OPTIONS))
+          .thenThrow(quota);
+      var metrics = IndexMetricsUpdaterBuilder.QueryingMetricsUpdaterBuilder.empty();
+      var metered = new MeteredSearchIndexReader(indexReader, metrics, () -> false);
+
+      var failure =
+          Assert.assertThrows(
+              com.xgen.mongot.index.query.VectorStreamResourceLimitException.class,
+              () ->
+                  metered.query(
+                      QUERY_DEFINITION,
+                      QueryCursorOptions.empty(),
+                      batches,
+                      QueryOptimizationFlags.DEFAULT_OPTIONS));
+
+      Assert.assertSame(quota, failure);
+      Assert.assertEquals(1, metrics.getFailedQueryCounter().count(), 0);
+      Assert.assertEquals(0, metrics.getInternallyFailedQueryCounter().count(), 0);
+    }
+
+    @Test
     public void testQueryThrowsNpe()
         throws IOException, InvalidQueryException, InterruptedException {
       SearchIndexReader mockIndexReader = mock(SearchIndexReader.class);

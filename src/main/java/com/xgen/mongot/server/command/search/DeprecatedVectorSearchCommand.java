@@ -28,6 +28,7 @@ import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.Query;
 import com.xgen.mongot.index.query.QueryOptimizationFlags;
 import com.xgen.mongot.index.query.VectorSearchQuery;
+import com.xgen.mongot.index.query.VectorStreamResourceLimitException;
 import com.xgen.mongot.searchenvoy.grpc.SearchEnvoyMetadata;
 import com.xgen.mongot.server.command.Command;
 import com.xgen.mongot.server.command.CommandFactory;
@@ -38,10 +39,12 @@ import com.xgen.mongot.util.Bytes;
 import com.xgen.mongot.util.Check;
 import com.xgen.mongot.util.bson.parser.BsonDocumentParser;
 import com.xgen.mongot.util.bson.parser.BsonParseException;
+import com.xgen.mongot.util.mongodb.Errors;
 import io.micrometer.core.instrument.Timer;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
@@ -181,6 +184,9 @@ public class DeprecatedVectorSearchCommand implements Command {
           return batch;
         }
       }
+    } catch (VectorStreamResourceLimitException e) {
+      return MessageUtils.createError(
+          Errors.ADMISSION_QUEUE_OVERFLOW, Objects.requireNonNull(e.getMessage()));
     } catch (IndexUnavailableException e) {
       QuarantinedIndexException.rethrowIfEnvoyCanRetry(e, this.searchEnvoyMetadata.isPresent());
       if (this.searchEnvoyMetadata.isPresent()

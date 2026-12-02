@@ -27,8 +27,10 @@ import com.xgen.mongot.index.Variables;
 import com.xgen.mongot.index.definition.IndexDefinitionGeneration;
 import com.xgen.mongot.index.lucene.field.FieldName;
 import com.xgen.mongot.index.lucene.vector.Similarity;
+import com.xgen.mongot.index.query.QueryExecutionContext;
 import com.xgen.mongot.index.query.QueryOptimizationFlags;
 import com.xgen.mongot.index.query.SearchQuery;
+import com.xgen.mongot.index.query.VectorSearchQuery;
 import com.xgen.mongot.index.version.Generation;
 import com.xgen.mongot.metrics.MetricsFactory;
 import com.xgen.mongot.server.command.search.GetMoreCommand;
@@ -6445,7 +6447,22 @@ public class StandaloneGrpcServerTest {
   @Test
   public void getMore_hitFitsOnlyWithoutFirstBatchMetadata_returnsHitForEitherPartitionLayout()
       throws Exception {
+    assertHitFitsOnlyWithoutInitialMetadata(false);
+  }
+
+  @Test
+  public void getMore_exactCountHitFitsOnlyWithoutMetadata_returnsHitForEitherPartitionLayout()
+      throws Exception {
+    assertHitFitsOnlyWithoutInitialMetadata(true);
+  }
+
+  private void assertHitFitsOnlyWithoutInitialMetadata(boolean exactCount) throws Exception {
     Similarity.load();
+    String streamOptions =
+        exactCount
+            ? "stream:{initialScoreBudget:1,lookaheadHits:1,maxCachedNodes:1},"
+                + "filter:{equals:{path:'price',value:0}}},count:{type:'total'}}"
+            : "stream:true}}";
     try (var f = new Fixture(data())) {
       var manager = new NativeCursorManager(f.runtime.cursors());
       var options = new QueryCursorOptions(Optional.empty(), Optional.of(1), false);
@@ -6457,9 +6474,12 @@ public class StandaloneGrpcServerTest {
                 name,
                 "{numPartitions:"
                     + partitions
-                    + ",storedSource:true,mappings:{fields:{v:{type:'vector',"
+                    + ",storedSource:true,mappings:{fields:{price:{type:'number'},v:{type:'vector',"
                     + "numDimensions:2,similarity:'euclidean'}}}}");
-        f.upsert(id, "{_id:0,v:[1,0],body:'" + "x".repeat(256) + "'}");
+        f.upsert(id, "{_id:0,v:[1,0],price:0,body:'" + "x".repeat(256) + "'}");
+        if (exactCount) {
+          f.upsert(id, "{_id:1,v:[2,0],price:1}");
+        }
         var index = f.runtime.reads().resolve(id, "").getDefinition();
         var query =
             new CursorQuery.Search(
@@ -6468,7 +6488,8 @@ public class StandaloneGrpcServerTest {
                         "{index:'"
                             + name
                             + "',returnStoredSource:true,"
-                            + "vectorSearch:{path:'v',queryVector:[1,0],stream:true}}"),
+                            + "vectorSearch:{path:'v',queryVector:[1,0],"
+                            + streamOptions),
                     flags));
         var control =
             manager.newCursor(
@@ -6579,6 +6600,56 @@ public class StandaloneGrpcServerTest {
   }
 
   @Test
+  public void getMore_zeroBatchWithExpiredNativeDeadline_retiresStream() throws Exception {
+    Similarity.load();
+    for (int partitions : List.of(1, 2)) {
+      try (var f = new Fixture(data().resolve("deadline-" + partitions))) {
+        String id = createStreamIndex(f, true, partitions);
+        upsertStreamVectors(f, id, 32);
+        var index = f.runtime.reads().resolve(id, "").getDefinition();
+        var query =
+            f.runtime.materializeVectorQuery(
+                VectorSearchQuery.fromBson(
+                    BsonDocument.parse(
+                        "{index:'stream-vector',path:'v',queryVector:[1,0],stream:true}")),
+                index);
+        var manager = new NativeCursorManager(f.runtime.cursors());
+        var options = new QueryCursorOptions(Optional.empty(), Optional.of(16), false);
+        var factory =
+            new GetMoreCommand.Factory(
+                manager, Bytes.ofMebi(1), new MetricsFactory("test", new SimpleMeterRegistry()));
+        long deadline = System.currentTimeMillis() + 2000;
+        var cursor =
+            manager.newCursor(
+                index.getDatabase(),
+                index.getLastObservedCollectionName(),
+                index.getCollectionUuid(),
+                Optional.empty(),
+                new CursorQuery.Vector(
+                    query, QueryExecutionContext.withDeadline(Optional.of(deadline))),
+                options,
+                QueryOptimizationFlags.DEFAULT_OPTIONS,
+                Optional.empty());
+        var first = manager.getNextBatch(cursor.cursorId, Bytes.ofBytes(256), options);
+        assertThat(first.batch.asArray()).isNotEmpty();
+        assertThat(first.batch.asArray().size()).isLessThan(16);
+        assertThat(first.exhausted).isFalse();
+        var pause =
+            BsonDocument.parse("{getMore:" + cursor.cursorId + ",cursorOptions:{batchSize:0}}");
+        assertThat(factory.create(pause).run().getDocument("cursor").getArray("nextBatch"))
+            .isEmpty();
+        Thread.sleep(Math.max(0, deadline - System.currentTimeMillis() + 1));
+
+        assertThat(factory.create(pause).run().getString("codeName").getValue())
+            .isEqualTo("MaxTimeMSExpired");
+        assertThat(factory.create(pause).run().getString("errmsg").getValue())
+            .contains("cursorId:");
+        assertThat(f.hasOpenCursors(id)).isFalse();
+      }
+    }
+  }
+
+  @Test
   public void search_deepStreamWithExactEmptyCount_respectsOneNodeBudget() throws Exception {
     Similarity.load();
     try (var f = new Fixture(data())) {
@@ -6606,6 +6677,87 @@ public class StandaloneGrpcServerTest {
                   .build());
       assertThat(totalCount(page)).isEqualTo(0);
       assertStreamMatches(f, false, page, new BitSet(), 1);
+      assertThat(f.hasOpenCursors(id)).isFalse();
+    }
+  }
+
+  @Test
+  public void search_deepSparseStringInWithLowerBound_returnsBothPages() throws Exception {
+    Similarity.load();
+    try (var f = new Fixture(data())) {
+      String id = createStreamIndex(f, false, 1, true);
+      var docs =
+          UpsertRequest.newBuilder()
+              .setIndexId(id)
+              .setWriteConcern(DocumentWriteConcern.DOCUMENT_WRITE_CONCERN_VISIBLE)
+              .addDocumentsBson(bson("{_id:0,v:[1,0],tag:'z'}"))
+              .addDocumentsBson(bson("{_id:1,v:[2,0],tag:'z'}"))
+              .addDocumentsBson(bson("{_id:2,tag:'a'}"));
+      f.docs.upsert(docs.build());
+      String body =
+          "{vectorSearch:{path:'v',queryVector:[1,0],stream:true,"
+              + "filter:{in:{path:'tag',value:['a','z']}}},count:{type:'lowerBound'}}";
+      var meta = f.queries.searchMeta(metaRequest(body).toBuilder().setTargetIndexId(id).build());
+      var page =
+          f.queries.search(
+              QueryRequest.newBuilder()
+                  .setIndexId(id)
+                  .setBatchSize(1)
+                  .setQueryBson(bson(body))
+                  .build());
+
+      assertThat(metadata(meta).getDocument("count").getInt64("lowerBound").getValue())
+          .isEqualTo(2);
+      assertThat(page.getCursorId()).isNotEqualTo(0);
+      assertCompleteStream(f, false, page, 2, 1);
+      assertThat(f.hasOpenCursors(id)).isFalse();
+    }
+  }
+
+  @Test
+  public void search_deepStreamWithOneExactMatch_finishesAtDiscoveryCap() throws Exception {
+    Similarity.load();
+    try (var f = new Fixture(data())) {
+      String id = createStreamIndex(f, false, 1, true);
+      f.upsert(id, "{_id:0,v:[1,0],price:0}");
+      f.upsert(id, "{_id:1,v:[2,0],price:1}");
+      f.upsert(id, "{_id:2,v:[3,0],price:2}");
+      var request = QueryRequest.newBuilder().setIndexId(id).setBatchSize(1);
+      String body =
+          "{vectorSearch:{path:'v',queryVector:[1,0],filter:{equals:{path:'price',value:0}},"
+              + "%s},count:{type:'total'}}";
+      var exact =
+          f.queries.search(
+              request.setQueryBson(bson(body.formatted("exact:true,limit:5"))).build());
+      assertThat(totalCount(exact)).isEqualTo(1);
+      var expected = new BitSet();
+      expected.set(0);
+      assertStreamMatches(f, false, exact, expected, 1);
+      var stream = "stream:{initialScoreBudget:1,lookaheadHits:1,maxCachedNodes:1}";
+
+      var page = f.queries.search(request.setQueryBson(bson(body.formatted(stream))).build());
+
+      assertThat(totalCount(page)).isEqualTo(1);
+      assertStreamMatches(f, false, page, expected, 1);
+      assertThat(page.getCursorId()).isEqualTo(0);
+
+      var incomplete =
+          f.queries.search(
+              request
+                  .setQueryBson(
+                      bson(
+                          "{vectorSearch:{path:'v',queryVector:[1,0],"
+                              + stream
+                              + "},count:{type:'total'}}"))
+                  .build());
+      assertThat(totalCount(incomplete)).isEqualTo(3);
+      assertThat(incomplete.getCursorId()).isNotEqualTo(0);
+      var error =
+          assertThrows(
+              StatusRuntimeException.class,
+              () -> f.queries.getMore(streamPage(incomplete.getCursorId(), 1)));
+      assertThat(error.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+      assertThat(error).hasMessageThat().contains("maxCachedNodes=1");
       assertThat(f.hasOpenCursors(id)).isFalse();
     }
   }
@@ -6656,10 +6808,21 @@ public class StandaloneGrpcServerTest {
       f.queries.killCursor(
           KillCursorRequest.newBuilder().setCursorId(control.getCursorId()).build());
 
-      var first = f.queries.search(request.toBuilder().setBatchSize(2).build());
+      var first =
+          f.queries.search(
+              request.toBuilder()
+                  .setBatchSize(2)
+                  .setExplainVerbosity(ExplainVerbosity.EXPLAIN_VERBOSITY_EXECUTION_STATS)
+                  .build());
 
       assertThat(hitIds(new RawBsonDocument(first.getBatchBson().toByteArray())))
           .isEqualTo(expected);
+      var stats =
+          new RawBsonDocument(first.getExplainBson().toByteArray()).getDocument("streamStats");
+      assertThat(stats.getInt32("totalDistinctScored").getValue()).isEqualTo(1);
+      var segment = stats.getArray("segments").getFirst().asDocument();
+      assertThat(segment.getInt32("deliveredCandidates").getValue()).isEqualTo(1);
+      assertThat(stats.containsKey("candidateCollectionMillis")).isTrue();
       assertThat(first.getCursorId()).isNotEqualTo(0L);
       var error =
           assertThrows(
@@ -6668,6 +6831,129 @@ public class StandaloneGrpcServerTest {
       assertThat(error).hasMessageThat().contains("maxCachedNodes=1");
       assertThat(f.hasOpenCursors(id)).isFalse();
     }
+  }
+
+  @Test
+  public void search_partitionedDiscoveryCap_deliversBothBufferedHeadsBeforeError()
+      throws Exception {
+    Similarity.load();
+    try (var f = new Fixture(data())) {
+      String id = createStreamIndex(f, false, 2);
+      upsertStreamVectors(f, id, 32);
+      var request =
+          streamRequest(id, false, "{initialScoreBudget:1,lookaheadHits:1,maxCachedNodes:1}")
+              .toBuilder()
+              .setBatchSize(3)
+              .setExplainVerbosity(ExplainVerbosity.EXPLAIN_VERBOSITY_EXECUTION_STATS)
+              .build();
+
+      var first = f.queries.search(request);
+
+      assertThat(hitIds(new RawBsonDocument(first.getBatchBson().toByteArray()))).hasSize(2);
+      var partitionExplain =
+          new RawBsonDocument(first.getExplainBson().toByteArray())
+              .getArray("indexPartitionExplain");
+      var delivered =
+          partitionExplain.stream()
+              .map(partition -> partition.asDocument().getDocument("streamStats"))
+              .map(stats -> stats.getArray("segments").getFirst().asDocument())
+              .map(segment -> segment.getInt32("deliveredCandidates").getValue())
+              .toList();
+      assertThat(delivered).containsExactly(1, 1);
+      assertThat(first.getCursorId()).isNotEqualTo(0L);
+      var error =
+          assertThrows(
+              StatusRuntimeException.class,
+              () -> f.queries.getMore(streamPage(first.getCursorId(), 1)));
+      assertThat(error).hasMessageThat().contains("maxCachedNodes=1");
+      assertThat(f.hasOpenCursors(id)).isFalse();
+    }
+  }
+
+  @Test
+  public void search_partitionedDiscoveryCapWithEmptySibling_deliversSurvivingHit()
+      throws Exception {
+    assertPartitionedCapWithEmptySibling(false);
+  }
+
+  @Test
+  public void vectorSearch_partitionedDiscoveryCapWithEmptySibling_deliversSurvivingHit()
+      throws Exception {
+    assertPartitionedCapWithEmptySibling(true);
+  }
+
+  private void assertPartitionedCapWithEmptySibling(boolean vectorStage) throws Exception {
+    Similarity.load();
+    try (var f = new Fixture(data())) {
+      String id = createStreamIndex(f, vectorStage, 2, true);
+      var docs =
+          UpsertRequest.newBuilder()
+              .setIndexId(id)
+              .setWriteConcern(DocumentWriteConcern.DOCUMENT_WRITE_CONCERN_VISIBLE);
+      for (int i = 0; i < 64; i++) {
+        docs.addDocumentsBson(bson("{_id:" + i + ",v:[" + (i + 1) + ",0],price:" + i + "}"));
+      }
+      assertThat(f.docs.upsert(docs.build()).getIndexedCount()).isEqualTo(64);
+      String criteria =
+          "{path:'v',queryVector:[1,0],"
+              + "stream:{initialScoreBudget:1,lookaheadHits:1,maxCachedNodes:1}%s}";
+      String body = vectorStage ? criteria : "{vectorSearch:" + criteria + "}";
+      var request = QueryRequest.newBuilder().setIndexId(id).setBatchSize(3);
+      var control = request.setQueryBson(bson(body.formatted(""))).build();
+      var both = vectorStage ? f.queries.vectorSearch(control) : f.queries.search(control);
+      var heads = hitIds(new RawBsonDocument(both.getBatchBson().toByteArray()));
+      assertThat(heads).hasSize(2);
+      f.queries.killCursor(KillCursorRequest.newBuilder().setCursorId(both.getCursorId()).build());
+
+      for (int dropped : heads) {
+        String filter =
+            vectorStage
+                ? ",filter:{price:{$ne:" + dropped + "}}"
+                : ",filter:{compound:{mustNot:[{equals:{path:'price',value:" + dropped + "}}]}}";
+        var filtered = request.setQueryBson(bson(body.formatted(filter))).build();
+        var first = vectorStage ? f.queries.vectorSearch(filtered) : f.queries.search(filtered);
+        assertThat(hitIds(new RawBsonDocument(first.getBatchBson().toByteArray())))
+            .containsExactlyElementsIn(heads.stream().filter(hit -> hit != dropped).toList());
+        assertThat(first.getCursorId()).isNotEqualTo(0);
+        var next = streamPage(first.getCursorId(), 1);
+        var error = assertThrows(StatusRuntimeException.class, () -> f.queries.getMore(next));
+        assertThat(error.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(error).hasMessageThat().contains("maxCachedNodes=1");
+        assertThat(
+                assertThrows(StatusRuntimeException.class, () -> f.queries.getMore(next))
+                    .getStatus()
+                    .getCode())
+            .isEqualTo(Status.Code.NOT_FOUND);
+        assertThat(f.hasOpenCursors(id)).isFalse();
+      }
+
+      String neither =
+          vectorStage
+              ? ",filter:{price:{$nin:" + heads + "}}"
+              : ",filter:{compound:{mustNot:[{in:{path:'price',value:" + heads + "}}]}}";
+      var filtered = request.setQueryBson(bson(body.formatted(neither))).build();
+      var error =
+          assertThrows(
+              StatusRuntimeException.class,
+              () -> {
+                if (vectorStage) {
+                  f.queries.vectorSearch(filtered);
+                } else {
+                  f.queries.search(filtered);
+                }
+              });
+      assertThat(error.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+      assertThat(error).hasMessageThat().contains("maxCachedNodes=1");
+      assertThat(f.hasOpenCursors(id)).isFalse();
+    }
+  }
+
+  @Test
+  public void search_deepNumericInWithRequiredTermAndExplain_matchesExactSearch() throws Exception {
+    assertDeepCompoundFilter(
+        "{compound:{filter:[{in:{path:'price',value:[1,2,4,6,7]}},"
+            + "{equals:{path:'tag',value:'blue'}}]}}",
+        true);
   }
 
   @Test
@@ -6819,6 +7105,36 @@ public class StandaloneGrpcServerTest {
   }
 
   @Test
+  public void searchMeta_vectorPlannerWithTotalCount_returnsOnlyPlan() throws Exception {
+    Similarity.load();
+    try (var f = new Fixture(data())) {
+      String id = createStreamIndex(f, false, 2, true);
+      f.upsert(id, "{_id:0,v:[1,0],price:18}");
+      f.upsert(id, "{_id:1,v:[2,0],price:7}");
+      f.upsert(id, "{_id:2,price:18}");
+      String body =
+          "{index:'stream-search',vectorSearch:{path:'v',queryVector:[1,0],"
+              + "stream:{maxCachedNodes:1},filter:{equals:{path:'price',value:18}}},"
+              + "count:{type:'total'}}";
+      var request = metaRequest(body).toBuilder().setTargetIndexId(id);
+      var planner =
+          request.clone().setExplainVerbosity(ExplainVerbosity.EXPLAIN_VERBOSITY_QUERY_PLANNER);
+
+      var plan = f.queries.searchMeta(planner.build());
+
+      assertThat(plan.getMetadataBson().isEmpty()).isTrue();
+      assertThat(plan.getExplainBson().isEmpty()).isFalse();
+      assertThat(
+              metadata(f.queries.searchMeta(request.build()))
+                  .getDocument("count")
+                  .getInt64("total")
+                  .getValue())
+          .isEqualTo(1);
+      assertThat(f.hasOpenCursors(id)).isFalse();
+    }
+  }
+
+  @Test
   public void searchMeta_oversizedDeepBudget_matchesSearchValidation() throws Exception {
     Similarity.load();
     try (var f = new Fixture(data())) {
@@ -6884,6 +7200,89 @@ public class StandaloneGrpcServerTest {
   public void search_partitionedFilteredStream_countsAndDrainsMatchingLiveVectorsAcrossRefresh()
       throws Exception {
     assertFilteredStream(false, 2);
+  }
+
+  @Test
+  public void search_partitionedStreamWithWideInAndRange_countsAndPaginatesEligibleVectors()
+      throws Exception {
+    Similarity.load();
+    try (var f = new Fixture(data())) {
+      String id = createStreamIndex(f, false, 2, true);
+      var docs =
+          UpsertRequest.newBuilder()
+              .setIndexId(id)
+              .setWriteConcern(DocumentWriteConcern.DOCUMENT_WRITE_CONCERN_VISIBLE);
+      var expected = new BitSet();
+      for (int i = 0; i < 768; i++) {
+        int label = i % 17;
+        boolean hasVector = i % 5 != 0;
+        docs.addDocumentsBson(
+            bson(
+                "{_id:%d,price:%d,tag:['tag-%d','shared']%s}"
+                    .formatted(i, i, label, hasVector ? ",v:[" + (i + 1) + ",0]" : "")));
+        if (hasVector && i >= 256 && label != 4) {
+          expected.set(i);
+        }
+      }
+      assertThat(f.docs.upsert(docs.build()).getIndexedCount()).isEqualTo(768);
+      f.docs.delete(
+          DeleteRequest.newBuilder()
+              .setIndexId(id)
+              .addIdsBson(bson("{_id:257}"))
+              .setWriteConcern(DocumentWriteConcern.DOCUMENT_WRITE_CONCERN_VISIBLE)
+              .build());
+      expected.clear(257);
+      var labels = new BsonArray();
+      labels.add(new BsonString("shared"));
+      for (int i = 0; i < 17; i++) {
+        labels.add(new BsonString("tag-" + i));
+      }
+      String in = new BsonDocument("path", new BsonString("tag")).append("value", labels).toJson();
+      String criteria =
+          """
+          {vectorSearch:{path:'v',queryVector:[1,0],stream:true,
+           filter:{compound:{filter:[
+             {in:%s},{range:{path:'price',gte:256}}
+           ],mustNot:[{equals:{path:'tag',value:'tag-4'}}]}}},count:%s}
+          """;
+      String lowerBound = criteria.formatted(in, "{type:'lowerBound',threshold:1}");
+      String total = criteria.formatted(in, "{type:'total'}");
+      var meta = metaRequest(lowerBound).toBuilder().setTargetIndexId(id);
+      long lower =
+          metadata(f.queries.searchMeta(meta.build()))
+              .getDocument("count")
+              .getInt64("lowerBound")
+              .getValue();
+      assertThat(lower).isAtLeast(1L);
+      assertThat(lower).isAtMost((long) expected.cardinality());
+      assertThat(
+              metadata(f.queries.searchMeta(meta.setQueryBson(bson(total)).build()))
+                  .getDocument("count")
+                  .getInt64("total")
+                  .getValue())
+          .isEqualTo(expected.cardinality());
+      assertThat(f.hasOpenCursors(id)).isFalse();
+
+      var request = QueryRequest.newBuilder().setIndexId(id).setBatchSize(1);
+      var bounded = f.queries.search(request.setQueryBson(bson(lowerBound)).build());
+      long reported =
+          new RawBsonDocument(bounded.getMetadataBson().toByteArray())
+              .getDocument("count")
+              .getInt64("lowerBound")
+              .getValue();
+      assertThat(reported).isAtLeast(2L);
+      assertThat(reported).isAtMost((long) expected.cardinality());
+      assertThat(new RawBsonDocument(bounded.getBatchBson().toByteArray()).getArray("results"))
+          .hasSize(1);
+      assertThat(bounded.getCursorId()).isNotEqualTo(0);
+      assertStreamMatches(f, false, bounded, expected, 17);
+      assertThat(f.hasOpenCursors(id)).isFalse();
+
+      var first = f.queries.search(request.setQueryBson(bson(total)).build());
+      assertThat(totalCount(first)).isEqualTo(expected.cardinality());
+      assertStreamMatches(f, false, first, expected, 17);
+      assertThat(f.hasOpenCursors(id)).isFalse();
+    }
   }
 
   @Test

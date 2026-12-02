@@ -22,6 +22,7 @@ java_library(
         "Tracking.java",
         "VectorQueryTimeMappingChecks.java",
         "VectorSearchQuery.java",
+        "VectorStreamDiscoveryLimitException.java",
         "VectorStreamResourceLimitException.java",
     ],
     visibility = ["//visibility:public"],

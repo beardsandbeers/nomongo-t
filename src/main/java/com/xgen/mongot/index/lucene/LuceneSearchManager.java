@@ -17,10 +17,13 @@ public interface LuceneSearchManager<T> {
     }
   }
 
-  /** A resumed graph exploration can discover a higher-scoring hit after a page was delivered. */
-  default boolean permitsScoreInversions() {
+  /** Whether this manager pages over a pinned, incrementally explored vector graph. */
+  default boolean isResumableVectorStream() {
     return false;
   }
+
+  /** Reports a terminal failure when the offered page has no hits to deliver. */
+  default void checkEmptyPageFailure() {}
 
   /** Whether the last offered getMore page includes the end of the result set. */
   default boolean isLastPage(TopDocs page, int requested) {

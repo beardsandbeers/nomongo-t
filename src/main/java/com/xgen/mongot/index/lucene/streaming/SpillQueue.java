@@ -173,7 +173,7 @@ final class SpillQueue<E> extends AbstractQueue<E> {
     var scope = this.scratch.get();
     int count = entries.size() - keep;
     Path path = scope.createRun(runBytes(count));
-    var writer = new RunWriter(path);
+    var writer = new RunWriter(scope, path);
     for (int i = keep; i < entries.size(); i++) {
       writer.write(entries.get(i));
     }
@@ -237,7 +237,7 @@ final class SpillQueue<E> extends AbstractQueue<E> {
       this.scope = SpillQueue.this.scratch.get();
       this.count = Math.addExact(left.remaining, right.remaining);
       this.path = this.scope.createRun(runBytes(this.count));
-      this.output = new RunWriter(this.path);
+      this.output = new RunWriter(this.scope, this.path);
       this.leftCopy = new Run(left);
       this.rightCopy = new Run(right);
       left.merging = true;
@@ -301,8 +301,10 @@ final class SpillQueue<E> extends AbstractQueue<E> {
     private int blockNumber;
     private final ByteBuffer block = ByteBuffer.allocate(BLOCK_BYTES);
     private final Path path;
+    private final DeepStreamScratch.Scope scope;
 
-    RunWriter(Path path) {
+    RunWriter(DeepStreamScratch.Scope scope, Path path) {
+      this.scope = scope;
       this.path = path;
     }
 
@@ -325,6 +327,7 @@ final class SpillQueue<E> extends AbstractQueue<E> {
       try (var out = Files.newOutputStream(this.path, StandardOpenOption.APPEND)) {
         out.write(this.block.array(), 0, this.block.position());
       }
+      this.scope.wrote(this.path, this.block.position());
       this.block.clear();
     }
   }

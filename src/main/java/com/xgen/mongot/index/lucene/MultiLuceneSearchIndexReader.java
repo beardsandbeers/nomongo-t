@@ -645,6 +645,11 @@ public class MultiLuceneSearchIndexReader implements SearchIndexReader {
     }
 
     @Override
+    public void checkDeadline() {
+      this.primary.checkDeadline();
+    }
+
+    @Override
     public void execute(Bytes sizeLimit, BatchCursorOptions queryCursorOptions) throws IOException {
       this.primary.execute(sizeLimit, queryCursorOptions);
     }

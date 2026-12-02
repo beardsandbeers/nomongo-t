@@ -29,6 +29,7 @@ import com.xgen.mongot.index.lucene.query.pushdown.project.ProjectFactory;
 import com.xgen.mongot.index.lucene.query.pushdown.project.ProjectSpec;
 import com.xgen.mongot.index.lucene.searcher.LuceneIndexSearcher;
 import com.xgen.mongot.index.lucene.util.LuceneDocumentIdEncoder;
+import com.xgen.mongot.index.query.DeadlineExceededException;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.sort.SequenceToken;
 import com.xgen.mongot.util.BsonUtils;
@@ -78,6 +79,39 @@ public class LuceneSearchBatchProducerTest {
 
   @DataPoints
   public static ResultFactory[] testData = {SearchResult::new, VectorSearchResult::create};
+
+  @Theory
+  public void getNextBatch_deadlineExpiresDuringMaterialization_stopsTheBatch(
+      ResultFactory resultFactory) throws Exception {
+    var hydrated = new AtomicInteger();
+    ResultFactory observed =
+        (id, score, highlights, details, source, sort, token, root) -> {
+          hydrated.incrementAndGet();
+          return resultFactory.create(id, score, highlights, details, source, sort, token, root);
+        };
+    var manager =
+        new MockSearchManager(32) {
+          @Override
+          public QueryInfo initialSearch(LuceneIndexSearcherReference ref, int batchSize) {
+            when(ref.getIndexSearcher().getTimeout()).thenReturn(() -> hydrated.get() >= 3);
+            return super.initialSearch(ref, batchSize);
+          }
+
+          @Override
+          public boolean isResumableVectorStream() {
+            return true;
+          }
+        };
+    try (var producer = createProducer(manager, new ConstantBatchSizeStrategy(16), observed)) {
+      var limit = CursorConfig.DEFAULT_BSON_SIZE_SOFT_LIMIT;
+      producer.execute(limit, BatchCursorOptions.empty());
+      Truth.assertThat(hydrated.get()).isEqualTo(1);
+
+      Assert.assertThrows(DeadlineExceededException.class, () -> producer.getNextBatch(limit));
+
+      Truth.assertThat(hydrated.get()).isEqualTo(3);
+    }
+  }
 
   @Theory
   public void getNextBatch_cancelledDuringMaterialization_stopsBeforePageCompletes(

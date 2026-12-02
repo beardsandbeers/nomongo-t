@@ -14,6 +14,9 @@ import org.bson.BsonArray;
  */
 public interface BatchProducer extends Closeable {
 
+  /** Checks the producer's deadline without advancing its state, including on an empty page. */
+  default void checkDeadline() {}
+
   /**
    * Generates results and stores their state within the `BatchProducer`. This must be called
    * **before** <code>BatchProducer::getNextBatch</code>.

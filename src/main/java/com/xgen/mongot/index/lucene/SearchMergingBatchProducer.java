@@ -8,8 +8,10 @@ import com.xgen.mongot.cursor.batch.BatchCursorOptions;
 import com.xgen.mongot.index.BatchProducer;
 import com.xgen.mongot.index.SearchResultTooLargeException;
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
+import com.xgen.mongot.index.query.VectorStreamDiscoveryLimitException;
 import com.xgen.mongot.util.Bytes;
 import com.xgen.mongot.util.Check;
+import com.xgen.mongot.util.QueryCancellation;
 import com.xgen.mongot.util.bson.BsonArrayBuilder;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -19,6 +21,7 @@ import java.util.Optional;
 import java.util.PriorityQueue;
 import org.apache.lucene.search.SortField;
 import org.bson.BsonArray;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * A batch producer that takes in multiple LuceneSearchBatchProducers, each from one index
@@ -44,8 +47,15 @@ public class SearchMergingBatchProducer implements BatchProducer {
   }
 
   @Override
+  public void checkDeadline() {
+    this.batchProducers.forEach(LuceneSearchBatchProducer::checkDeadline);
+  }
+
+  @Override
   public void execute(Bytes sizeLimit, BatchCursorOptions queryCursorOptions) throws IOException {
     this.hardByteLimit = queryCursorOptions.hasHardByteLimit();
+    QueryCancellation.check();
+    checkDeadline();
     // Overall design: We keep a SearchResultsIter open for every underlying batchProducer, and
     // advance to next batch when any SearchResultsIter is exhausted. We use the same sizeLimit and
     // queryCursorOptions for every getting next batch from underlying batchProducer. This design
@@ -59,16 +69,23 @@ public class SearchMergingBatchProducer implements BatchProducer {
     // footprints.
     if (this.mergedSearchResultIter.isEmpty()) {
       List<LuceneSearchBatchProducer.SearchResultsIter> iters = new ArrayList<>();
+      @Var VectorStreamDiscoveryLimitException discoveryLimit = null;
       for (int i = 0; i < this.batchProducers.size(); i++) {
         try (var indexPartitionResourceManager =
             Explain.maybeEnterIndexPartitionQueryContext(
                 this.batchProducers.get(i).getIndexPartitionId())) {
           this.batchProducers.get(i).execute(sizeLimit, queryCursorOptions);
           iters.add(this.batchProducers.get(i).getSearchResultsIter());
+        } catch (VectorStreamDiscoveryLimitException limit) {
+          // Other partitions may already have hits even when this partition offered none.
+          discoveryLimit = limit;
         }
       }
+      if (iters.isEmpty() && discoveryLimit != null) {
+        throw discoveryLimit;
+      }
       this.mergedSearchResultIter =
-          Optional.of(new MergedSearchResultIter(iters, queryCursorOptions));
+          Optional.of(new MergedSearchResultIter(iters, queryCursorOptions, discoveryLimit));
     }
   }
 
@@ -82,8 +99,15 @@ public class SearchMergingBatchProducer implements BatchProducer {
     var builder = BsonArrayBuilder.withLimit(sizeLimit);
     // TODO(CLOUDP-280897): Do we want to add the avgDocSize based capping logic here?
     for (int i = 0; i < batchSize && this.remaining > 0; i++) {
-      Optional<LuceneSearchBatchProducer.IterValue> iterValue =
-          this.mergedSearchResultIter.get().peek(sizeLimit);
+      Optional<LuceneSearchBatchProducer.IterValue> iterValue;
+      try {
+        iterValue = this.mergedSearchResultIter.get().peek(sizeLimit);
+      } catch (VectorStreamDiscoveryLimitException limit) {
+        if (builder.getDocumentCount() == 0) {
+          throw limit;
+        }
+        break;
+      }
       if (iterValue.isEmpty()) {
         // All iters are exhausted.
         break;
@@ -100,7 +124,9 @@ public class SearchMergingBatchProducer implements BatchProducer {
         break;
       }
     }
-    return builder.build();
+    var batch = builder.build();
+    checkDeadline();
+    return batch;
   }
 
   /**
@@ -115,13 +141,22 @@ public class SearchMergingBatchProducer implements BatchProducer {
     // If present, the peak() should use getNextBatchBeginningIterator() and put this result into
     // the priorityQueue.
     private Optional<LuceneSearchBatchProducer> pendingProducer;
+    private @Nullable VectorStreamDiscoveryLimitException discoveryLimit;
 
     public MergedSearchResultIter(
         List<LuceneSearchBatchProducer.SearchResultsIter> iters,
         BatchCursorOptions queryCursorOptions) {
+      this(iters, queryCursorOptions, null);
+    }
+
+    private MergedSearchResultIter(
+        List<LuceneSearchBatchProducer.SearchResultsIter> iters,
+        BatchCursorOptions queryCursorOptions,
+        @Nullable VectorStreamDiscoveryLimitException discoveryLimit) {
       Check.argNotEmpty(iters, "List<SearchResultsIter>");
       this.pendingProducer = Optional.empty();
       this.queryCursorOptions = queryCursorOptions;
+      this.discoveryLimit = discoveryLimit;
       Optional<SortField[]> sortedFields = iters.get(0).sortFields();
       Comparator<LuceneSearchBatchProducer.SearchResultsIter> comparator =
           Comparator.comparing(
@@ -159,9 +194,16 @@ public class SearchMergingBatchProducer implements BatchProducer {
           if (newBatchIter.peek().isPresent()) {
             this.priorityQueue.add(newBatchIter);
           }
+        } catch (VectorStreamDiscoveryLimitException limit) {
+          this.pendingProducer = Optional.empty();
+          // Other partitions may still have materialized hits. Drain that prefix before failing.
+          this.discoveryLimit = limit;
         }
       }
       if (this.priorityQueue.isEmpty()) {
+        if (this.discoveryLimit != null) {
+          throw this.discoveryLimit;
+        }
         return Optional.empty();
       }
       return this.priorityQueue.peek().peek();
@@ -174,7 +216,9 @@ public class SearchMergingBatchProducer implements BatchProducer {
             !this.pendingProducer.get().isExhausted(),
             "this.pendingProducer.get().isExhausted() must be false.");
       }
-      return this.pendingProducer.isEmpty() && this.priorityQueue.isEmpty();
+      return this.discoveryLimit == null
+          && this.pendingProducer.isEmpty()
+          && this.priorityQueue.isEmpty();
     }
 
     /**
@@ -191,7 +235,7 @@ public class SearchMergingBatchProducer implements BatchProducer {
       iter.acceptAndAdvance();
       if (iter.peek().isPresent()) {
         this.priorityQueue.add(iter);
-      } else if (!iter.parentBatchProducer().isExhausted()) {
+      } else if (this.discoveryLimit == null && !iter.parentBatchProducer().isExhausted()) {
         this.pendingProducer = Optional.of(iter.parentBatchProducer());
       }
     }

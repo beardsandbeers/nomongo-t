@@ -114,6 +114,22 @@ public class GetMoreCommandTest {
     Truth.assertThat(regexFailureCount()).isEqualTo(2.0);
   }
 
+  @Test
+  public void run_streamQuotaFailure_returnsResourceCode() throws Exception {
+    var manager =
+        getThrowableCursorManager(
+            () -> new com.xgen.mongot.index.query.VectorStreamResourceLimitException("quota"));
+    var factory =
+        new GetMoreCommand.Factory(
+            manager, CursorConfig.DEFAULT_BSON_SIZE_SOFT_LIMIT, this.metricsFactory);
+
+    var result =
+        factory.create(new BsonDocument("getMore", new BsonInt64(MOCK_SEARCH_CURSOR_ID))).run();
+
+    Truth.assertThat(result.getString("codeName").getValue()).isEqualTo("AdmissionQueueOverflow");
+    Truth.assertThat(result.getString("errmsg").getValue()).isEqualTo("quota");
+  }
+
   private static final long INVALID_CURSOR_ID = MOCK_SEARCH_CURSOR_ID + 1;
 
   private static final BsonDocument INVALID_CURSOR_RESPONSE =

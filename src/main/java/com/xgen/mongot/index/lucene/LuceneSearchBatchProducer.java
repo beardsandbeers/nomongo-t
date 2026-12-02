@@ -27,6 +27,7 @@ import com.xgen.mongot.index.lucene.query.pushdown.project.ProjectFactory;
 import com.xgen.mongot.index.lucene.query.pushdown.project.ProjectStage;
 import com.xgen.mongot.index.lucene.query.sort.LuceneSortFactory;
 import com.xgen.mongot.index.lucene.query.util.MetaIdRetriever;
+import com.xgen.mongot.index.query.DeadlineExceededException;
 import com.xgen.mongot.index.query.sort.SequenceToken;
 import com.xgen.mongot.trace.Tracing;
 import com.xgen.mongot.util.Bytes;
@@ -69,6 +70,7 @@ class LuceneSearchBatchProducer implements BatchProducer {
   private record InitInfo(TopDocs topDocs, boolean luceneExhausted) {}
 
   private Optional<InitInfo> initInfo;
+  private boolean hardByteLimit;
   private final BatchSizeStrategy batchSizeStrategy;
 
   private final LuceneIndexSearcherReference searcherReference;
@@ -153,7 +155,9 @@ class LuceneSearchBatchProducer implements BatchProducer {
             : new SortValuesProvider.NoopSortValuesProvider();
     this.firstBatchCursorOptions = firstBatchCursorOptions;
 
-    this.exhausted = (initDocs.scoreDocs.length == 0);
+    this.exhausted =
+        initDocs.scoreDocs.length == 0
+            && (luceneExhausted || !searchManager.isResumableVectorStream());
     this.firstBatchExceeds = false;
     this.firstHit = true;
     this.firstBatch = true;
@@ -175,6 +179,15 @@ class LuceneSearchBatchProducer implements BatchProducer {
   public final void execute(Bytes sizeLimitInBytes, BatchCursorOptions queryCursorOptions)
       throws IOException {
     checkState(this.state != State.CLOSED, "cannot call getNextBatch() after close()");
+    QueryCancellation.check();
+    checkDeadline();
+    this.hardByteLimit = queryCursorOptions.hasHardByteLimit();
+    // An undersized first envelope can leave the initial iterator on its first hit.
+    if (this.searchManager.isResumableVectorStream()
+        && this.lastIterValue.isEmpty()
+        && this.searchResultsIter.flatMap(SearchResultsIter::peek).isPresent()) {
+      return;
+    }
 
     TopDocs topDocs;
     // Whether the last Lucene search that returned the topDocs has exhausted the hit results.
@@ -182,6 +195,7 @@ class LuceneSearchBatchProducer implements BatchProducer {
     int batchSize;
     switch (this.state) {
       case INITIALIZED -> {
+        this.searchManager.checkEmptyPageFailure();
         // We have been initialized with metaResults and cachedInitialDocs already.  Use the
         // cached docs for topDocs, clear the cached docs, and moved to GET_MORE state.
         var initial = this.initInfo.orElseThrow();
@@ -220,7 +234,19 @@ class LuceneSearchBatchProducer implements BatchProducer {
   }
 
   @Override
+  public void checkDeadline() {
+    if (this.searchManager.isResumableVectorStream()) {
+      var timeout = this.searcherReference.getIndexSearcher().getTimeout();
+      if (timeout != null && timeout.shouldExit()) {
+        throw new DeadlineExceededException();
+      }
+    }
+  }
+
+  @Override
   public final BsonArray getNextBatch(Bytes sizeLimit) throws IOException {
+    QueryCancellation.check();
+    checkDeadline();
     if (this.searchResultsIter.isEmpty()) {
       throw new IllegalStateException(
           "this.searchResultsIter is null. You must call execute() right before this "
@@ -241,7 +267,9 @@ class LuceneSearchBatchProducer implements BatchProducer {
             resultMaterializationExplainer
                 .map(ResultMaterializationFeatureExplainer::getTimings)
                 .map(t -> t.split(ExplainTimings.Type.RETRIEVE_AND_SERIALIZE)))) {
-      return getSearchResultsFromIter(sizeLimit, this.searchResultsIter.get());
+      var batch = getSearchResultsFromIter(sizeLimit, this.searchResultsIter.get());
+      checkDeadline();
+      return batch;
     }
   }
 
@@ -310,7 +338,11 @@ class LuceneSearchBatchProducer implements BatchProducer {
       var builder = BsonArrayBuilder.withLimit(sizeLimit);
       @Var boolean tieDetected = false;
       @Var Optional<IterValue> currentBatchLastValue = Optional.empty();
-      while (iter.peek().isPresent()) {
+      int maxHits =
+          this.searchManager.isResumableVectorStream()
+              ? this.batchSizeStrategy.adviseNextBatchSize()
+              : Integer.MAX_VALUE;
+      while (builder.getDocumentCount() < maxHits && iter.peek().isPresent()) {
         IterValue currentValue = iter.peek().get();
         if (!builder.append(currentValue.bsonDoc)) {
           break;
@@ -334,8 +366,9 @@ class LuceneSearchBatchProducer implements BatchProducer {
       } else {
 
         // check for duplicated / no progress batches only starting from the second batch
+        // A resumed graph exploration can discover higher scores after delivering a page.
         boolean batchOrderIsWrong =
-            !this.searchManager.permitsScoreInversions()
+            !this.searchManager.isResumableVectorStream()
                 && batchOrderIsWrong(iter.topDocs, iter.firstValue, previousBatchLastValue);
         boolean batchIsDuplicated =
             batchIsDuplicated(previousBatchLastValue, currentBatchLastValue);
@@ -371,9 +404,9 @@ class LuceneSearchBatchProducer implements BatchProducer {
       }
 
       // Skipping the duplicate head (CLOUDP-245829) can legitimately leave an empty batch.
-      if (results.isEmpty()
-          && topDocs.scoreDocs.length > 0
-          && !(topDocs.scoreDocs.length == 1 && iter.skippedHead)) {
+      if ((this.hardByteLimit || !this.searchManager.isResumableVectorStream())
+          && results.isEmpty()
+          && iter.peek().isPresent()) {
         throw new SearchResultTooLargeException();
       }
 
@@ -472,9 +505,13 @@ class LuceneSearchBatchProducer implements BatchProducer {
       return this.batchSizeStrategy.adviseNextBatchSize();
     }
 
+    @Var
     long maxBatchSize =
         Math.min(sizeLimit.toBytes() / this.avgDocSize.get().toBytes(), Integer.MAX_VALUE);
 
+    if (this.searchManager.isResumableVectorStream()) {
+      maxBatchSize = Math.max(1, maxBatchSize);
+    }
     return Math.min(this.batchSizeStrategy.adviseNextBatchSize(), Math.toIntExact(maxBatchSize));
   }
 
@@ -560,6 +597,7 @@ class LuceneSearchBatchProducer implements BatchProducer {
         return;
       }
       QueryCancellation.check();
+      checkDeadline();
       ScoreDoc scoreDoc = this.scoreDocs[index];
       // Hydrate the scoreDoc.
       // Used for tie breaking during query result merging for index partitions.

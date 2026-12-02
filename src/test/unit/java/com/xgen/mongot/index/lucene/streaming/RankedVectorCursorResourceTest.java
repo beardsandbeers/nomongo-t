@@ -2,9 +2,11 @@ package com.xgen.mongot.index.lucene.streaming;
 
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.truth.Truth.assertWithMessage;
+import static org.junit.Assert.assertThrows;
 
 import com.google.errorprone.annotations.Var;
 import com.xgen.mongot.index.query.VectorSearchQuery;
+import com.xgen.mongot.index.query.VectorStreamResourceLimitException;
 import com.xgen.mongot.index.query.operators.ApproximateVectorSearchCriteria;
 import com.xgen.mongot.index.query.operators.StreamingOptions;
 import java.io.IOException;
@@ -47,6 +49,126 @@ import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
 public class RankedVectorCursorResourceTest {
+  @Test
+  public void open_wideVectorsWithOneMatchingSegment_underMemoryPressureDrains() throws Exception {
+    var target = new float[1024];
+    target[0] = 1;
+    var filter = new TermQuery(new Term("brand", "selected"));
+    var settings = options("{initialScoreBudget:1,lookaheadHits:1}");
+    try (var otherDir = new ByteBuffersDirectory();
+        var selectedDir = new ByteBuffersDirectory();
+        var otherWriter = new IndexWriter(otherDir, new IndexWriterConfig());
+        var selectedWriter = new IndexWriter(selectedDir, new IndexWriterConfig())) {
+      var doc = new Document();
+      doc.add(new KnnFloatVectorField("v", target, VectorSimilarityFunction.EUCLIDEAN));
+      otherWriter.addDocument(doc);
+      doc.add(new StringField("brand", "selected", Field.Store.NO));
+      selectedWriter.addDocument(doc);
+      try (var other = DirectoryReader.open(otherWriter);
+          var selected = DirectoryReader.open(selectedWriter);
+          var reader = repeatReader(other, 255);
+          var combined = new MultiReader(new IndexReader[] {reader, selected}, false);
+          var competing = new DeepStreamMemory()) {
+        competing.reserve(DeepStreamMemory.LIMIT - (4L << 20));
+        try (var control =
+            RankedVectorCursor.open(new IndexSearcher(selected), "v", target, filter, settings)) {
+          assertThat(control.poll(2, 8).hits()).containsExactly(new RankedVectorCursor.Hit(0, 1));
+        }
+        try (var cursor =
+            RankedVectorCursor.open(new IndexSearcher(combined), "v", target, filter, settings)) {
+          assertThat(cursor.poll(1, 8).hits()).containsExactly(new RankedVectorCursor.Hit(255, 1));
+          assertThat(cursor.poll(1, 8)).isEqualTo(new RankedVectorCursor.Batch(List.of(), true));
+        }
+      }
+    }
+    try (var capacity = new DeepStreamMemory()) {
+      capacity.reserve(DeepStreamMemory.LIMIT);
+    }
+  }
+
+  @Test
+  public void open_exactInLeadUnderMemoryPressure_doesNotAllocateMembershipBitmap()
+      throws Exception {
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      var otherDoc = new Document();
+      otherDoc.add(new StringField("brand", "other", Field.Store.NO));
+      for (int i = 0; i < 8191; i++) {
+        writer.addDocument(otherDoc);
+      }
+      var vectorDoc = new Document();
+      vectorDoc.add(new KnnFloatVectorField("v", TARGET));
+      vectorDoc.add(new StringField("brand", "rare", Field.Store.NO));
+      writer.addDocument(vectorDoc);
+      writer.forceMerge(1);
+
+      try (var reader = DirectoryReader.open(writer)) {
+        var searcher = new IndexSearcher(reader);
+        var settings = options("{maxCachedNodes:1,initialScoreBudget:1,lookaheadHits:1}");
+        var term = new TermQuery(new Term("brand", "rare"));
+        var terms = new java.util.ArrayList<BytesRef>();
+        terms.add(new BytesRef("rare"));
+        IntStream.range(0, 16).mapToObj(i -> new BytesRef("absent-" + i)).forEach(terms::add);
+        var in = new TermInSetQuery("brand", terms);
+        assertThat(searcher.count(in)).isEqualTo(searcher.count(term));
+        long baseline;
+        try (var cursor = RankedVectorCursor.open(searcher, "v", TARGET, term, settings)) {
+          baseline = cursor.explanation(false, false).getNumber("reservedMemoryBytes").longValue();
+        }
+
+        try (var other = new DeepStreamMemory()) {
+          other.reserve(DeepStreamMemory.LIMIT - baseline - 512);
+          try (var cursor = RankedVectorCursor.open(searcher, "v", TARGET, term, settings)) {
+            assertThat(cursor.poll(1, 10).hits())
+                .containsExactly(new RankedVectorCursor.Hit(8191, 1f));
+          }
+          try (var cursor = RankedVectorCursor.open(searcher, "v", TARGET, in, settings)) {
+            assertThat(cursor.poll(1, 10).hits())
+                .containsExactly(new RankedVectorCursor.Hit(8191, 1f));
+            assertThat(cursor.poll(1, 10).exhausted()).isTrue();
+          }
+        }
+
+        var excluded =
+            new BooleanQuery.Builder()
+                .add(in, BooleanClause.Occur.FILTER)
+                .add(term, BooleanClause.Occur.MUST_NOT)
+                .build();
+        assertThat(searcher.count(excluded)).isEqualTo(0);
+        try (var cursor = RankedVectorCursor.open(searcher, "v", TARGET, excluded, settings)) {
+          assertThat(cursor.poll(1, 10)).isEqualTo(new RankedVectorCursor.Batch(List.of(), true));
+        }
+      }
+    }
+  }
+
+  @Test
+  public void open_absentRequiredTermAndWideInUnderMemoryPressure_returnsEmpty() throws Exception {
+    var searcher = new IndexSearcher(afterMerge);
+    var settings = options("{maxCachedNodes:1,initialScoreBudget:1,lookaheadHits:1}");
+    var required = new TermQuery(new Term("brand", "absent"));
+    var in =
+        new TermInSetQuery(
+            "brand", IntStream.range(0, 17).mapToObj(i -> new BytesRef("label-" + i)).toList());
+    var filter =
+        new BooleanQuery.Builder()
+            .add(in, BooleanClause.Occur.FILTER)
+            .add(required, BooleanClause.Occur.FILTER)
+            .build();
+    long baselineCharge;
+    try (var baseline = RankedVectorCursor.open(searcher, "v", TARGET, required, settings)) {
+      baselineCharge =
+          baseline.explanation(false, false).getNumber("reservedMemoryBytes").longValue();
+    }
+    try (var other = new DeepStreamMemory()) {
+      other.reserve(DeepStreamMemory.LIMIT - baselineCharge - 1024);
+      try (var cursor = RankedVectorCursor.open(searcher, "v", TARGET, filter, settings)) {
+        assertThat(cursor.poll(1, 1)).isEqualTo(new RankedVectorCursor.Batch(List.of(), true));
+        assertThat(cursor.cachedNodes()).isEqualTo(0);
+      }
+    }
+  }
+
   private static final float[] TARGET = {1, 0};
   @ClassRule public static final TemporaryFolder temp = new TemporaryFolder();
   private static final int FANOUT_LEAF_SIZE = 8192;
@@ -131,6 +253,44 @@ public class RankedVectorCursorResourceTest {
     } finally {
       restoreProperty("mongot.vectorStream.scratchPath", previousScratch);
       restoreProperty("mongot.vectorStream.queueEntries", previousCapacity);
+    }
+  }
+
+  @Test
+  public void open_absentAndExactScanLeavesUnderMemoryPressure_returnsOneMatch() throws Exception {
+    try (var directory = new ByteBuffersDirectory()) {
+      indexVectors(directory, 1, new BytesRef("rare"));
+      try (var matching = DirectoryReader.open(directory);
+          var reader =
+              new MultiReader(new IndexReader[] {afterMerge, afterMerge, matching}, false);
+          var other = new DeepStreamMemory()) {
+        var term = new TermQuery(new Term("brand", "rare"));
+        var settings = options("{initialScoreBudget:1,lookaheadHits:1}");
+        var stream = new StreamingKnnQuery.Floats("v", TARGET, 256, term, settings);
+        var searcher = new IndexSearcher(reader);
+        RankedVectorCursor.Batch expected;
+        try (var legacy =
+            RankedVectorCursor.open(searcher, "v", TARGET, term, StreamingOptions.defaults())) {
+          var control = legacy.poll(2, 10);
+          assertThat(control.exhausted()).isTrue();
+          assertThat(control.hits()).hasSize(1);
+          assertThat(control.hits().getFirst().doc()).isEqualTo(2 * afterMerge.maxDoc());
+          expected = control;
+        }
+        other.reserve(DeepStreamMemory.LIMIT - (32L << 10));
+        assertThat(stream.countMatches(searcher, Long.MAX_VALUE).value()).isEqualTo(1);
+
+        try (var cursor = stream.openOnPinnedReader(searcher)) {
+          assertThat(cursor.poll(2, 10)).isEqualTo(expected);
+        }
+        var unfiltered = new StreamingKnnQuery.Floats("v", TARGET, 256, null, settings);
+        assertThrows(
+            VectorStreamResourceLimitException.class,
+            () -> unfiltered.openOnPinnedReader(searcher));
+        try (var cursor = stream.openOnPinnedReader(searcher)) {
+          assertThat(cursor.poll(2, 10)).isEqualTo(expected);
+        }
+      }
     }
   }
 
@@ -244,6 +404,7 @@ public class RankedVectorCursorResourceTest {
   public static final class FilterHeapProbe {
     public enum FilterForm {
       IN,
+      IN_ALL_TERMS_PRESENT,
       DISJUNCTION
     }
 
@@ -253,6 +414,7 @@ public class RankedVectorCursorResourceTest {
       return List.of(
           new Object[] {100_000, 0, 2, 6, FilterForm.IN},
           new Object[] {16, 0, 16, 8, FilterForm.IN},
+          new Object[] {16, 0, 128, 4, FilterForm.IN_ALL_TERMS_PRESENT},
           new Object[] {15, 7200, 16, 8, FilterForm.IN},
           new Object[] {16, 7200, 16, 8, FilterForm.IN},
           new Object[] {17, 7200, 16, 8, FilterForm.IN},
@@ -281,7 +443,16 @@ public class RankedVectorCursorResourceTest {
       var terms =
           IntStream.range(0, this.termCount).mapToObj(i -> new BytesRef(prefix + i)).toList();
       try (var dir = new ByteBuffersDirectory()) {
-        indexVectors(dir, 32, terms.getFirst());
+        if (this.form == FilterForm.IN_ALL_TERMS_PRESENT) {
+          try (var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+            for (var term : terms) {
+              addVectors(writer, 16, term);
+            }
+            writer.forceMerge(1);
+          }
+        } else {
+          indexVectors(dir, 32, terms.getFirst());
+        }
         try (var leaf = DirectoryReader.open(dir);
             var reader = repeatReader(leaf, this.leaves)) {
           checkHeap(new IndexSearcher(reader), terms);
@@ -293,7 +464,7 @@ public class RankedVectorCursorResourceTest {
       int originalLimit = IndexSearcher.getMaxClauseCount();
       try {
         Query filter;
-        if (this.form == FilterForm.IN) {
+        if (this.form != FilterForm.DISJUNCTION) {
           filter =
               new IndexOrDocValuesQuery(
                   new TermInSetQuery("brand", terms),

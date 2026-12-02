@@ -1,10 +1,12 @@
 package com.xgen.mongot.index.lucene;
 
+import com.google.errorprone.annotations.Var;
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.index.lucene.query.custom.WrappedKnnQuery;
 import com.xgen.mongot.index.lucene.streaming.RankedVectorCursor;
 import com.xgen.mongot.index.lucene.streaming.StreamingKnnQuery;
 import com.xgen.mongot.index.query.InvalidQueryException;
+import com.xgen.mongot.index.query.VectorStreamDiscoveryLimitException;
 import com.xgen.mongot.index.query.counts.Count;
 import com.xgen.mongot.util.QueryCancellation;
 import java.io.IOException;
@@ -31,7 +33,9 @@ final class LuceneStreamingSearchManager
   private @Nullable TotalHits resultCount;
   private @Nullable RankedVectorCursor cursor;
   private final ArrayDeque<ScoreDoc> page = new ArrayDeque<>();
+  private @Nullable ScoreDoc acknowledgedThrough;
   private boolean exhausted;
+  private @Nullable VectorStreamDiscoveryLimitException discoveryLimit;
   private long discovered;
   private long startupNanos;
   private long collectionNanos;
@@ -44,8 +48,15 @@ final class LuceneStreamingSearchManager
   }
 
   @Override
-  public boolean permitsScoreInversions() {
+  public boolean isResumableVectorStream() {
     return true;
+  }
+
+  @Override
+  public void checkEmptyPageFailure() {
+    if (this.page.isEmpty() && this.discoveryLimit != null) {
+      throw this.discoveryLimit;
+    }
   }
 
   @Override
@@ -63,6 +74,11 @@ final class LuceneStreamingSearchManager
       throw new InvalidQueryException(
           "Open-ended vector search requires a root HNSW query with vector similarity scoring");
     }
+    if (Explain.getQueryInfo()
+        .filter(info -> info.getVerbosity() == Explain.Verbosity.QUERY_PLANNER)
+        .isPresent()) {
+      return completedWithoutHits(null);
+    }
     long start = System.nanoTime();
     if (this.count.isPresent()) {
       var requested = this.count.get();
@@ -74,10 +90,7 @@ final class LuceneStreamingSearchManager
         return completedWithoutHits(this.resultCount);
       }
     }
-    if (this.countOnly
-        || Explain.getQueryInfo()
-            .filter(info -> info.getVerbosity() == Explain.Verbosity.QUERY_PLANNER)
-            .isPresent()) {
+    if (this.countOnly) {
       return completedWithoutHits(this.resultCount);
     }
     this.cursor = stream.openOnPinnedReader(ref.getIndexSearcher());
@@ -95,30 +108,51 @@ final class LuceneStreamingSearchManager
   public TopDocs getMoreTopDocs(LuceneIndexSearcherReference ref, ScoreDoc after, int size)
       throws IOException {
     QueryCancellation.check();
-    if (!this.page.contains(after)) {
-      throw new IllegalStateException("Unknown stream continuation");
-    }
-    // An empty page leaves the producer's last delivered hit unchanged.
-    if (size > 0) {
-      while (this.page.removeFirst() != after) {
-        // Discard the consumed prefix, retaining every hit past the BSON cutoff.
+    // A previous offer may have fit zero hits. The producer repeats its last acknowledgment.
+    if (after != this.acknowledgedThrough) {
+      if (!this.page.contains(after)) {
+        throw new IllegalStateException("Unknown stream continuation");
+      }
+      if (size > 0) {
+        while (this.page.removeFirst() != after) {
+          // Discard the consumed prefix, retaining every hit past the BSON cutoff.
+        }
+        this.acknowledgedThrough = after;
       }
     }
-    return next(size);
+    var offered = next(size);
+    checkEmptyPageFailure();
+    return offered;
   }
 
   private TopDocs next(int requested) throws IOException {
     long start = System.nanoTime();
     int size = Math.min(requested, MAX_PAGE_HITS);
     var stream = this.cursor;
+    // The exact count and the ranked walk see the same pinned reader. Limit each poll so it
+    // cannot walk past the last eligible hit and turn a complete result into a cap failure.
+    @Var
+    long remaining =
+        this.resultCount != null && this.resultCount.relation() == TotalHits.Relation.EQUAL_TO
+            ? this.resultCount.value() - this.discovered
+            : Long.MAX_VALUE;
     while (this.page.size() < size && stream != null && !this.exhausted) {
       QueryCancellation.check();
-      var batch = stream.poll(size - this.page.size(), 256);
+      RankedVectorCursor.Batch batch;
+      try {
+        batch = stream.poll((int) Math.min(size - this.page.size(), remaining), 256);
+      } catch (VectorStreamDiscoveryLimitException limit) {
+        // The walk has closed. Publish already-collected hits before surfacing its terminal error.
+        this.discoveryLimit = limit;
+        this.cursor = null;
+        break;
+      }
       for (var hit : batch.hits()) {
         this.page.addLast(new ScoreDoc(hit.doc(), hit.score()));
       }
       this.discovered += batch.hits().size();
-      this.exhausted = batch.exhausted();
+      remaining -= batch.hits().size();
+      this.exhausted = batch.exhausted() || remaining == 0;
     }
     if (stream != null) {
       this.collectionNanos += System.nanoTime() - start;

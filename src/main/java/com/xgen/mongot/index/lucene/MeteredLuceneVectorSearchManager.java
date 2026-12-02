@@ -34,8 +34,13 @@ public class MeteredLuceneVectorSearchManager<T> implements LuceneSearchManager<
   }
 
   @Override
-  public boolean permitsScoreInversions() {
-    return this.searchManager.permitsScoreInversions();
+  public boolean isResumableVectorStream() {
+    return this.searchManager.isResumableVectorStream();
+  }
+
+  @Override
+  public void checkEmptyPageFailure() {
+    this.searchManager.checkEmptyPageFailure();
   }
 
   @Override

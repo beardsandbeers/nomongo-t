@@ -1448,6 +1448,7 @@ public class RankedVectorCursorTest {
       assertThat(accepted).isGreaterThan(0);
       assertThat(batch.hits()).hasSize(accepted);
       assertThrows(IllegalArgumentException.class, () -> c.poll(1, 24));
+      assertThat(c.cachedNodes()).isEqualTo(10);
     }
   }
 

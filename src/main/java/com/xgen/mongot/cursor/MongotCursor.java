@@ -101,6 +101,7 @@ class MongotCursor {
       }
 
       this.count++;
+      this.batchProducer.checkDeadline();
       if (queryCursorOptions.getBatchSize().orElse(1) == 0) {
         QueryCancellation.check();
         var explain = Explain.collect();
@@ -111,6 +112,7 @@ class MongotCursor {
           throw new ExplainTooLargeException(
               "Serialized Explain output is larger than max possible result size");
         }
+        this.batchProducer.checkDeadline();
         return new MongotCursorResultInfo(
             this.batchProducer.isExhausted(), new BsonArray(), explain, this.namespace);
       }
@@ -121,8 +123,10 @@ class MongotCursor {
               : getExplainDisabledNextBatch(resultsSizeLimit, queryCursorOptions);
 
       QueryCancellation.check();
+      var explain = Explain.collect();
+      this.batchProducer.checkDeadline();
       return new MongotCursorResultInfo(
-          this.batchProducer.isExhausted(), nextBatch, Explain.collect(), this.namespace);
+          this.batchProducer.isExhausted(), nextBatch, explain, this.namespace);
     } catch (CancellationException e) {
       if (this.closeRequested) {
         throw new MongotCursorClosedException(this.id);

@@ -12,6 +12,7 @@ import com.xgen.mongot.index.definition.VectorIndexCapabilities;
 import com.xgen.mongot.index.query.CollectorQuery;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.Query;
+import com.xgen.mongot.index.query.VectorStreamResourceLimitException;
 import com.xgen.mongot.index.query.collectors.Collector;
 import com.xgen.mongot.index.query.collectors.DrillSidewaysInfoBuilder.DrillSidewaysInfo.QueryOptimizationStatus;
 import com.xgen.mongot.index.query.collectors.FacetCollector;
@@ -568,7 +569,7 @@ public class IndexMetricsUpdater implements Closeable {
     private final PerIndexMetricsFactory metricsFactory;
     private final Counter totalQueryCounter;
 
-    // Sum of invalidQueryCounter and internallyFailedQueryCounter.
+    // Includes invalid queries, internal failures, and expected resource rejections.
     private final Counter failedQueryCounter;
 
     // A malformed user queries that cannot be parsed or does not conform to the query syntax.
@@ -1043,6 +1044,9 @@ public class IndexMetricsUpdater implements Closeable {
      */
     public void handleQueryException(Exception e, String queryContext) {
       this.failedQueryCounter.increment();
+      if (e instanceof VectorStreamResourceLimitException) {
+        return;
+      }
       if (e instanceof InvalidQueryException) {
         flogger.atWarning().atMostEvery(1, TimeUnit.HOURS).withCause(e).log(
             "Hit an invalid query: %s", queryContext);

@@ -318,6 +318,58 @@ public class SpillQueueTest {
   }
 
   @Test
+  public void offer_partiallyWrittenMerge_secondCursorUsesRemainingFreeSpace() throws Exception {
+    Path root = this.temp.getRoot().toPath().resolve("scratch");
+    long floor = 64L << 20;
+    var usable = new java.util.concurrent.atomic.AtomicLong(floor + (1L << 24));
+    try (var storage = new DeepStreamScratch(root, 1L << 24, 1L << 24, usable::get)) {
+      try (var first = storage.createScope();
+          var second = storage.createScope()) {
+        var merging = new SpillQueue<>(ORDER, CODEC, () -> first, () -> {}, 512);
+        merging.finishPilot();
+        int entries = 802;
+        for (int id = 0; id < entries; id++) {
+          merging.add(new Entry(id, id));
+        }
+        try (var files = Files.walk(root)) {
+          // A complete first block from a 514-record output. The two inputs each have 257 records.
+          assertThat(
+                  files.filter(Files::isRegularFile).map(path -> path.toFile().length()).toList())
+              .containsAtLeast(2052L, 2064L, 2064L);
+        }
+
+        // Filesystem free space already excludes the 2,052 bytes written by the merge.
+        // Leave enough capacity for the unwritten output and the second cursor's 8 KiB charge.
+        usable.set(floor + 12_288 + 8192 - 1024);
+        var competing = new SpillQueue<>(ORDER, CODEC, () -> second, () -> {}, 2);
+        competing.finishPilot();
+        competing.addAll(List.of(new Entry(1, 1), new Entry(2, 2), new Entry(3, 3)));
+
+        assertThat(
+                java.util.stream.Stream.generate(competing::remove)
+                    .limit(3)
+                    .map(Entry::doc)
+                    .toList())
+            .containsExactly(3, 2, 1)
+            .inOrder();
+        usable.set(floor + (1L << 24));
+        assertThat(
+                java.util.stream.Stream.generate(merging::remove)
+                    .limit(entries)
+                    .map(Entry::doc)
+                    .toList())
+            .containsExactlyElementsIn(
+                java.util.stream.IntStream.range(0, entries)
+                    .map(i -> entries - i - 1)
+                    .boxed()
+                    .toList())
+            .inOrder();
+      }
+      assertThat(storage.reservedBytes()).isEqualTo(0);
+    }
+  }
+
+  @Test
   public void poll_corruptColdBlock_failsAndRetiresScratch() throws Exception {
     Path root = this.temp.getRoot().toPath().resolve("scratch");
     try (var storage = new DeepStreamScratch(root, 1L << 24, 1L << 24)) {

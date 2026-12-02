@@ -4,6 +4,7 @@ import com.google.errorprone.annotations.Var;
 import com.xgen.mongot.index.lucene.explain.knn.VectorSearchExplainer;
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.index.query.DeadlineExceededException;
+import com.xgen.mongot.index.query.VectorStreamDiscoveryLimitException;
 import com.xgen.mongot.index.query.operators.StreamingOptions;
 import com.xgen.mongot.util.QueryCancellation;
 import java.io.Closeable;
@@ -132,6 +133,7 @@ public final class RankedVectorCursor implements Closeable {
   private boolean fairTurn = true;
   private volatile boolean closeRequested;
   private boolean closed;
+  private @Nullable BsonDocument terminalExecutionStats;
 
   // A worker owns traversal for one slice. Only the cursor monitor publishes its hits.
   private @Nullable Executor prefetchExecutor;
@@ -364,15 +366,13 @@ public final class RankedVectorCursor implements Closeable {
     }
     try {
       if (this.options.deep()) {
-        reserveDeepMemory(Objects.requireNonNull(this.plan), field, encoding);
+        var plan = Objects.requireNonNull(this.plan);
+        // Cover the shared staging, merged lookahead, and leaf task bookkeeping up front.
+        this.memory.reserve(
+            256L * plan.initialScoreBudget()
+                + 128L * plan.lookaheadHits()
+                + 512L * this.reader.leaves().size());
       }
-    } catch (IOException | RuntimeException | Error e) {
-      if (this.use != Use.PAGED_STAGE) {
-        this.reader.decRef();
-      }
-      throw e;
-    }
-    try {
       QueryTimeout membershipTimeout =
           () -> {
             if (this.options.deep()) {
@@ -395,32 +395,66 @@ public final class RankedVectorCursor implements Closeable {
                       ? null
                       : QueryCancellation.openScope(startupCancellation)) {
                 checkTime();
+                boolean deep = this.options.deep();
+                var info = ctx.reader().getFieldInfos().fieldInfo(field);
+                if (deep
+                    && (info == null
+                        || !info.hasVectorValues()
+                        || info.getVectorEncoding() != encoding)) {
+                  return null;
+                }
+                var lead =
+                    CandidateFilter.postingsLead(
+                        ctx, filter, smallSetLimit, membershipTimeout, deep);
+                if (deep && lead != null && lead.cost() == 0) {
+                  return null;
+                }
+                if (deep) {
+                  // Budget leaf state and the vector/scorer wrappers even for an exact scan.
+                  this.memory.reserve(
+                      1024L + 16L * Objects.requireNonNull(info).getVectorDimension());
+                }
                 var original =
                     StreamingVectors.open(ctx, field, target, encoding, use != Use.FINITE_STAGE);
                 if (original == null) {
                   return null;
                 }
                 var vectors = vectorView.apply(original);
-                // Membership uses leaf-local IDs and no scores. Keep term weights local too,
-                // even when a small IN filter is compiled independently on hundreds of leaves.
-                var membershipSearcher = new IndexSearcher(ctx.reader());
-                membershipSearcher.setQueryCache(null);
-                membershipSearcher.setTimeout(membershipTimeout);
-                var state =
-                    new Leaf(
-                        ctx,
-                        vectors,
-                        CandidateFilter.compile(
-                            membershipSearcher,
-                            ctx.reader().getContext(),
-                            filter,
-                            this.options.deep() ? this.memory : null));
-                if (state.filter == CandidateFilter.NONE) {
+                CandidateFilter membership;
+                if (this.options.deep()
+                    && lead != null
+                    && CandidateFilter.postingsPredicate(filter) != null) {
+                  membership = CandidateFilter.ALL;
+                } else {
+                  // Keep membership weights local to each leaf and independent of scoring.
+                  var membershipSearcher = new IndexSearcher(ctx.reader());
+                  membershipSearcher.setQueryCache(null);
+                  membershipSearcher.setTimeout(membershipTimeout);
+                  membership =
+                      CandidateFilter.compile(
+                          membershipSearcher,
+                          ctx.reader().getContext(),
+                          filter,
+                          this.options.deep() ? this.memory : null);
+                }
+                boolean scanLeaf =
+                    this.plan != null && (lead != null || vectors.graph().size() == 0);
+                boolean usesGraph = membership != CandidateFilter.NONE && !scanLeaf;
+                if (this.options.deep() && usesGraph) {
+                  // Only the graph walk needs a visited bitmap and Lucene's pilot working set.
+                  int size = vectors.traversal().maxOrd();
+                  this.memory.reserve(
+                      16L * Math.ceilDiv(size, 64)
+                          + 16L * Objects.requireNonNull(this.plan).pilotWidth()
+                          + (160L << 10));
+                }
+                var state = new Leaf(ctx, vectors, membership, scanLeaf);
+                if (membership == CandidateFilter.NONE) {
                   return state;
                 }
                 var small =
-                    CandidateFilter.smallLead(ctx, filter, smallSetLimit, membershipTimeout);
-                if (this.plan != null && (small != null || vectors.graph().size() == 0)) {
+                    lead == null ? null : lead.iterator(this.options.deep() ? this.memory : null);
+                if (scanLeaf) {
                   state.scanVectors = vectors.values().iterator();
                   state.scan =
                       small != null
@@ -428,8 +462,10 @@ public final class RankedVectorCursor implements Closeable {
                           : this.options.deep()
                               ? state.scanVectors
                               : DocIdSetIterator.all(ctx.reader().maxDoc());
-                  state.scanLeaf = true;
-                  state.scan(this.plan.pilotVisits(), Integer.MAX_VALUE, state.ready);
+                  state.scan(
+                      Objects.requireNonNull(this.plan).pilotVisits(),
+                      Integer.MAX_VALUE,
+                      state.ready);
                 } else if (small != null) {
                   state.scoreSmallSet(small);
                 } else if (this.plan != null && this.plan.pilotVisits() == 0) {
@@ -484,30 +520,6 @@ public final class RankedVectorCursor implements Closeable {
       IOUtils.closeWhileHandlingException(this);
       throw e;
     }
-  }
-
-  private void reserveDeepMemory(StreamPlan streamPlan, String field, VectorEncoding encoding)
-      throws IOException {
-    // Reserve fixed startup staging and the merged lookahead before dispatching leaf tasks.
-    @Var long bytes = 256L * streamPlan.initialScoreBudget() + 128L * streamPlan.lookaheadHits();
-    for (var ctx : this.reader.leaves()) {
-      checkTime();
-      var info = ctx.reader().getFieldInfos().fieldInfo(field);
-      if (info == null || !info.hasVectorValues() || info.getVectorEncoding() != encoding) {
-        continue;
-      }
-      var vectors =
-          encoding == VectorEncoding.BYTE
-              ? ctx.reader().getByteVectorValues(field)
-              : ctx.reader().getFloatVectorValues(field);
-      if (vectors != null && vectors.size() > 0) {
-        int size = vectors.size();
-        // Reserve the cursor bitmap as well as Lucene's transient pilot visited set and heaps.
-        bytes += 16L * Math.ceilDiv(size, 64) + 16L * streamPlan.pilotWidth() + (160L << 10);
-      }
-    }
-    // Each queue charges its own resident high-water mark as the walk reaches that leaf.
-    this.memory.reserve(bytes);
   }
 
   private DeepStreamScratch.Scope spillScope() throws IOException {
@@ -589,8 +601,7 @@ public final class RankedVectorCursor implements Closeable {
     } else if (leaf.needsEntry) {
       leaf.needsEntry = false;
       leaf.walkedGraph = true;
-      int ord = leaf.vectors.graph().entryNode();
-      leaf.remember(ord, leaf.vectors.traversal().score(ord));
+      leaf.discover(leaf.vectors.graph().entryNode());
       leaf.admit(found);
     } else if (leaf.needsReseed()) {
       leaf.reseed(Math.min(steps, 256), found);
@@ -672,14 +683,17 @@ public final class RankedVectorCursor implements Closeable {
   }
 
   /** Publish cumulative execution counters for a live consumer. */
-  public void explainPage(long startupNanos, long collectionNanos) {
+  public synchronized void explainPage(long startupNanos, long collectionNanos) {
     Explain.getQueryInfo()
         .ifPresent(
             info -> {
+              boolean execution =
+                  info.getVerbosity().isGreaterThan(Explain.Verbosity.QUERY_PLANNER);
               var stats =
-                  explanation(
-                      info.getVerbosity().isGreaterThan(Explain.Verbosity.QUERY_PLANNER), false);
-              if (info.getVerbosity().isGreaterThan(Explain.Verbosity.QUERY_PLANNER)) {
+                  execution && this.terminalExecutionStats != null
+                      ? this.terminalExecutionStats
+                      : explanation(execution, false);
+              if (execution) {
                 stats.put("startupMillis", new org.bson.BsonDouble(startupNanos / 1_000_000d));
                 stats.put(
                     "candidateCollectionMillis",
@@ -830,6 +844,21 @@ public final class RankedVectorCursor implements Closeable {
     } catch (UncheckedIOException e) {
       IOUtils.closeWhileHandlingException(this);
       throw e.getCause();
+    } catch (VectorStreamDiscoveryLimitException limit) {
+      try {
+        // The manager can still return hits from earlier polls after the walk has closed.
+        if (this.use == Use.PAGED_STAGE
+            && Explain.getQueryInfo()
+                .filter(info -> info.getVerbosity().isGreaterThan(Explain.Verbosity.QUERY_PLANNER))
+                .isPresent()) {
+          this.terminalExecutionStats = explanation(true, false);
+        }
+      } catch (RuntimeException explainFailure) {
+        limit.addSuppressed(explainFailure);
+      } finally {
+        IOUtils.closeWhileHandlingException(this);
+      }
+      throw limit;
     } catch (IOException | RuntimeException | Error e) {
       IOUtils.closeWhileHandlingException(this);
       throw e;
@@ -883,7 +912,8 @@ public final class RankedVectorCursor implements Closeable {
             .anyMatch(
                 leaf ->
                     leaf.walkedGraph
-                        && leaf.seen.cardinality() < leaf.vectors.traversal().maxOrd());
+                        && Objects.requireNonNull(leaf.seen).cardinality()
+                            < leaf.vectors.traversal().maxOrd());
   }
 
   private @Nullable Leaf refillLeaf() {
@@ -958,10 +988,10 @@ public final class RankedVectorCursor implements Closeable {
     final LeafReaderContext ctx;
     final StreamingVectors vectors;
     final CandidateFilter filter;
-    final BitSet seen;
+    final @Nullable BitSet seen;
     final Queue<Node> frontier;
     final Queue<Hit> ready;
-    boolean scanLeaf;
+    final boolean scanLeaf;
     int nextSeed;
     int reseeds;
     long seedWordProbes;
@@ -1010,18 +1040,19 @@ public final class RankedVectorCursor implements Closeable {
 
     void reseed(@Var int words, Collection<Hit> found) throws IOException {
       int count = this.vectors.traversal().maxOrd();
+      long[] seenWords = ((FixedBitSet) Objects.requireNonNull(this.seen)).getBits();
       while (words-- > 0 && this.nextSeed < count) {
         checkTime();
         this.seedWordProbes++;
         int word = this.nextSeed >>> 6;
-        long unseen = ~((FixedBitSet) this.seen).getBits()[word] & (-1L << this.nextSeed);
+        long unseen = ~seenWords[word] & (-1L << this.nextSeed);
         long wordEnd = (word + 1L) << 6;
         if (unseen != 0) {
           int seed = (word << 6) + Long.numberOfTrailingZeros(unseen);
           if (seed < count) {
+            discover(seed);
             this.nextSeed = seed + 1;
             this.reseeds++;
-            remember(seed, this.vectors.traversal().score(seed));
             admit(found);
             return;
           }
@@ -1047,21 +1078,23 @@ public final class RankedVectorCursor implements Closeable {
           vectors.advance(doc);
         }
         if (vectors.docID() == doc) {
-          int ord = vectors.index();
-          remember(ord, this.vectors.traversal().score(ord));
+          discover(vectors.index());
           budget--;
         }
       }
       admit(found);
     }
 
-    Leaf(LeafReaderContext ctx, StreamingVectors vectors, CandidateFilter filter) {
+    Leaf(
+        LeafReaderContext ctx, StreamingVectors vectors, CandidateFilter filter, boolean scanLeaf) {
       this.ctx = ctx;
       this.vectors = vectors;
       this.filter = filter;
+      this.scanLeaf = scanLeaf;
       int size = vectors.traversal().maxOrd();
       if (RankedVectorCursor.this.options.deep()) {
-        this.seen = new FixedBitSet(size);
+        // Exact scans advance a document iterator monotonically, so they cannot revisit a vector.
+        this.seen = scanLeaf || filter == CandidateFilter.NONE ? null : new FixedBitSet(size);
         int spillThreshold =
             RankedVectorCursor.this.spillEnabled
                 ? RankedVectorCursor.this.queueEntries
@@ -1089,17 +1122,28 @@ public final class RankedVectorCursor implements Closeable {
       }
     }
 
-    void remember(int ord, float score) throws IOException {
-      if (this.seen.get(ord)) {
-        return;
+    // Refills are serialized. At the cap they can still scan past missing vectors or drain
+    // visited neighbors. Stop before scoring as soon as the refill finds a new ordinal.
+    void discover(int ord) throws IOException {
+      if (cachedNodes() >= RankedVectorCursor.this.options.maxCachedNodes()) {
+        throw new VectorStreamDiscoveryLimitException(
+            RankedVectorCursor.this.options.maxCachedNodes());
       }
-      this.seen.set(ord);
+      remember(ord, this.vectors.traversal().score(ord));
+    }
+
+    void remember(int ord, float score) throws IOException {
+      if (this.seen != null) {
+        if (this.seen.get(ord)) {
+          return;
+        }
+        this.seen.set(ord);
+      }
       this.scored++;
       if (RankedVectorCursor.this.cached.incrementAndGet()
           > RankedVectorCursor.this.options.maxCachedNodes()) {
-        throw new IllegalArgumentException(
-            "Streaming vector search exceeded maxCachedNodes="
-                + RankedVectorCursor.this.options.maxCachedNodes());
+        throw new VectorStreamDiscoveryLimitException(
+            RankedVectorCursor.this.options.maxCachedNodes());
       }
       Node node = new Node(ord, this.vectors.traversal().ordToDoc(ord), score);
       if (this.scan == null && this.vectors.graph().size() > 0) {
@@ -1176,7 +1220,8 @@ public final class RankedVectorCursor implements Closeable {
               @Override
               public float score(int ord) throws IOException {
                 checkTime();
-                if (Leaf.this.scored >= pilotLimit && !Leaf.this.seen.get(ord)) {
+                if (Leaf.this.scored >= pilotLimit
+                    && !Objects.requireNonNull(Leaf.this.seen).get(ord)) {
                   throw PilotComplete.INSTANCE;
                 }
                 float value = scorer.score(ord);
@@ -1250,14 +1295,14 @@ public final class RankedVectorCursor implements Closeable {
         Node parent = this.frontier.remove();
         graph.seek(0, parent.ord);
         for (int ord; (ord = graph.nextNeighbor()) != DocIdSetIterator.NO_MORE_DOCS; ) {
-          if (!this.seen.get(ord)) {
+          if (!Objects.requireNonNull(this.seen).get(ord)) {
             if (newNodes == 0) {
               if (RankedVectorCursor.this.plan != null) {
                 this.frontier.add(parent);
               }
               break;
             }
-            remember(ord, this.vectors.traversal().score(ord));
+            discover(ord);
             newNodes--;
           }
         }

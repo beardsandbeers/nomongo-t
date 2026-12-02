@@ -27,10 +27,14 @@ import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.index.VectorEncoding;
 import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.TermInSetQuery;
 import org.apache.lucene.search.TermQuery;
+import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.store.ByteBuffersDirectory;
+import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.VectorUtil;
 import org.bson.BsonDocument;
 import org.junit.ClassRule;
@@ -182,6 +186,27 @@ public class StreamingQuantizationTest {
                   : new StreamingKnnQuery.Floats("v", floats[QUERY_ID], 16, filter, options)
                       .openOnPinnedReader(new IndexSearcher(reader))) {
         assertThat(reader.leaves()).hasSize(2);
+        // The same eligible documents expressed as a string set exercise this codec's ordinal map.
+        var ids = new ArrayList<BytesRef>();
+        for (int id = 0; id < count; id++) {
+          if (id % 5 != 0) {
+            ids.add(new BytesRef(Integer.toString(id)));
+          }
+        }
+        var in = new TermInSetQuery("id", ids);
+        var encoding = usesBytes() ? VectorEncoding.BYTE : VectorEncoding.FLOAT32;
+        var searcher = new IndexSearcher(reader);
+        int expected = eligible.cardinality();
+        for (int stop : List.of(1, expected, expected + 1)) {
+          var hits = StreamingMatchCount.count(searcher, "v", encoding, in, stop);
+          if (stop > expected) {
+            assertThat(hits).isEqualTo(new TotalHits(expected, TotalHits.Relation.EQUAL_TO));
+          } else {
+            assertThat(hits.relation()).isEqualTo(TotalHits.Relation.GREATER_THAN_OR_EQUAL_TO);
+            assertThat(hits.value()).isAtLeast((long) stop);
+            assertThat(hits.value()).isAtMost((long) expected);
+          }
+        }
         for (int i = 0; i < count * 4; i++) {
           int pageSize = 1 + random.nextInt(19);
           var page = cursor.poll(pageSize, 1 + random.nextInt(13));

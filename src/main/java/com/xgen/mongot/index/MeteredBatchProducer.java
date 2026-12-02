@@ -24,6 +24,11 @@ public class MeteredBatchProducer implements BatchProducer {
   }
 
   @Override
+  public void checkDeadline() {
+    this.batchProducer.checkDeadline();
+  }
+
+  @Override
   public void execute(Bytes sizeLimit, BatchCursorOptions queryCursorOptions) throws IOException {
     try {
       this.counter.incrementAndGet();

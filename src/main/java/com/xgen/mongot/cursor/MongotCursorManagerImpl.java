@@ -2,7 +2,6 @@ package com.xgen.mongot.cursor;
 
 import static com.xgen.mongot.util.Check.checkState;
 
-import com.google.common.util.concurrent.Striped;
 import com.xgen.mongot.catalog.IndexCatalog;
 import com.xgen.mongot.catalog.InitializedIndexCatalog;
 import com.xgen.mongot.cursor.batch.BatchCursorOptions;
@@ -65,7 +64,8 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
   private final ConcurrentHashMap<Long, IndexCursorManager> cursorToIndex;
   // Opens on a generation can run concurrently. Retirement waits for their IDs to be published
   // without taking the process-wide write lock or blocking pages on unrelated indexes.
-  private final Striped<ReadWriteLock> registrations = Striped.lazyWeakReadWriteLock(1024);
+  private final ConcurrentHashMap<GenerationId, Registration> registrations =
+      new ConcurrentHashMap<>();
   // Shared by concurrent retirement callers until all producers have released their readers.
   private final ConcurrentHashMap<GenerationId, CompletableFuture<Void>> retiring =
       new ConcurrentHashMap<>();
@@ -204,8 +204,9 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
           InterruptedException,
           ReaderClosedException {
     try (var ignored = LockGuard.with(this.sharedLock);
-        var registration = LockGuard.with(this.registrations.get(generationId).readLock())) {
+        var registration = new RegistrationLock()) {
       ensureOpen("newCursor");
+      registration.acquire(generationId, false);
       var generation =
           this.indexCatalog
               .getIndexById(generationId.indexId)
@@ -407,8 +408,8 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
         // Signal before waiting for opens that already hold the registration lock.
         getIndexManager(indexGenerationId).ifPresent(IndexCursorManager::requestCloseAll);
         IndexCursorManager manager;
-        try (var registration =
-            LockGuard.with(this.registrations.get(indexGenerationId).writeLock())) {
+        try (var registration = new RegistrationLock()) {
+          registration.acquire(indexGenerationId, true);
           manager = this.indexManagers.remove(indexGenerationId);
         }
         if (manager != null) {
@@ -462,20 +463,39 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
     return Optional.ofNullable(this.indexManagers.get(id));
   }
 
+  private static final class Registration {
+    final ReadWriteLock lock = new ReentrantReadWriteLock();
+    // Includes waiters. Updated only by the registrations map's atomic computations.
+    int users;
+  }
+
   /** Keeps the resolved generation locked until the caller has published every cursor ID. */
-  private static final class RegistrationLock implements AutoCloseable {
+  private final class RegistrationLock implements AutoCloseable {
+    private @Nullable GenerationId id;
     private @Nullable Lock lock;
 
-    void acquire(Lock lock) {
-      lock.lock();
-      this.lock = lock;
+    void acquire(GenerationId id, boolean exclusive) {
+      var registration =
+          MongotCursorManagerImpl.this.registrations.compute(
+              id,
+              (unused, existing) -> {
+                var current = existing == null ? new Registration() : existing;
+                current.users++;
+                return current;
+              });
+      this.id = id;
+      this.lock = exclusive ? registration.lock.writeLock() : registration.lock.readLock();
+      this.lock.lock();
     }
 
     @Override
     public void close() {
       if (this.lock != null) {
         this.lock.unlock();
+        MongotCursorManagerImpl.this.registrations.computeIfPresent(
+            this.id, (unused, current) -> --current.users == 0 ? null : current);
         this.lock = null;
+        this.id = null;
       }
     }
   }
@@ -505,7 +525,7 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
       }
       var generation = candidate.get();
       var id = generation.getGenerationId();
-      registration.acquire(this.registrations.get(id).readLock());
+      registration.acquire(id, false);
       // If a swap beat registration, resolve the namespace on its new generation.
       if (this.indexCatalog
           .getIndex(database, uuid, view, query.index())

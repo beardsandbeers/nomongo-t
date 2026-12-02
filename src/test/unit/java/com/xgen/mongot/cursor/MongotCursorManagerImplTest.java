@@ -390,6 +390,70 @@ public class MongotCursorManagerImplTest {
     assertRetirementTracksClosingProducer(true);
   }
 
+  @Test
+  public void killIndexCursors_collidingGenerationIds_doesNotWaitForUnrelatedOpen()
+      throws Exception {
+    var generation = mockIndexGeneration();
+    var generationId = generation.getGenerationId();
+    var stripes = com.google.common.util.concurrent.Striped.lazyWeakReadWriteLock(1024);
+    var openingStripe = stripes.get(generationId);
+    var unrelated =
+        java.util.stream.IntStream.range(0, 100_000)
+            .mapToObj(i -> new GenerationId(new ObjectId(0, i), generationId.generation))
+            .filter(id -> !id.equals(generationId) && stripes.get(id) == openingStripe)
+            .findFirst()
+            .orElseThrow();
+    var catalog = new DefaultIndexCatalog();
+    catalog.addIndex(generation);
+    var initialized = new InitializedIndexCatalog();
+    var index = mockInitializedIndex(generation);
+    initialized.addIndex(index);
+    var reader = index.getReader();
+    var opening = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    org.mockito.Mockito.doAnswer(
+            call -> {
+              opening.countDown();
+              assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+              return new com.xgen.mongot.index.SearchIndexReader.SearchProducerAndMetaResults(
+                  mock(com.xgen.mongot.index.BatchProducer.class),
+                  com.xgen.mongot.index.MetaResults.EMPTY);
+            })
+        .when(reader)
+        .query(any(), any(), any(), any());
+    var manager =
+        new MongotCursorManagerImpl(
+            catalog,
+            initialized,
+            mock(NamedScheduledExecutorService.class),
+            new MetricsFactory("test", new SimpleMeterRegistry()),
+            CursorIdSupplier.createDefault());
+    var query =
+        new CursorQuery.Search(
+            com.xgen.mongot.index.query.SearchQuery.fromBson(
+                org.bson.BsonDocument.parse(
+                    "{vectorSearch:{path:'v',queryVector:[1.0],stream:true}}")));
+
+    try (var workers = Executors.newFixedThreadPool(2)) {
+      var cursor =
+          workers.submit(
+              () ->
+                  manager.newCursor(
+                      generationId,
+                      query,
+                      QueryCursorOptions.empty(),
+                      QueryOptimizationFlags.DEFAULT_OPTIONS));
+      try {
+        assertThat(opening.await(5, TimeUnit.SECONDS)).isTrue();
+        workers.submit(() -> manager.killIndexCursors(unrelated)).get(2, TimeUnit.SECONDS);
+        assertThat(cursor.isDone()).isFalse();
+      } finally {
+        release.countDown();
+      }
+      manager.killCursor(cursor.get(5, TimeUnit.SECONDS).cursorId);
+    }
+  }
+
   private static void assertRetirementTracksClosingProducer(boolean secondRetirement)
       throws Exception {
     var cursor = openDeepCursor(mock(NamedScheduledExecutorService.class));

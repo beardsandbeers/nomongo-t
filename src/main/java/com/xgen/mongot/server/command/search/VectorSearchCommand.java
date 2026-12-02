@@ -49,6 +49,7 @@ import com.xgen.mongot.index.query.Query;
 import com.xgen.mongot.index.query.QueryExecutionContext;
 import com.xgen.mongot.index.query.QueryOptimizationFlags;
 import com.xgen.mongot.index.query.VectorSearchQuery;
+import com.xgen.mongot.index.query.VectorStreamResourceLimitException;
 import com.xgen.mongot.index.query.operators.IndexNamespaceFilter;
 import com.xgen.mongot.index.query.operators.VectorSearchCriteria;
 import com.xgen.mongot.index.query.operators.VectorSearchQueryInput;
@@ -289,6 +290,9 @@ public class VectorSearchCommand implements Command {
       this.metrics.vectorQueriesTimedOut.increment();
       return MessageUtils.createError(
           Errors.MAX_TIME_MS_EXPIRED, Objects.requireNonNull(e.getMessage()));
+    } catch (VectorStreamResourceLimitException e) {
+      return MessageUtils.createError(
+          Errors.ADMISSION_QUEUE_OVERFLOW, Objects.requireNonNull(e.getMessage()));
     } catch (LoadSheddingRejectedException e) {
       // Let the server handler return the overload error code and retry labels.
       throw e;
