@@ -11,6 +11,7 @@ import com.xgen.mongot.index.InitializedIndex;
 import com.xgen.mongot.index.ReaderClosedException;
 import com.xgen.mongot.index.SearchResultTooLargeException;
 import com.xgen.mongot.index.lucene.explain.tracing.ExplainQueryState;
+import com.xgen.mongot.index.query.ComputedFields;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.Query;
 import com.xgen.mongot.index.query.QueryOptimizationFlags;
@@ -32,6 +33,7 @@ import java.time.Instant;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -61,7 +63,13 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
   /** NOTE: Insertions to this hash map must be done atomically using computeIfAbsent. */
   private final ConcurrentHashMap<GenerationId, IndexCursorManager> indexManagers;
 
-  private final ConcurrentHashMap<Long, IndexCursorManager> cursorToIndex;
+  private record CursorRegistration(IndexCursorManager manager, OptionalLong sibling) {
+    CursorRegistration(IndexCursorManager manager) {
+      this(manager, OptionalLong.empty());
+    }
+  }
+
+  private final ConcurrentHashMap<Long, CursorRegistration> cursorToIndex;
   // Opens on a generation can run concurrently. Retirement waits for their IDs to be published
   // without taking the process-wide write lock or blocking pages on unrelated indexes.
   private final ConcurrentHashMap<GenerationId, Registration> registrations =
@@ -187,7 +195,7 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
               cursorQuery,
               queryCursorOptions,
               queryOptimizationFlags);
-      this.cursorToIndex.put(cursor.cursorId, manager);
+      this.cursorToIndex.put(cursor.cursorId, new CursorRegistration(manager));
       return cursor;
     }
   }
@@ -234,7 +242,7 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
               options,
               optimizationFlags);
       this.directCursorIds.add(cursor.cursorId);
-      this.cursorToIndex.put(cursor.cursorId, manager);
+      this.cursorToIndex.put(cursor.cursorId, new CursorRegistration(manager));
       return cursor;
     }
   }
@@ -245,7 +253,7 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
       ensureOpen("newEmptyCursor");
       var cursor = this.nullIndexManager.createEmptyCursor(namespace);
       this.directCursorIds.add(cursor.cursorId);
-      this.cursorToIndex.put(cursor.cursorId, this.nullIndexManager);
+      this.cursorToIndex.put(cursor.cursorId, new CursorRegistration(this.nullIndexManager));
       return cursor;
     }
   }
@@ -281,8 +289,12 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
               intermediateVersion,
               queryCursorOptions,
               queryOptimizationFlags);
-      this.cursorToIndex.put(cursors.searchCursorId, manager);
-      this.cursorToIndex.put(cursors.metaCursorId, manager);
+      this.cursorToIndex.put(
+          cursors.searchCursorId,
+          new CursorRegistration(manager, OptionalLong.of(cursors.metaCursorId)));
+      this.cursorToIndex.put(
+          cursors.metaCursorId,
+          new CursorRegistration(manager, OptionalLong.of(cursors.searchCursorId)));
       return cursors;
     }
   }
@@ -291,17 +303,19 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
   public MongotCursorResultInfo getNextBatch(
       long cursorId, Bytes resultsSizeLimit, BatchCursorOptions queryCursorOptions)
       throws MongotCursorNotFoundException, IOException {
-    IndexCursorManager indexManager = lookupOpenCursor(cursorId, "getNextBatch");
+    var registration = lookupOpenCursor(cursorId, "getNextBatch");
+    var indexManager = registration.manager();
     MongotCursorResultInfo batch;
     try {
       batch = indexManager.getNextBatch(cursorId, resultsSizeLimit, queryCursorOptions);
     } catch (IOException | RuntimeException | Error e) {
-      if ((queryCursorOptions.hasHardByteLimit() && e instanceof SearchResultTooLargeException)
+      boolean computedFailure = e instanceof ComputedFields.EvaluationException;
+      if (computedFailure
+          || (queryCursorOptions.hasHardByteLimit() && e instanceof SearchResultTooLargeException)
           || indexManager.shouldCloseOnBatchFailure(cursorId)) {
-        try {
-          killCursor(cursorId);
-        } catch (RuntimeException | Error cleanupFailure) {
-          e.addSuppressed(cleanupFailure);
+        closeAfterFailure(cursorId, e);
+        if (computedFailure && registration.sibling().isPresent()) {
+          closeAfterFailure(registration.sibling().getAsLong(), e);
         }
       }
       throw e;
@@ -310,13 +324,21 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
     return batch;
   }
 
+  private void closeAfterFailure(long cursorId, Throwable failure) {
+    try {
+      killCursor(cursorId);
+    } catch (RuntimeException | Error cleanupFailure) {
+      failure.addSuppressed(cleanupFailure);
+    }
+  }
+
   // The per-index registry and cursor handle concurrent closure. Holding the process registry
   // lock while waiting for the producer would prevent shutdown from signalling that producer.
-  private IndexCursorManager lookupOpenCursor(long cursorId, String operation)
+  private CursorRegistration lookupOpenCursor(long cursorId, String operation)
       throws MongotCursorNotFoundException {
     try (var ignored = LockGuard.with(this.sharedLock)) {
       ensureOpen(operation);
-      return getIndexManager(cursorId)
+      return Optional.ofNullable(this.cursorToIndex.get(cursorId))
           .orElseThrow(() -> new MongotCursorNotFoundException(cursorId));
     }
   }
@@ -337,7 +359,9 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
   @Override
   public Optional<ExplainQueryState> getExplainQueryState(long cursorId)
       throws MongotCursorNotFoundException {
-    return lookupOpenCursor(cursorId, "getExplainQueryState").getExplainQueryState(cursorId);
+    return lookupOpenCursor(cursorId, "getExplainQueryState")
+        .manager()
+        .getExplainQueryState(cursorId);
   }
 
   /**
@@ -355,9 +379,13 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
 
   @Override
   public void killCursor(long cursorId) {
-    IndexCursorManager manager = getIndexManager(cursorId).orElse(this.nullIndexManager);
-    manager.killCursor(cursorId);
-    this.cursorToIndex.remove(cursorId, manager);
+    var registration = this.cursorToIndex.get(cursorId);
+    if (registration == null) {
+      this.nullIndexManager.killCursor(cursorId);
+    } else {
+      registration.manager().killCursor(cursorId);
+      this.cursorToIndex.remove(cursorId, registration);
+    }
     this.directCursorIds.remove(cursorId);
   }
 
@@ -456,7 +484,7 @@ public class MongotCursorManagerImpl implements MongotCursorManager {
   }
 
   private Optional<IndexCursorManager> getIndexManager(long cursorId) {
-    return Optional.ofNullable(this.cursorToIndex.get(cursorId));
+    return Optional.ofNullable(this.cursorToIndex.get(cursorId)).map(CursorRegistration::manager);
   }
 
   private Optional<IndexCursorManager> getIndexManager(GenerationId id) {

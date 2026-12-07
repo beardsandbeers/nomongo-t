@@ -135,15 +135,18 @@ public class HasAncestorQueryFactoryTest {
                     "foo",
                     FieldDefinitionBuilder.builder()
                         .embeddedDocuments(
-                            EmbeddedDocumentsFieldDefinitionBuilder.builder().dynamic(true).build())
-                        .build())
-                .field(
-                    returnScope,
-                    FieldDefinitionBuilder.builder()
-                        .embeddedDocuments(
                             EmbeddedDocumentsFieldDefinitionBuilder.builder()
                                 .dynamic(true)
-                                .storedSource(StoredSourceDefinition.createIncludeAll())
+                                .field(
+                                    "bar",
+                                    FieldDefinitionBuilder.builder()
+                                        .embeddedDocuments(
+                                            EmbeddedDocumentsFieldDefinitionBuilder.builder()
+                                                .dynamic(true)
+                                                .storedSource(
+                                                    StoredSourceDefinition.createIncludeAll())
+                                                .build())
+                                        .build())
                                 .build())
                         .build())
                 .build())

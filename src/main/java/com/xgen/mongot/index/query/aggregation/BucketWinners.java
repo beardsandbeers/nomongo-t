@@ -1,7 +1,10 @@
 package com.xgen.mongot.index.query.aggregation;
 
+import com.xgen.mongot.index.query.sort.BucketSort;
 import com.xgen.mongot.util.Check;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.FieldDoc;
@@ -47,6 +50,7 @@ final class BucketWinners {
 
   private static final int INITIAL_BUCKETS = 8;
 
+  private final List<Runnable> leafResets = new ArrayList<>();
   private final TopFieldCollectorManager collectorManager;
 
   /** One collector per bucket ordinal; created when a document first lands in that bucket. */
@@ -56,7 +60,14 @@ final class BucketWinners {
     // null after: a bucket's queue is not paginated, so every matching document competes for it.
     // A non-null value would make the collector skip documents up to that sort key, which is what
     // searchAfter wants for a result page and never what a bucket's winner wants.
-    this.collectorManager = new TopFieldCollectorManager(sort, 1, null, NO_EARLY_TERMINATION);
+    var fields = sort.getSort().clone();
+    for (int i = 0; i < fields.length; i++) {
+      if (fields[i] instanceof BucketSort shared) {
+        fields[i] = shared.forBuckets(this.leafResets::add);
+      }
+    }
+    this.collectorManager =
+        new TopFieldCollectorManager(new Sort(fields), 1, null, NO_EARLY_TERMINATION);
     // Charge the long-lived per-bucket collectors, not the per-segment leafCollectors array that
     // forLeaf rebuilds and discards.
     this.subCollectors = new ObjectArray<>(INITIAL_BUCKETS, heapAccountant::add);
@@ -70,6 +81,7 @@ final class BucketWinners {
     // Rebuilt per segment. A leaf collector belongs to the segment it was bound to, and the
     // framework only has one segment in flight, so the previous segment's collectors fall away
     // with this array rather than accumulating across the search.
+    this.leafResets.forEach(Runnable::run);
     ObjectArray<LeafCollector> leafCollectors = new ObjectArray<>(INITIAL_BUCKETS);
     return (leafDoc, bucketOrd) -> leafCollector(leafCollectors, leaf, bucketOrd).collect(leafDoc);
   }

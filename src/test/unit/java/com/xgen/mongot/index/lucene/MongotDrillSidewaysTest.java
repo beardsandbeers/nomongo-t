@@ -15,6 +15,7 @@ import com.xgen.mongot.index.definition.VectorDimensions;
 import com.xgen.mongot.index.lucene.facet.TokenFacetsStateCache;
 import com.xgen.mongot.index.lucene.facet.TokenSsdvFacetState;
 import com.xgen.mongot.index.lucene.field.FieldName;
+import com.xgen.mongot.index.query.ComputedFields;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.collectors.FacetCollector;
 import com.xgen.mongot.index.query.collectors.FacetDefinition;
@@ -143,6 +144,34 @@ public class MongotDrillSidewaysTest {
           query.add("first", new MatchAllDocsQuery());
           query.add("second", new MatchAllDocsQuery());
 
+          var failure = new ComputedFields.EvaluationException("invalid computed child value");
+          var failOnWorker =
+              new org.apache.lucene.search.FilterCollector(new FacetsCollector()) {
+                @Override
+                public org.apache.lucene.search.LeafCollector getLeafCollector(
+                    org.apache.lucene.index.LeafReaderContext leaf) {
+                  throw failure;
+                }
+              };
+          var failing =
+              new org.apache.lucene.search.CollectorManager<
+                  org.apache.lucene.search.Collector, Integer>() {
+                @Override
+                public org.apache.lucene.search.Collector newCollector() {
+                  return failOnWorker;
+                }
+
+                @Override
+                public Integer reduce(
+                    java.util.Collection<org.apache.lucene.search.Collector> ignored) {
+                  return 0;
+                }
+              };
+          org.junit.Assert.assertSame(
+              failure,
+              org.junit.Assert.assertThrows(
+                  ComputedFields.EvaluationException.class,
+                  () -> drillSideways.searchSafe(query, failing)));
           var first =
               executor
                   .submit(

@@ -209,7 +209,8 @@ public class LuceneMetaResultsBuilderTest {
               facetsCollector,
               collectorQuery,
               false,
-              /* embeddedScopedFacetsEnabled= */ false);
+              /* embeddedScopedFacetsEnabled= */ false,
+              Optional.empty());
 
       // Assert count results
       assertThat(metaResults.count().getTotal()).hasValue(6L);
@@ -313,7 +314,8 @@ public class LuceneMetaResultsBuilderTest {
               facetsCollector,
               collectorQuery,
               false,
-              /* embeddedScopedFacetsEnabled= */ false);
+              /* embeddedScopedFacetsEnabled= */ false,
+              Optional.empty());
 
       assertThat(metaResults.count().getTotal()).hasValue(6L);
       assertThat(metaResults.facet()).isPresent();
@@ -405,7 +407,8 @@ public class LuceneMetaResultsBuilderTest {
               facetsCollector,
               collectorQuery,
               false,
-              /* embeddedScopedFacetsEnabled= */ false);
+              /* embeddedScopedFacetsEnabled= */ false,
+              Optional.empty());
 
       assertThat(metaResults.count().getTotal()).hasValue(0L);
       assertThat(metaResults.facet()).isPresent();
@@ -500,7 +503,8 @@ public class LuceneMetaResultsBuilderTest {
               facetsCollector,
               collectorQuery,
               false,
-              /* embeddedScopedFacetsEnabled= */ false);
+              /* embeddedScopedFacetsEnabled= */ false,
+              Optional.empty());
 
       assertThat(metaResults.count().getTotal()).hasValue(6L);
       assertThat(metaResults.facet()).isPresent();
@@ -609,7 +613,8 @@ public class LuceneMetaResultsBuilderTest {
               result.facetsCollector(),
               collectorQuery,
               false,
-              /* embeddedScopedFacetsEnabled= */ false);
+              /* embeddedScopedFacetsEnabled= */ false,
+              Optional.empty());
 
       assertThat(metaResults.facet()).isPresent();
 

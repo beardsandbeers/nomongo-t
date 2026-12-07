@@ -1,15 +1,20 @@
 package com.xgen.mongot.index.lucene.query;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.errorprone.annotations.Var;
+import com.xgen.mongot.index.lucene.query.custom.ComputedDisjunction;
+import com.xgen.mongot.index.lucene.query.custom.WrappedQuery;
 import com.xgen.mongot.index.lucene.query.util.DisableBulkScorerQuery;
 import com.xgen.mongot.index.lucene.query.util.WrappedToChildBlockJoinQuery;
 import com.xgen.mongot.index.lucene.query.util.WrappedToParentBlockJoinQuery;
 import com.xgen.mongot.index.lucene.query.weights.WrappedExplainWeight;
 import java.io.IOException;
 import java.util.Objects;
-import java.util.stream.Collectors;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.queries.function.FunctionScoreQuery;
 import org.apache.lucene.search.BooleanQuery;
+import org.apache.lucene.search.BoostQuery;
+import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.DisjunctionMaxQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
@@ -20,9 +25,16 @@ import org.apache.lucene.search.Weight;
 public class ScoreDetailsWrappedQuery extends Query {
   private final Query luceneQuery;
 
+  private final boolean computed;
+
   @VisibleForTesting
   public ScoreDetailsWrappedQuery(Query luceneQuery) {
+    this(luceneQuery, LuceneSearchQueryFactoryDistributor.hasComputedPredicate(luceneQuery));
+  }
+
+  private ScoreDetailsWrappedQuery(Query luceneQuery, boolean computed) {
     this.luceneQuery = luceneQuery;
+    this.computed = computed;
   }
 
   /**
@@ -36,29 +48,58 @@ public class ScoreDetailsWrappedQuery extends Query {
    */
   public static ScoreDetailsWrappedQuery wrap(Query query) {
     return switch (query) {
-      case BooleanQuery booleanQuery -> {
-        BooleanQuery.Builder booleanQueryBuilder = new BooleanQuery.Builder();
-        for (var clause : booleanQuery.clauses()) {
-          booleanQueryBuilder.add(wrap(clause.query()), clause.occur());
-        }
-        booleanQueryBuilder.setMinimumNumberShouldMatch(booleanQuery.getMinimumNumberShouldMatch());
-        yield new ScoreDetailsWrappedQuery(booleanQueryBuilder.build());
+      case ScoreDetailsWrappedQuery wrapped -> wrapped;
+      case WrappedQuery profiled -> {
+        var child = wrap(profiled.getQuery());
+        yield child.computed
+            ? new ScoreDetailsWrappedQuery(
+                new WrappedQuery(child, profiled.getOperatorPath()), true)
+            : new ScoreDetailsWrappedQuery(profiled, false);
       }
-      case WrappedToParentBlockJoinQuery wrappedToParentBlockJoinQuery ->
-          new ScoreDetailsWrappedQuery(
-              wrappedToParentBlockJoinQuery.withWrappedChildQuery(
-                  wrap(wrappedToParentBlockJoinQuery.getChildQuery())));
-      case WrappedToChildBlockJoinQuery wrappedToChildBlockJoinQuery ->
-          new ScoreDetailsWrappedQuery(
-              wrappedToChildBlockJoinQuery.withWrappedParentQuery(
-                  wrap(wrappedToChildBlockJoinQuery.getParentQuery())));
-      case DisjunctionMaxQuery disjunctionMaxQuery ->
-          new ScoreDetailsWrappedQuery(
-              new DisjunctionMaxQuery(
-                  disjunctionMaxQuery.getDisjuncts().stream()
-                      .map(ScoreDetailsWrappedQuery::wrap)
-                      .collect(Collectors.toUnmodifiableList()),
-                  disjunctionMaxQuery.getTieBreakerMultiplier()));
+      case ComputedDisjunction group ->
+          new ScoreDetailsWrappedQuery(group.mapChildren(ScoreDetailsWrappedQuery::wrap), true);
+      case BooleanQuery bool -> {
+        var builder = new BooleanQuery.Builder();
+        @Var boolean computed = false;
+        for (var clause : bool.clauses()) {
+          var child = wrap(clause.query());
+          computed |= child.computed;
+          builder.add(child, clause.occur());
+        }
+        builder.setMinimumNumberShouldMatch(bool.getMinimumNumberShouldMatch());
+        yield new ScoreDetailsWrappedQuery(builder.build(), computed);
+      }
+      case WrappedToParentBlockJoinQuery join -> {
+        var child = wrap(join.getChildQuery());
+        yield new ScoreDetailsWrappedQuery(join.withWrappedChildQuery(child), child.computed);
+      }
+      case WrappedToChildBlockJoinQuery join -> {
+        var parent = wrap(join.getParentQuery());
+        yield new ScoreDetailsWrappedQuery(join.withWrappedParentQuery(parent), parent.computed);
+      }
+      case DisjunctionMaxQuery disjunction -> {
+        var children =
+            disjunction.getDisjuncts().stream().map(ScoreDetailsWrappedQuery::wrap).toList();
+        yield new ScoreDetailsWrappedQuery(
+            new DisjunctionMaxQuery(children, disjunction.getTieBreakerMultiplier()),
+            children.stream().anyMatch(child -> child.computed));
+      }
+      case BoostQuery boosted -> {
+        var child = wrap(boosted.getQuery());
+        yield new ScoreDetailsWrappedQuery(
+            child.computed ? new BoostQuery(child, boosted.getBoost()) : boosted, child.computed);
+      }
+      case ConstantScoreQuery constant -> {
+        var child = wrap(constant.getQuery());
+        yield new ScoreDetailsWrappedQuery(
+            child.computed ? new ConstantScoreQuery(child) : constant, child.computed);
+      }
+      case FunctionScoreQuery function -> {
+        var child = wrap(function.getWrappedQuery());
+        yield new ScoreDetailsWrappedQuery(
+            child.computed ? new FunctionScoreQuery(child, function.getSource()) : function,
+            child.computed);
+      }
       case DisableBulkScorerQuery disableBulkScorerQuery ->
           // Execution-only wrapper; score details / explain should match the inner query alone.
           wrap(disableBulkScorerQuery.innerQuery());
@@ -69,7 +110,7 @@ public class ScoreDetailsWrappedQuery extends Query {
   @Override
   public Weight createWeight(IndexSearcher searcher, ScoreMode mode, float boost)
       throws IOException {
-    return WrappedExplainWeight.create(this.luceneQuery, searcher, mode, boost);
+    return WrappedExplainWeight.create(this.luceneQuery, searcher, mode, boost, this.computed);
   }
 
   @Override
@@ -81,7 +122,7 @@ public class ScoreDetailsWrappedQuery extends Query {
   public Query rewrite(IndexSearcher reader) throws IOException {
     Query rewrittenQuery = this.luceneQuery.rewrite(reader);
     if (!Objects.equals(this.luceneQuery, rewrittenQuery)) {
-      return new ScoreDetailsWrappedQuery(rewrittenQuery);
+      return wrap(rewrittenQuery);
     }
     return this;
   }

@@ -74,8 +74,14 @@ public class SearchMergingBatchProducer implements BatchProducer {
         try (var indexPartitionResourceManager =
             Explain.maybeEnterIndexPartitionQueryContext(
                 this.batchProducers.get(i).getIndexPartitionId())) {
-          this.batchProducers.get(i).execute(sizeLimit, queryCursorOptions);
-          iters.add(this.batchProducers.get(i).getSearchResultsIter());
+          var producer = this.batchProducers.get(i);
+          producer.execute(sizeLimit, queryCursorOptions);
+          @Var var iter = producer.getSearchResultsIter();
+          if (iter.needsOpeningRefill()) {
+            producer.execute(sizeLimit, queryCursorOptions);
+            iter = producer.getSearchResultsIter();
+          }
+          iters.add(iter);
         } catch (VectorStreamDiscoveryLimitException limit) {
           // Other partitions may already have hits even when this partition offered none.
           discoveryLimit = limit;

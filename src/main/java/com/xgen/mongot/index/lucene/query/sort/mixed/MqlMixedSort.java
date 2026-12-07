@@ -2,11 +2,13 @@ package com.xgen.mongot.index.lucene.query.sort.mixed;
 
 import com.xgen.mongot.index.lucene.field.FieldName.TypeField;
 import com.xgen.mongot.index.lucene.query.sort.comparator.ScopeFilters;
+import com.xgen.mongot.index.query.sort.BucketSort;
 import com.xgen.mongot.index.query.sort.MongotSortField;
 import com.xgen.mongot.index.query.sort.SortOptions;
 import com.xgen.mongot.index.query.sort.UserFieldSortOptions;
 import com.xgen.mongot.util.FieldPath;
 import java.util.Optional;
+import java.util.function.Consumer;
 import org.apache.lucene.index.IndexSorter;
 import org.apache.lucene.search.FieldComparator;
 import org.apache.lucene.search.FieldComparatorSource;
@@ -21,7 +23,7 @@ import org.jetbrains.annotations.Nullable;
  * href="https://www.mongodb.com/docs/v5.3/reference/bson-type-comparison-order/">BSON Sort
  * Order</a>
  */
-public class MqlMixedSort extends SortField {
+public class MqlMixedSort extends SortField implements BucketSort {
   private final SortOptions options;
   private final FieldPath field;
   private final Optional<FieldPath> embeddedRoot;
@@ -52,6 +54,21 @@ public class MqlMixedSort extends SortField {
 
   public static MqlMixedSort exactNumeric(MongotSortField field, Optional<FieldPath> embeddedRoot) {
     return new MqlMixedSort(field, embeddedRoot, Optional.empty(), true);
+  }
+
+  @Override
+  public SortField forBuckets(Consumer<Runnable> onLeafChange) {
+    if (this.scope.isEmpty()) {
+      return this;
+    }
+    var shared = this.scope.get().forBuckets(onLeafChange);
+    return shared == this.scope.get()
+        ? this
+        : new MqlMixedSort(
+            new MongotSortField(this.field, this.options),
+            this.embeddedRoot,
+            Optional.of(shared),
+            this.exactNumbers);
   }
 
   public boolean usesExactNumericOrder() {

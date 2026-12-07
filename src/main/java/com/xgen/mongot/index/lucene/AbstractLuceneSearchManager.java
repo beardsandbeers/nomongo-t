@@ -33,17 +33,13 @@ abstract class AbstractLuceneSearchManager<T> implements LuceneSearchManager<T> 
       LuceneIndexSearcherReference searcherReference, ScoreDoc lastScoreDoc, int batchSize)
       throws IOException {
 
-    TopDocs topDocs =
-        this.luceneSort.isPresent()
-            ? searcherReference
-                .getIndexSearcher()
-                .searchAfter(lastScoreDoc, this.luceneQuery, batchSize, this.luceneSort.get(), true)
-            : searcherReference
-                .getIndexSearcher()
-                .searchAfter(lastScoreDoc, this.luceneQuery, batchSize);
-
-    maybePopulateScores(searcherReference.getIndexSearcher(), topDocs.scoreDocs);
-    return topDocs;
+    return this.luceneSort.isPresent()
+        ? searcherReference
+            .getIndexSearcher()
+            .searchAfter(lastScoreDoc, this.luceneQuery, batchSize, this.luceneSort.get(), true)
+        : searcherReference
+            .getIndexSearcher()
+            .searchAfter(lastScoreDoc, this.luceneQuery, batchSize);
   }
 
   /**

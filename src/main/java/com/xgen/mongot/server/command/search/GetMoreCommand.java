@@ -11,6 +11,7 @@ import com.xgen.mongot.index.IndexUnavailableException;
 import com.xgen.mongot.index.SearchResultTooLargeException;
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.index.lucene.explain.tracing.ExplainQueryState;
+import com.xgen.mongot.index.query.ComputedFields;
 import com.xgen.mongot.index.query.DeadlineExceededException;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.VectorStreamResourceLimitException;
@@ -109,6 +110,9 @@ public class GetMoreCommand implements Command {
       this.regexAnalysisLimitExceeded.increment();
       this.cursorManager.killCursor(this.definition.cursorId());
       return MessageUtils.createErrorBody(new InvalidQueryException(e.getMessage()));
+    } catch (ComputedFields.EvaluationException e) {
+      this.cursorManager.killCursor(this.definition.cursorId());
+      return MessageUtils.createErrorBody(e);
     } catch (RegexInterruptedException e) {
       this.cursorManager.killCursor(this.definition.cursorId());
       return MessageUtils.createErrorBody(e);

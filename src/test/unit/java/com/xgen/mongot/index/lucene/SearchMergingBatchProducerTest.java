@@ -27,6 +27,7 @@ import com.xgen.mongot.index.lucene.query.pushdown.project.ProjectSpec;
 import com.xgen.mongot.index.lucene.searcher.LuceneIndexSearcher;
 import com.xgen.mongot.index.lucene.util.LuceneDocumentIdEncoder;
 import com.xgen.mongot.index.query.InvalidQueryException;
+import com.xgen.mongot.index.query.sort.SequenceToken;
 import com.xgen.mongot.util.Bytes;
 import com.xgen.mongot.util.Check;
 import com.xgen.testing.fakes.FakeStoredFields;
@@ -85,6 +86,34 @@ public class SearchMergingBatchProducerTest {
       Assert.assertEquals(1, second.size());
       Assert.assertEquals(1.0f, getScoreFromOneResult(second.get(0)), 0.0f);
       Assert.assertTrue(merged.isExhausted());
+    }
+  }
+
+  @Test
+  public void execute_sharedRootToken_refillsSkippedRootAndKeepsChild() throws Exception {
+    // The test reader encodes each id as the BSON document {_id: "<doc id>"}.
+    var previous = new BsonDocument("_id", new BsonString("0"));
+    var token = SequenceToken.of(previous, new ScoreDoc(0, 1));
+    for (boolean child : List.of(false, true)) {
+      var manager = new MockSearchManager(2);
+      var resumed =
+          createProducer(
+              manager,
+              new ConstantBatchSizeStrategy(1),
+              SearchResult::new,
+              0,
+              Optional.of(token),
+              child);
+      var empty =
+          createProducer(
+              new MockSearchManager(0), new ConstantBatchSizeStrategy(1), SearchResult::new, 1);
+      try (var merged = new SearchMergingBatchProducer(List.of(resumed, empty))) {
+        var batches = getAllBatches(merged, Bytes.ofMebi(1), BatchCursorOptionsBuilder.empty());
+        var ids =
+            batches.stream().flatMap(List::stream).map(v -> v.asDocument().get("_id")).toList();
+        var last = new BsonDocument("_id", new BsonString("1"));
+        Assert.assertEquals(child ? List.of(previous, last) : List.of(last), ids);
+      }
     }
   }
 
@@ -468,6 +497,18 @@ public class SearchMergingBatchProducerTest {
       ResultFactory resultFactory,
       int indexPartitionId)
       throws IOException, InvalidQueryException {
+    return createProducer(
+        manager, batchSizeStrategy, resultFactory, indexPartitionId, Optional.empty(), false);
+  }
+
+  private static LuceneSearchBatchProducer createProducer(
+      LuceneSearchManager<QueryInfo> manager,
+      BatchSizeStrategy batchSizeStrategy,
+      ResultFactory resultFactory,
+      int indexPartitionId,
+      Optional<SequenceToken> token,
+      boolean child)
+      throws IOException, InvalidQueryException {
     LuceneIndexSearcherReference searcherRef = getSearcherRef();
     QueryInfo queryInfo =
         manager.initialSearch(searcherRef, batchSizeStrategy.adviseNextBatchSize());
@@ -486,8 +527,8 @@ public class SearchMergingBatchProducerTest {
         IndexMetricsUpdaterBuilder.QueryingMetricsUpdaterBuilder.empty(),
         QueryCursorOptions.empty(),
         false,
-        Optional.empty(),
-        false,
+        token,
+        child,
         resultFactory,
         indexPartitionId,
         false);

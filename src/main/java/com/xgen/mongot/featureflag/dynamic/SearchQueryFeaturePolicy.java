@@ -49,6 +49,7 @@ public final class SearchQueryFeaturePolicy {
         dynamicFeatureFlags.evaluateClusterInvariant(DynamicFeatureFlags.ENABLE_10K_BUCKET_LIMIT),
         featureFlags.isEnabled(Feature.SEARCH_AGGREGATION),
         dynamicFeatureFlags.evaluateClusterInvariant(
-            DynamicFeatureFlags.ENABLE_EMBEDDED_SCOPED_SORT));
+            DynamicFeatureFlags.ENABLE_EMBEDDED_SCOPED_SORT),
+        dynamicFeatureFlags.evaluateClusterInvariant(DynamicFeatureFlags.ENABLE_COMPUTED_FIELDS));
   }
 }

@@ -344,7 +344,7 @@ public class LuceneSearchIndexReaderTest {
     // critical section in query().
     ConcurrencyTestUtils.assertCanBeInvokedConcurrently(
         this.queryFactory,
-        factory -> factory.createQuery(any(), any(), any(), any(), any()),
+        factory -> factory.createQuery(any(), any(), any(), any(), any(), any()),
         () -> executeQuery(queryType));
   }
 
@@ -388,7 +388,7 @@ public class LuceneSearchIndexReaderTest {
     // critical section in query().
     ConcurrencyTestUtils.assertCannotBeInvokedConcurrently(
         this.queryFactory,
-        factory -> factory.createQuery(any(), any(), any(), any(), any()),
+        factory -> factory.createQuery(any(), any(), any(), any(), any(), any()),
         () -> executeQuery(queryType),
         this.reader::close);
   }
@@ -579,7 +579,8 @@ public class LuceneSearchIndexReaderTest {
 
     doReturn(mock(SearchProducerAndMetaResults.class))
         .when(readerSpy)
-        .collectorQuery(any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+        .collectorQuery(
+            any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
 
     executeCollectorQueryOnSpy(drillSidewaysInfo, readerSpy);
   }
@@ -710,7 +711,8 @@ public class LuceneSearchIndexReaderTest {
         Optional.empty(),
         Optional.empty(),
         mock(QueryCursorOptions.class),
-        new QueryOptimizationFlags(false));
+        new QueryOptimizationFlags(false),
+        Optional.empty());
   }
 
   private BatchProducer executeQuery(QueryType queryType)

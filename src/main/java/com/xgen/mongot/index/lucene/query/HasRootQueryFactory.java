@@ -7,7 +7,6 @@ import com.xgen.mongot.index.lucene.field.FieldName;
 import com.xgen.mongot.index.lucene.field.FieldValue;
 import com.xgen.mongot.index.lucene.query.context.SearchQueryFactoryContext;
 import com.xgen.mongot.index.lucene.query.util.BooleanComposer;
-import com.xgen.mongot.index.lucene.query.util.WrappedToChildBlockJoinQuery;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.operators.HasRootOperator;
 import com.xgen.mongot.util.FieldPath;
@@ -84,7 +83,7 @@ public class HasRootQueryFactory {
     }
 
     // EmbeddedRoot for HasRoot parent queries will be reset to document root.
-    var hasRootContext = SingleQueryContext.createQueryRoot(singleQueryContext.getIndexReader());
+    var hasRootContext = singleQueryContext.atDocumentRoot();
 
     // Create query from HasRoot operator's child operator to find matching embedded docs under
     // ancestorPath.
@@ -93,7 +92,7 @@ public class HasRootQueryFactory {
     // Query matching parent documents joining from parent to child documents and
     // fetch documents whose embeddedPath is exact the same as embeddedRoot.
     return BooleanComposer.must(
-        new WrappedToChildBlockJoinQuery(hasRootQuery, ROOT_BIT_SET_PRODUCER),
+        ComputedParentJoin.create(hasRootQuery, ROOT_BIT_SET_PRODUCER, singleQueryContext),
         childFilter(singleQueryContext.getEmbeddedRoot()));
   }
 

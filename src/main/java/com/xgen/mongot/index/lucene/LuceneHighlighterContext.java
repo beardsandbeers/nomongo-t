@@ -13,6 +13,7 @@ import com.xgen.mongot.index.query.highlights.Highlight;
 import com.xgen.mongot.index.query.highlights.UnresolvedHighlight;
 import com.xgen.mongot.index.query.operators.Operator;
 import java.util.Optional;
+import java.util.function.Predicate;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.search.Query;
 
@@ -40,6 +41,25 @@ public class LuceneHighlighterContext {
       Optional<ReturnScope> returnScope,
       QueryOptimizationFlags queryOptimizationFlags)
       throws InvalidQueryException {
+    return getHighlighterIfPresent(
+        searcher,
+        highlight,
+        luceneQuery,
+        operator,
+        returnScope,
+        queryOptimizationFlags,
+        path -> true);
+  }
+
+  public Optional<LuceneUnifiedHighlighter> getHighlighterIfPresent(
+      LuceneIndexSearcher searcher,
+      Optional<UnresolvedHighlight> highlight,
+      Query luceneQuery,
+      Operator operator,
+      Optional<ReturnScope> returnScope,
+      QueryOptimizationFlags queryOptimizationFlags,
+      Predicate<com.xgen.mongot.util.FieldPath> visible)
+      throws InvalidQueryException {
     if (highlight.isEmpty() || queryOptimizationFlags.omitSearchDocumentResults()) {
       return Optional.empty();
     }
@@ -49,7 +69,8 @@ public class LuceneHighlighterContext {
             highlight.get(),
             searcher.getIndexReader(),
             operator,
-            returnScope.map(ReturnScope::path));
+            returnScope.map(ReturnScope::path),
+            visible);
 
     if (Explain.isEnabled()) {
       HighlightFeatureExplainer explainer =

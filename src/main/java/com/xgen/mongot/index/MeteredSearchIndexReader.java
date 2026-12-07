@@ -193,6 +193,12 @@ public class MeteredSearchIndexReader implements SearchIndexReader {
     }
 
     @Override
+    public void validateComputedJoinKeys(SearchQuery query, List<FieldPath> paths)
+        throws InvalidQueryException {
+      this.snapshot.validateComputedJoinKeys(query, paths);
+    }
+
+    @Override
     public List<JoinField> joinFields(FieldPath path) throws InvalidQueryException {
       return this.snapshot.joinFields(path);
     }

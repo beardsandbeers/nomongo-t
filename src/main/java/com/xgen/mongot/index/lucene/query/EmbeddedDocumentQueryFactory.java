@@ -71,6 +71,18 @@ class EmbeddedDocumentQueryFactory {
         "embeddedDocument requires path '%s' to be indexed as 'embeddedDocuments'",
         embeddedDocumentOperator.path().toString());
 
+    var parent = singleQueryContext.getEmbeddedRoot();
+    if (parent.isPresent() && !parent.get().equals(embeddedDocumentOperator.path())) {
+      InvalidQueryException.validate(
+          this.context
+              .getFieldDefinitionResolver()
+              .indexDefinition
+              .isEmbeddedDescendant(embeddedDocumentOperator.path(), parent.get()),
+          "Embedded path '%s' is not a structural descendant of '%s'",
+          embeddedDocumentOperator.path(),
+          parent.get());
+    }
+
     // The query to match to individual embedded documents.
     Query innerChildQuery =
         luceneQueryFactory.createQuery(

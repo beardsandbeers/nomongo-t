@@ -18,8 +18,8 @@ import org.apache.lucene.search.join.ToParentBlockJoinQuery;
  * all.
  */
 class SafeBlockJoinWeight extends WrappedExplainWeight {
-  SafeBlockJoinWeight(Weight weight) {
-    super(weight);
+  SafeBlockJoinWeight(Weight weight, boolean confirmTarget) {
+    super(weight, confirmTarget);
   }
 
   @Override

@@ -147,28 +147,31 @@ class Operators {
   }
 
   // TODO(CLOUDP-327217): Remove this method once validation is moved to OperatorValidator.
-  static ImmutableList<FieldPath> getAdjacentChildPaths(Operator operator) {
+  static ImmutableList<FieldPath> getAdjacentChildPaths(Operator operator, BsonParseContext context)
+      throws BsonParseException {
     // Get paths of child operators and paths referenced in scores of child operators.
-    return CollectionUtils.concat(getOperatorPaths(operator), operator.score().getChildPaths());
+    return CollectionUtils.concat(
+        getOperatorPaths(operator, context), operator.score().getChildPaths());
   }
 
   // TODO(CLOUDP-327217): Remove this method once validation is moved to OperatorValidator.
-  private static List<FieldPath> getOperatorPaths(Operator operator) {
+  private static List<FieldPath> getOperatorPaths(Operator operator, BsonParseContext context)
+      throws BsonParseException {
     return switch (operator) {
       case AllDocumentsOperator allDocumentsOperator ->
           throw new UnsupportedOperationException(
               String.format(
                   "Operator: %s not allowed in embeddedDocs", operator.getType().getName()));
-      case MoreLikeThisOperator moreLikeThisOperator ->
-          throw new UnsupportedOperationException(
-              String.format(
-                  "Operator: %s not allowed in embeddedDocs", operator.getType().getName()));
+      case MoreLikeThisOperator ignored ->
+          context.handleSemanticError(
+              "Operator: moreLikeThis not allowed in embeddedDocument operator");
       case AutocompleteOperator autocompleteOperator -> List.of(autocompleteOperator.path());
-      case CompoundOperator compoundOperator ->
-          compoundOperator
-              .getOperators()
-              .flatMap(childOperator -> getAdjacentChildPaths(childOperator).stream())
-              .collect(Collectors.toList());
+      case CompoundOperator compoundOperator -> {
+        var paths = ImmutableList.<FieldPath>builder();
+        var children = compoundOperator.getOperators().iterator();
+        while (children.hasNext()) paths.addAll(getAdjacentChildPaths(children.next(), context));
+        yield paths.build();
+      }
       case EmbeddedDocumentOperator embeddedDocumentOperator ->
           Collections.singletonList(embeddedDocumentOperator.path());
       case EqualsOperator equalsOperator -> List.of(equalsOperator.path());

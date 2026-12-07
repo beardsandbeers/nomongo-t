@@ -94,6 +94,48 @@ public class ChangeStreamsTest {
     }
 
     @Test
+    public void updateDescription_embeddedChild_preservesStoredAndIndexedUpdates()
+        throws Exception {
+      var raw = DYNAMIC_DEFINITION.toBson();
+      raw.put(
+          "mappings",
+          BsonDocument.parse(
+              """
+              {dynamic:false,fields:{windows:{type:'embeddedDocuments',
+                fields:{capacity:{type:'number'}},storedSource:{include:['reserved']}}}}
+              """));
+      var definition = SearchIndexDefinition.fromBson(raw);
+      var stored = new UpdateDescription(List.of("windows.0.reserved"), null);
+      var indexed =
+          new UpdateDescription(
+              List.of(),
+              BsonDocument.parse("{'windows.0.capacity':24}"),
+              List.of(),
+              BsonDocument.parse("{'windows.0.capacity':['windows',0,'capacity']}"));
+      var unrelated =
+          new UpdateDescription(
+              List.of("windows.0.note"),
+              null,
+              List.of(),
+              BsonDocument.parse("{'windows.0.note':['windows',0,'note']}"));
+
+      assertAppliesToDefinition(stored, definition);
+      assertAppliesToDefinition(
+          new UpdateDescription(List.of("windows.reserved"), null), definition);
+      assertDoesNotApplyToDefinition(
+          new UpdateDescription(List.of("windows.note"), null), definition);
+      assertAppliesToDefinition(
+          new UpdateDescription(
+              List.of("windows.0.reserved"),
+              null,
+              List.of(),
+              BsonDocument.parse("{'windows.0.reserved':['windows',0,'reserved']}")),
+          definition);
+      assertAppliesToDefinition(indexed, definition);
+      assertDoesNotApplyToDefinition(unrelated, definition);
+    }
+
+    @Test
     public void updateDescription_numericComponentInLiteralKey_appliesToIndex() throws Exception {
       var raw = DYNAMIC_DEFINITION.toBson();
       raw.put("mappings", BsonDocument.parse("{dynamic:false,fields:{'a.0.b':{type:'string'}}}"));

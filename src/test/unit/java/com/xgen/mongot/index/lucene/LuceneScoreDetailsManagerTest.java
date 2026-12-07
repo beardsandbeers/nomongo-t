@@ -31,6 +31,7 @@ public class LuceneScoreDetailsManagerTest {
     doReturn(queryName).when(query).toString();
 
     IndexSearcher indexSearcher = mock(IndexSearcher.class);
+    when(indexSearcher.rewrite(any(Query.class))).thenAnswer(call -> call.getArgument(0));
     doReturn(null).when(indexSearcher).explain(any(Query.class), anyInt());
 
     int score = 1;
@@ -56,6 +57,7 @@ public class LuceneScoreDetailsManagerTest {
     doReturn(queryName).when(query).toString();
 
     IndexSearcher indexSearcher = mock(IndexSearcher.class);
+    when(indexSearcher.rewrite(any(Query.class))).thenAnswer(call -> call.getArgument(0));
     doThrow(NullPointerException.class).when(indexSearcher).explain(any(Query.class), anyInt());
 
     int score = 1;
@@ -81,6 +83,7 @@ public class LuceneScoreDetailsManagerTest {
     doReturn(queryName).when(query).toString();
 
     IndexSearcher indexSearcher = mock(IndexSearcher.class);
+    when(indexSearcher.rewrite(any(Query.class))).thenAnswer(call -> call.getArgument(0));
     doThrow(UnsupportedOperationException.class)
         .when(indexSearcher)
         .explain(any(Query.class), anyInt());
@@ -107,6 +110,7 @@ public class LuceneScoreDetailsManagerTest {
     doReturn(queryName).when(query).toString();
 
     IndexSearcher indexSearcher = mock(IndexSearcher.class);
+    when(indexSearcher.rewrite(any(Query.class))).thenAnswer(call -> call.getArgument(0));
     String successfulDescription = "successful explain";
     when(indexSearcher.explain(any(Query.class), anyInt()))
         .thenReturn(Explanation.match(10f, successfulDescription))

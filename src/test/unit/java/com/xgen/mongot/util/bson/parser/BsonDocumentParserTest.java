@@ -1,10 +1,13 @@
 package com.xgen.mongot.util.bson.parser;
 
 import com.xgen.mongot.util.DeploymentEnvironment;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import org.bson.BsonDocument;
 import org.bson.BsonNull;
 import org.bson.BsonString;
+import org.bson.RawBsonDocument;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -15,6 +18,27 @@ public class BsonDocumentParserTest {
     var doc = new BsonDocument();
     var parser = BsonDocumentParser.fromRoot(doc).build();
     parser.close();
+  }
+
+  @Test
+  public void close_rawDocument_reportsUnknownFieldsInOrder() {
+    var decoded = BsonDocument.parse("{known:true, extra:{deep:[1,2]}, more:3}");
+    var raw = RawBsonDocument.parse(decoded.toJson());
+    var errors = new ArrayList<String>();
+    for (var doc : List.of(decoded, raw)) {
+      var parser = BsonDocumentParser.fromRoot(doc).build();
+      errors.add(
+          Assert.assertThrows(
+                  BsonParseException.class,
+                  () -> {
+                    try (parser) {
+                      parser.getField(Field.builder("known").booleanField().required()).unwrap();
+                    }
+                  })
+              .getMessage());
+    }
+    Assert.assertEquals(errors.getFirst(), errors.getLast());
+    Assert.assertTrue(errors.getFirst().contains("extra"));
   }
 
   @Test

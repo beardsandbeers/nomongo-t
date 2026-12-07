@@ -53,6 +53,9 @@ public enum DynamicFeatureFlags {
    * MAX descending) over only the matching children of that operator.
    */
   ENABLE_EMBEDDED_SCOPED_SORT("mongot.featureFlag.enableEmbeddedScopedSort", false),
+  ENABLE_COMPUTED_FIELDS("mongot.featureFlag.enableComputedFields", false),
+  COMPUTED_FIELD_PRUNING("mongot.featureFlag.computedFieldPruning", false),
+  COMPUTED_FIELD_MEMOIZATION("mongot.featureFlag.computedFieldMemoization", false),
   ENABLE_TOTAL_FACET_BUCKETS("mongot.featureFlag.enableTotalFacetBuckets", false),
   /**
    * When enabled, a search aggregation query is rejected at plan time if the requested bucket space

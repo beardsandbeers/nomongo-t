@@ -7,6 +7,7 @@ java_test_suite(
         "ApproximateVectorSearchQueryTest.java",
         "AutoEmbedQueryVectorReconcilerTest.java",
         "CollectorQueryTest.java",
+        "ComputedFieldsTest.java",
         "ExactVectorSearchQueryTest.java",
         "InvalidQueryExceptionTest.java",
         "MaterializedVectorSearchQueryTest.java",

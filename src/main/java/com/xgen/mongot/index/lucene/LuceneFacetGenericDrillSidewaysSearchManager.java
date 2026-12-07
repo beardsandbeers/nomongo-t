@@ -1,6 +1,7 @@
 package com.xgen.mongot.index.lucene;
 
 import com.xgen.mongot.index.lucene.searcher.LuceneIndexSearcher;
+import com.xgen.mongot.index.query.ComputedFields;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.sort.SequenceToken;
 import com.xgen.mongot.util.CheckedExceptionUtils;
@@ -130,6 +131,9 @@ class LuceneFacetGenericDrillSidewaysSearchManager
           Thread.currentThread().interrupt();
           throw new CompletionException(e);
         } catch (ExecutionException e) {
+          if (e.getCause() instanceof ComputedFields.EvaluationException failure) {
+            throw failure;
+          }
           CheckedExceptionUtils.propagateUnwrappedIfTypeElseRuntime(
               e, InvalidQueryException.class, IOException.class);
         }

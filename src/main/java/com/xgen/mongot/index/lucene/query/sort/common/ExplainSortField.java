@@ -1,8 +1,10 @@
 package com.xgen.mongot.index.lucene.query.sort.common;
 
 import com.xgen.mongot.index.lucene.explain.explainers.SortFeatureExplainer;
+import com.xgen.mongot.index.query.sort.BucketSort;
 import java.io.IOException;
 import java.util.Objects;
+import java.util.function.Consumer;
 import org.apache.lucene.index.IndexSorter;
 import org.apache.lucene.search.FieldComparator;
 import org.apache.lucene.search.FieldComparatorSource;
@@ -10,7 +12,7 @@ import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Pruning;
 import org.apache.lucene.search.SortField;
 
-public class ExplainSortField extends SortField {
+public class ExplainSortField extends SortField implements BucketSort {
   private final SortField sortField;
   private final SortFeatureExplainer explainer;
 
@@ -18,6 +20,17 @@ public class ExplainSortField extends SortField {
     super(sortField.getField(), sortField.getType(), sortField.getReverse());
     this.sortField = sortField;
     this.explainer = explainer;
+  }
+
+  @Override
+  public SortField forBuckets(Consumer<Runnable> onLeafChange) {
+    if (this.sortField instanceof BucketSort bucketSort) {
+      var privateField = bucketSort.forBuckets(onLeafChange);
+      if (privateField != this.sortField) {
+        return new ExplainSortField(privateField, this.explainer);
+      }
+    }
+    return this;
   }
 
   @Override

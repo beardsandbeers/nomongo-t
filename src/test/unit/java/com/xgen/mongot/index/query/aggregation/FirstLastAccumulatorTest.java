@@ -2,26 +2,44 @@ package com.xgen.mongot.index.query.aggregation;
 
 import static org.junit.Assert.assertEquals;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.ImmutableSetMultimap;
 import com.xgen.mongot.index.definition.SearchIndexCapabilities;
+import com.xgen.mongot.index.definition.StoredSourceDefinition;
+import com.xgen.mongot.index.lucene.explain.explainers.SortFeatureExplainer;
 import com.xgen.mongot.index.lucene.field.FieldName.TypeField;
+import com.xgen.mongot.index.lucene.query.ComputedBinding;
 import com.xgen.mongot.index.lucene.query.sort.LuceneSortFactory;
+import com.xgen.mongot.index.lucene.query.sort.common.ExplainSortField;
 import com.xgen.mongot.index.lucene.util.LuceneDoubleConversionUtils;
+import com.xgen.mongot.index.query.ComputedFields;
 import com.xgen.mongot.index.query.aggregation.AggregationRegistry.GroupingArgs.TermsArgs;
 import com.xgen.mongot.index.query.sort.MongotSortField;
 import com.xgen.mongot.index.query.sort.UserFieldSortOptions;
 import com.xgen.mongot.util.FieldPath;
+import com.xgen.testing.mongot.index.definition.SearchIndexDefinitionBuilder;
+import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.SortedNumericDocValuesField;
 import org.apache.lucene.document.SortedSetDocValuesField;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.FilterDirectoryReader;
+import org.apache.lucene.index.FilterLeafReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.NoMergePolicy;
+import org.apache.lucene.index.StoredFieldVisitor;
+import org.apache.lucene.index.StoredFields;
 import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Sort;
@@ -210,6 +228,97 @@ public class FirstLastAccumulatorTest extends AggregationTestSupport {
     TopLevelAggregationResult top =
         (TopLevelAggregationResult) collectAll(spec, context).buildTopLevelResult();
     return (TermsAggregationResult) top.childResults().get(0);
+  }
+
+  @Test
+  public void collect_computedKeyAcrossBuckets_opensOneReaderPerWorkerAndSegment()
+      throws Exception {
+    buildIndex(List.of(new TestDoc("a", "x", 1), new TestDoc("b", "y", 2)), 1);
+    var reads = new AtomicInteger();
+    var opens = new AtomicInteger();
+    this.reader =
+        new FilterDirectoryReader(
+            (DirectoryReader) this.reader,
+            new FilterDirectoryReader.SubReaderWrapper() {
+              @Override
+              public LeafReader wrap(LeafReader leaf) {
+                return new FilterLeafReader(leaf) {
+                  @Override
+                  public StoredFields storedFields() throws IOException {
+                    opens.incrementAndGet();
+                    var owner = Thread.currentThread();
+                    var stored = super.storedFields();
+                    return new StoredFields() {
+                      @Override
+                      public void document(int doc, StoredFieldVisitor visitor) throws IOException {
+                        assertEquals(owner, Thread.currentThread());
+                        reads.incrementAndGet();
+                        stored.document(doc, visitor);
+                      }
+                    };
+                  }
+
+                  @Override
+                  public CacheHelper getCoreCacheHelper() {
+                    return null;
+                  }
+
+                  @Override
+                  public CacheHelper getReaderCacheHelper() {
+                    return null;
+                  }
+                };
+              }
+            }) {
+          @Override
+          protected DirectoryReader doWrapDirectoryReader(DirectoryReader ignored) {
+            throw new UnsupportedOperationException();
+          }
+
+          @Override
+          public CacheHelper getReaderCacheHelper() {
+            return null;
+          }
+        };
+    var index =
+        SearchIndexDefinitionBuilder.from(SearchIndexDefinitionBuilder.VALID_INDEX)
+            .storedSource(StoredSourceDefinition.createIncludeAll())
+            .build();
+    var binding =
+        new ComputedBinding(
+            ComputedFields.parse(BsonDocument.parse("{key:{$subtract:[10,'$price']}}")),
+            index,
+            false,
+            false);
+    var field = binding.sort(FieldPath.parse("key"), UserFieldSortOptions.DEFAULT_ASC);
+    var spec =
+        new com.xgen.mongot.index.query.sort.Sort(
+            ImmutableList.of(
+                new MongotSortField(FieldPath.parse("key"), UserFieldSortOptions.DEFAULT_ASC)));
+    var explain = new SortFeatureExplainer(spec, ImmutableSetMultimap.of());
+    for (var sort : List.of(new Sort(field), new Sort(new ExplainSortField(field, explain)))) {
+      reads.set(0);
+      opens.set(0);
+      Callable<Void> collect =
+          () -> {
+            var worker = new BucketWinners(sort, AggregationHeapAccountant.disabled());
+            for (var leaf : this.reader.leaves()) {
+              var winners = worker.forLeaf(leaf);
+              for (int bucket = 0; bucket < 128; bucket++) {
+                winners.collect(0, bucket);
+              }
+            }
+            for (int bucket = 0; bucket < 128; bucket++) {
+              assertEquals(1, worker.winner(bucket).orElseThrow().doc);
+            }
+            return null;
+          };
+      try (var workers = Executors.newFixedThreadPool(2)) {
+        for (var result : workers.invokeAll(List.of(collect, collect))) result.get();
+      }
+      assertEquals(4, opens.get());
+      assertEquals(4, reads.get());
+    }
   }
 
   @Test
@@ -1108,7 +1217,7 @@ public class FirstLastAccumulatorTest extends AggregationTestSupport {
   }
 
   private interface DocumentWriter {
-    void write(java.util.function.Consumer<Document> writer);
+    void write(Consumer<Document> writer);
   }
 
   private void writeDocuments(DocumentWriter... segments) throws Exception {

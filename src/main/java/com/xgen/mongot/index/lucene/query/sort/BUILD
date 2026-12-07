@@ -3,6 +3,7 @@ load("//bazel/java:package.bzl", "java_library")
 java_library(
     name = "sort",
     srcs = [
+        "ComputedSort.java",
         "EmbeddedScopedDateSort.java",
         "EmbeddedScopedDoubleSort.java",
         "EmbeddedScopedLongSort.java",

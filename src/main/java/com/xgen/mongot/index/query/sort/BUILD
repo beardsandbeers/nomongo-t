@@ -3,6 +3,7 @@ load("//bazel/java:package.bzl", "java_library")
 java_library(
     name = "sort",
     srcs = [
+        "BucketSort.java",
         "EmbeddedSortScope.java",
         "MetaSortField.java",
         "MetaSortOptions.java",

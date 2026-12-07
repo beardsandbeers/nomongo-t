@@ -45,6 +45,9 @@ public interface SearchIndexReader extends IndexReader {
     /** Prevents cursor-owned join membership from escaping into the shared query cache. */
     void disableQueryCache();
 
+    void validateComputedJoinKeys(SearchQuery query, List<FieldPath> paths)
+        throws InvalidQueryException;
+
     List<JoinField> joinFields(FieldPath path) throws InvalidQueryException;
 
     default JoinField joinField(FieldPath path) throws InvalidQueryException {

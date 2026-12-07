@@ -51,9 +51,17 @@ public class LuceneSortFactory {
 
   public void validateSortSpec(SortSpec sortSpec, Optional<FieldPath> embeddedRoot)
       throws InvalidQueryException {
+    validateSortSpec(sortSpec, embeddedRoot, java.util.Set.of());
+  }
+
+  public void validateSortSpec(
+      SortSpec sortSpec, Optional<FieldPath> embeddedRoot, java.util.Set<FieldPath> overrides)
+      throws InvalidQueryException {
     for (var sortField : sortSpec.getSortFields()) {
       switch (sortSpec) {
-        case Sort sort -> this.validate(sortField, embeddedRoot);
+        case Sort sort -> {
+          if (!overrides.contains(sortField.field())) this.validate(sortField, embeddedRoot);
+        }
         case SortBetaV1 sortBetaV1 -> this.validateBeta(sortField);
       }
     }
@@ -247,7 +255,8 @@ public class LuceneSortFactory {
 
   public static boolean usesExactNumericOrder(SortField field) {
     var underlying = field instanceof ExplainSortField explain ? explain.getSortField() : field;
-    return underlying instanceof MqlMixedSort mixed && mixed.usesExactNumericOrder();
+    return underlying instanceof ComputedSort
+        || underlying instanceof MqlMixedSort mixed && mixed.usesExactNumericOrder();
   }
 
   public static List<Integer> exactNumericPositions(SortField[] fields) {

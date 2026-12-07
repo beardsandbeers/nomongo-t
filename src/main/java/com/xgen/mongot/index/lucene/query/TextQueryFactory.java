@@ -112,10 +112,7 @@ class TextQueryFactory {
 
     return BooleanComposer.StreamUtils.from(
             StringPathQuery.resolveAndProduct(
-                singleQueryContext.getIndexReader(),
-                singleQueryContext.getEmbeddedRoot(),
-                operator.paths(),
-                operator.query()))
+                singleQueryContext, operator.paths(), operator.query()))
         .mapChecked(
             pq ->
                 pq.acrossFields(

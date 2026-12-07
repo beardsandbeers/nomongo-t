@@ -45,6 +45,16 @@ public class RangeOperatorTest {
         doesNotAffectString(),
         dateBounds(),
         longBounds(),
+        TestSpec.valid(
+            "mixed adjacent native bounds",
+            OperatorBuilder.range()
+                .path("point")
+                .numericBounds(
+                    Optional.of(new DoublePoint(0x1.0p53)),
+                    Optional.of(new LongPoint((1L << 53) + 1)),
+                    true,
+                    false)
+                .build()),
         doubleBounds(),
         objectIdBounds(),
         uuidBounds(),

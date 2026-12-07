@@ -22,9 +22,13 @@ import com.xgen.mongot.index.analyzer.definition.StockAnalyzerNames;
 import com.xgen.mongot.index.analyzer.wrapper.LuceneAnalyzer;
 import com.xgen.mongot.index.definition.DocumentFieldDefinition;
 import com.xgen.mongot.index.definition.FieldDefinition;
+import com.xgen.mongot.index.definition.IndexDefinition;
 import com.xgen.mongot.index.definition.NumericFieldOptions.Representation;
 import com.xgen.mongot.index.definition.SearchIndexDefinition;
+import com.xgen.mongot.index.definition.SortableNumberBetaV1FieldDefinition;
 import com.xgen.mongot.index.definition.SynonymMappingDefinition;
+import com.xgen.mongot.index.ingestion.BsonDocumentProcessor;
+import com.xgen.mongot.index.lucene.document.DefaultIndexingPolicy;
 import com.xgen.mongot.index.lucene.field.FieldName;
 import com.xgen.mongot.index.lucene.query.context.SearchQueryFactoryContext;
 import com.xgen.mongot.index.lucene.query.custom.WrappedQuery;
@@ -36,8 +40,13 @@ import com.xgen.mongot.index.lucene.query.util.SafeTermAutomatonQueryWrapper;
 import com.xgen.mongot.index.lucene.query.util.WrappedToParentBlockJoinQuery;
 import com.xgen.mongot.index.lucene.searcher.FieldToSortableTypesMapping;
 import com.xgen.mongot.index.lucene.synonym.LuceneSynonymRegistry;
+import com.xgen.mongot.index.lucene.util.LuceneDocumentIdEncoder;
+import com.xgen.mongot.index.query.ComputedFields;
 import com.xgen.mongot.index.query.InvalidQueryException;
+import com.xgen.mongot.index.query.OperatorQuery;
 import com.xgen.mongot.index.query.ReturnScope;
+import com.xgen.mongot.index.query.SearchQuery;
+import com.xgen.mongot.index.query.SearchQueryParseOptions;
 import com.xgen.mongot.index.query.operators.CompoundOperator;
 import com.xgen.mongot.index.query.operators.InOperator;
 import com.xgen.mongot.index.query.operators.Operator;
@@ -45,8 +54,10 @@ import com.xgen.mongot.index.query.operators.QueryStringOperator;
 import com.xgen.mongot.index.query.operators.SearchOperator;
 import com.xgen.mongot.index.query.operators.TermOperator;
 import com.xgen.mongot.index.query.operators.TextOperator;
+import com.xgen.mongot.index.query.operators.value.NonNullValue;
 import com.xgen.mongot.index.query.sort.EmbeddedSortScope;
 import com.xgen.mongot.index.query.sort.NullEmptySortPosition;
+import com.xgen.mongot.index.query.sort.SortBetaV1;
 import com.xgen.mongot.index.query.sort.SortOrder;
 import com.xgen.mongot.index.query.sort.SortSelector;
 import com.xgen.mongot.index.query.sort.SortSpec;
@@ -54,6 +65,7 @@ import com.xgen.mongot.index.query.sort.UserFieldSortOptions;
 import com.xgen.mongot.index.synonym.SynonymMapping;
 import com.xgen.mongot.index.synonym.SynonymRegistry;
 import com.xgen.mongot.index.version.IndexFormatVersion;
+import com.xgen.mongot.util.BsonUtils;
 import com.xgen.mongot.util.FieldPath;
 import com.xgen.testing.TestUtils;
 import com.xgen.testing.mongot.index.analyzer.AnalyzerRegistryBuilder;
@@ -76,15 +88,20 @@ import com.xgen.testing.mongot.index.query.sort.SortSpecBuilder;
 import com.xgen.testing.mongot.index.synonym.SynonymDocumentBuilder;
 import com.xgen.testing.mongot.mock.index.SearchIndex;
 import java.io.IOException;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.Random;
 import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.commons.lang3.RandomStringUtils;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.TokenStream;
+import org.apache.lucene.analysis.core.KeywordAnalyzer;
 import org.apache.lucene.analysis.tokenattributes.CharTermAttribute;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
@@ -96,6 +113,7 @@ import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.LogDocMergePolicy;
 import org.apache.lucene.index.MultiReader;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.sandbox.search.TokenStreamToTermAutomatonQuery;
@@ -105,6 +123,7 @@ import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.BulkScorer;
 import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.DisjunctionMaxQuery;
+import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.FuzzyQuery;
 import org.apache.lucene.search.IndexOrDocValuesQuery;
 import org.apache.lucene.search.IndexSearcher;
@@ -127,8 +146,11 @@ import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.MMapDirectory;
 import org.apache.lucene.util.BytesRef;
+import org.bson.BsonBoolean;
 import org.bson.BsonDocument;
 import org.bson.BsonString;
+import org.bson.BsonValue;
+import org.bson.RawBsonDocument;
 import org.bson.types.ObjectId;
 import org.junit.AfterClass;
 import org.junit.Assert;
@@ -217,6 +239,842 @@ public class LuceneSearchQueryFactoryDistributorTest {
 
   private SearchIndexDefinition getIndexDefinition(List<SynonymMappingDefinition> synonyms) {
     return baseIndexDefinitionBuilder().synonyms(synonyms).build();
+  }
+
+  @Test
+  public void createQuery_emptyIndex_validatesStructuralAncestry() throws Exception {
+    String line = "{type:'embeddedDocuments',dynamic:true}";
+    String lot = "{type:'embeddedDocuments',dynamic:true}";
+    String nested = "{type:'embeddedDocuments',fields:{lines:" + line + "}}";
+    for (String mapping :
+        List.of(
+            "{lots:" + lot + ",'lots.lines':" + line + "}",
+            "{lots:[" + lot + ",{type:'document',fields:{lines:" + line + "}}]}",
+            "{lots:[" + nested + ",{type:'document',dynamic:true}]}")) {
+      var document = SearchIndexDefinitionBuilder.VALID_INDEX.toBson();
+      document.put("mappings", BsonDocument.parse("{fields:" + mapping + "}"));
+      var factory =
+          LuceneSearchQueryFactoryDistributor.create(
+              SearchIndexDefinition.fromBson(document),
+              IndexFormatVersion.CURRENT,
+              AnalyzerRegistryBuilder.empty(),
+              SynonymRegistryBuilder.empty(),
+              queryMetrics(),
+              false,
+              FeatureFlags.withQueryFeaturesEnabled());
+      var down =
+          OperatorBuilder.hasAncestor()
+              .ancestorPath("lots")
+              .operator(OperatorBuilder.exists().path("lots.units").build())
+              .build();
+      var up =
+          OperatorBuilder.embeddedDocument()
+              .path("lots.lines")
+              .operator(OperatorBuilder.exists().path("lots.lines.serial").build())
+              .build();
+      try (var reader = new MultiReader()) {
+        var root = SingleQueryContext.createQueryRoot(reader);
+        var lines = root.withEmbeddedRoot(FieldPath.parse("lots.lines"));
+        var lots = root.withEmbeddedRoot(FieldPath.parse("lots"));
+        if (mapping.contains(nested)) {
+          assertThat(factory.createQuery(down, lines)).isNotNull();
+          assertThat(factory.createQuery(up, lots)).isNotNull();
+        } else {
+          Assert.assertThrows(InvalidQueryException.class, () -> factory.createQuery(down, lines));
+          Assert.assertThrows(InvalidQueryException.class, () -> factory.createQuery(up, lots));
+        }
+      }
+    }
+  }
+
+  @Test
+  public void createQuery_mergedBlocks_preservesBothJoinDirections() throws Exception {
+    String line = "{type:'embeddedDocuments',storedSource:true,fields:{serial:{type:'number'}}}";
+    var flags = FeatureFlags.withQueryFeaturesEnabled();
+    for (boolean nested : List.of(false, true)) {
+      String fields =
+          nested
+              ? "{lots:{type:'embeddedDocuments',storedSource:true,fields:{units:{type:'number'},lines:"
+                  + line
+                  + "}}}"
+              : "{lots:{type:'embeddedDocuments',storedSource:true,fields:{units:{type:'number'}}},'lots.lines':"
+                  + line
+                  + "}";
+      var definition = SearchIndexDefinitionBuilder.VALID_INDEX.toBson();
+      definition.put("mappings", BsonDocument.parse("{fields:" + fields + "}"));
+      var index = SearchIndexDefinition.fromBson(definition);
+      var factory =
+          LuceneSearchQueryFactoryDistributor.create(
+              index,
+              IndexFormatVersion.CURRENT,
+              AnalyzerRegistryBuilder.empty(),
+              SynonymRegistryBuilder.empty(),
+              queryMetrics(),
+              false,
+              flags);
+      try (var analyzer = new KeywordAnalyzer();
+          var dir = new ByteBuffersDirectory();
+          var writer =
+              new IndexWriter(
+                  dir, new IndexWriterConfig(analyzer).setMergePolicy(new LogDocMergePolicy()))) {
+        var policy =
+            DefaultIndexingPolicy.create(
+                analyzer,
+                index.createFieldDefinitionResolver(IndexFormatVersion.CURRENT),
+                new IndexMetricsUpdater.IndexingMetricsUpdater(
+                    SearchIndex.mockMetricsFactory(), IndexDefinition.Type.SEARCH),
+                flags);
+        var documents =
+            nested
+                ? List.of(
+                    "{_id:1,lots:[{units:1,lines:[{serial:10}]}]}",
+                    "{_id:2,lots:[{units:8,lines:[{serial:20}]}]}")
+                : List.of("{_id:1,'lots.lines':[{serial:10}]}", "{_id:2,lots:[{units:8}]}");
+        for (String json : documents) {
+          var source = BsonDocument.parse(json);
+          var builder =
+              policy.createBuilder(LuceneDocumentIdEncoder.encodeDocumentId(source.get("_id")));
+          BsonDocumentProcessor.process(BsonUtils.documentToRaw(source), builder);
+          writer.addDocuments(builder.buildBlock());
+          writer.commit();
+        }
+        for (int segments : List.of(2, 1)) {
+          if (segments == 1) {
+            writer.forceMerge(1);
+          }
+          try (var reader = DirectoryReader.open(writer)) {
+            assertThat(reader.leaves()).hasSize(segments);
+            var searcher = new IndexSearcher(reader);
+            for (boolean computed : List.of(false, true)) {
+              String parentKey = computed ? "lots.rank" : "lots.units";
+              String childKey = computed ? "lots.lines.rank" : "lots.lines.serial";
+              var down =
+                  BsonDocument.parse(
+                      "{returnScope:{path:'lots.lines'},hasAncestor:{ancestorPath:'lots',operator:{equals:{path:'"
+                          + parentKey
+                          + "',value:8}}}}");
+              var up =
+                  BsonDocument.parse(
+                      "{returnScope:{path:'lots'},embeddedDocument:{path:'lots.lines',operator:{equals:{path:'"
+                          + childKey
+                          + "',value:10}}}}");
+              if (computed) {
+                down.put("computedFields", BsonDocument.parse("{'lots.rank':'$lots.units'}"));
+                up.put(
+                    "computedFields",
+                    BsonDocument.parse("{'lots.lines.rank':'$lots.lines.serial'}"));
+              }
+              assertJoinedSource(nested, index, searcher, factory, down, "serial", 20);
+              assertJoinedSource(nested, index, searcher, factory, up, "units", 1);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  public void createQuery_thresholdConfirmsOnlySelectedBlocksAcrossMerge() throws Exception {
+    var definition = SearchIndexDefinitionBuilder.VALID_INDEX.toBson();
+    definition.put("storedSource", BsonBoolean.TRUE);
+    definition.put(
+        "mappings",
+        BsonDocument.parse(
+            "{fields:{open:{type:'boolean'},qty:{type:'number'},mark:{type:'number'},lots:{type:'embeddedDocuments',"
+                + "storedSource:true,fields:{qty:{type:'number'},mark:{type:'number'},"
+                + "rows:{type:'embeddedDocuments',storedSource:true,fields:{qty:{type:'number'}}}}}}}"));
+    var index = SearchIndexDefinition.fromBson(definition);
+    var flags = FeatureFlags.withQueryFeaturesEnabled();
+    var factory =
+        LuceneSearchQueryFactoryDistributor.create(
+            index,
+            IndexFormatVersion.CURRENT,
+            AnalyzerRegistryBuilder.empty(),
+            SynonymRegistryBuilder.empty(),
+            queryMetrics(),
+            false,
+            flags);
+    try (var analyzer = new KeywordAnalyzer();
+        var dir = new ByteBuffersDirectory();
+        var writer =
+            new IndexWriter(
+                dir, new IndexWriterConfig(analyzer).setMergePolicy(new LogDocMergePolicy()))) {
+      var policy =
+          DefaultIndexingPolicy.create(
+              analyzer,
+              index.createFieldDefinitionResolver(IndexFormatVersion.CURRENT),
+              new IndexMetricsUpdater.IndexingMetricsUpdater(
+                  SearchIndex.mockMetricsFactory(), IndexDefinition.Type.SEARCH),
+              flags);
+      for (String json :
+          List.of(
+              "{_id:1,open:true,qty:40,mark:1,lots:[{qty:40,mark:1,rows:[{qty:40}]}]}",
+              "{_id:2,open:false,qty:0,mark:0,lots:[{qty:0,mark:0,rows:[{qty:0}]}]}",
+              "{_id:4,open:true,qty:0,mark:0,lots:[{qty:0,mark:0,rows:[{qty:0}]}]}",
+              "{_id:3,open:true,qty:5,mark:8,lots:[{qty:5,mark:8,rows:[{qty:5}]}]}")) {
+        var source = BsonDocument.parse(json);
+        var block =
+            policy.createBuilder(LuceneDocumentIdEncoder.encodeDocumentId(source.get("_id")));
+        BsonDocumentProcessor.process(BsonUtils.documentToRaw(source), block);
+        writer.addDocuments(block.buildBlock());
+        if (source.getInt32("_id").getValue() != 4) writer.commit();
+      }
+      writer.deleteDocuments(
+          LuceneDocumentIdEncoder.documentIdTerm(
+              LuceneDocumentIdEncoder.encodeDocumentId(new org.bson.BsonInt32(4))));
+      writer.commit();
+      for (int segments : List.of(3, 1)) {
+        if (segments == 1) writer.forceMerge(1);
+        try (var reader = DirectoryReader.open(writer)) {
+          assertThat(reader.leaves()).hasSize(segments);
+          var searcher = new IndexSearcher(reader);
+          for (boolean prune : List.of(false, true)) {
+            for (boolean memo : List.of(false, true)) {
+              String gate = "{equals:{path:'open',value:true}}";
+              String root = threshold("");
+              String child = threshold("lots.");
+              var prohibited =
+                  computedQuery(
+                      "{compound:{filter:[" + gate + "],mustNot:[" + root + "]}}",
+                      index,
+                      reader,
+                      factory,
+                      prune,
+                      memo);
+              assertThat(searcher.count(prohibited)).isEqualTo(1);
+              assertThat(searcher.search(prohibited, 3).scoreDocs).hasLength(1);
+              var optional =
+                  computedQuery(
+                      "{compound:{filter:[" + gate + "],should:[" + root + "]}}",
+                      index,
+                      reader,
+                      factory,
+                      prune,
+                      memo);
+              assertThat(searcher.count(optional)).isEqualTo(2);
+              var ranked = searcher.search(optional, 3).scoreDocs;
+              assertThat(ranked).hasLength(2);
+              assertThat(ranked[0].score).isEqualTo(3f);
+              assertThat(ranked[1].score).isEqualTo(0f);
+              assertScopedThresholdSort(
+                  gate, child, "lots.qty", 5d, index, searcher, factory, prune, memo);
+              assertScopedThresholdSort(
+                  gate, child, "lots.a", 8d, index, searcher, factory, prune, memo);
+              for (String body :
+                  List.of(
+                      "{compound:{filter:[" + gate + "],must:[" + root + "]}}",
+                      "{compound:{filter:["
+                          + gate
+                          + "],must:[{embeddedDocument:{path:'lots',operator:"
+                          + child
+                          + "}}]}}",
+                      "{returnScope:{path:'lots'},compound:{filter:[{hasRoot:{operator:"
+                          + gate
+                          + "}}],must:[{hasRoot:{operator:"
+                          + root
+                          + "}}]}}",
+                      "{returnScope:{path:'lots.rows'},compound:{filter:[{hasRoot:{operator:"
+                          + gate
+                          + "}}],must:[{hasAncestor:{ancestorPath:'lots',operator:"
+                          + child
+                          + "}}]}}")) {
+                assertThresholdHit(body, index, searcher, factory, prune, memo);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private static void assertThresholdHit(
+      String body,
+      SearchIndexDefinition index,
+      IndexSearcher searcher,
+      LuceneSearchQueryFactoryDistributor factory,
+      boolean prune,
+      boolean memo)
+      throws Exception {
+    var reader = searcher.getIndexReader();
+    var query = computedQuery(body, index, reader, factory, prune, memo);
+    assertThat(searcher.count(query)).isEqualTo(1);
+    var hits = searcher.search(query, 3).scoreDocs;
+    assertThat(hits).hasLength(1);
+    var control = BsonDocument.parse(body.replaceAll("([.'])(a|b|c)'", "$1mark'"));
+    control.put("returnStoredSource", BsonBoolean.TRUE);
+    var physical =
+        (OperatorQuery)
+            SearchQuery.fromBson(
+                control, DEFAULT_OPTIONS, new SearchQueryParseOptions(false, false, true, false));
+    var equivalent =
+        factory.createQuery(
+            physical.operator(), reader, physical.returnScope(), DEFAULT_OPTIONS, Optional.empty());
+    var oracle = searcher.search(equivalent, 3).scoreDocs;
+    assertThat(oracle).hasLength(1);
+    assertThat(hits[0].doc).isEqualTo(oracle[0].doc);
+    assertThat(hits[0].score).isEqualTo(oracle[0].score);
+    var stored = searcher.storedFields().document(hits[0].doc);
+    assertThat(LuceneDocumentIdEncoder.documentIdFromLuceneDocument(stored).asInt32().getValue())
+        .isEqualTo(3);
+    var bytes = stored.getBinaryValue(FieldName.StaticField.STORED_SOURCE.getLuceneFieldName());
+    assertThat(
+            new RawBsonDocument(bytes.bytes, bytes.offset, bytes.length).getInt32("qty").getValue())
+        .isEqualTo(5);
+    assertThat(
+            searcher
+                .explain(ScoreDetailsWrappedQuery.wrap(query), hits[0].doc)
+                .getValue()
+                .floatValue())
+        .isEqualTo(hits[0].score);
+    var invalid =
+        computedQuery(
+            body.replace("value:true", "value:false"), index, reader, factory, prune, memo);
+    Assert.assertThrows(ComputedFields.EvaluationException.class, () -> searcher.count(invalid));
+  }
+
+  private static void assertScopedThresholdSort(
+      String gate,
+      String child,
+      String key,
+      double expectedKey,
+      SearchIndexDefinition index,
+      IndexSearcher searcher,
+      LuceneSearchQueryFactoryDistributor factory,
+      boolean prune,
+      boolean memo)
+      throws Exception {
+    var reader = searcher.getIndexReader();
+
+    var stage = thresholdStage(gate);
+    stage.put(
+        "sort",
+        BsonDocument.parse(
+            "{'" + key + "':{order:1,embeddedDocument:{path:'lots',operator:" + child + "}}}"));
+    var parsed =
+        (OperatorQuery)
+            SearchQuery.fromBson(
+                stage, DEFAULT_OPTIONS, new SearchQueryParseOptions(false, false, true, true));
+    var binding = new ComputedBinding(parsed.computedFields().orElseThrow(), index, prune, memo);
+    var sort =
+        factory
+            .createSort(
+                parsed.sortSpec(),
+                Optional.empty(),
+                FieldToSortableTypesMapping.create(reader),
+                parsed.returnScope(),
+                DEFAULT_OPTIONS,
+                Optional.empty(),
+                false,
+                reader,
+                true,
+                Optional.of(binding))
+            .orElseThrow();
+    var parents =
+        factory.createQuery(
+            parsed.operator(),
+            reader,
+            parsed.returnScope(),
+            DEFAULT_OPTIONS,
+            Optional.empty(),
+            Optional.of(binding));
+    var sorted = searcher.search(parents, 3, sort, true).scoreDocs;
+    assertThat(sorted).hasLength(2);
+    var first = (FieldDoc) sorted[0];
+    var last = (FieldDoc) sorted[1];
+    assertThat(first.fields[0]).isEqualTo(BsonUtils.MIN_KEY);
+    assertThat(((BsonValue) last.fields[0]).asNumber().doubleValue()).isEqualTo(expectedKey);
+    assertThat(last.score).isEqualTo(searcher.explain(parents, last.doc).getValue().floatValue());
+  }
+
+  private static String threshold(String prefix) {
+    return "{compound:{minimumShouldMatch:2,should:[{range:{path:'"
+        + prefix
+        + "a',gt:2}},{range:{path:'"
+        + prefix
+        + "b',gt:3}},{range:{path:'"
+        + prefix
+        + "c',gt:4}}]}}";
+  }
+
+  private static Query computedQuery(
+      String json,
+      SearchIndexDefinition index,
+      IndexReader reader,
+      LuceneSearchQueryFactoryDistributor factory,
+      boolean prune,
+      boolean memo)
+      throws Exception {
+    return translateComputed(thresholdStage(json), index, reader, factory, prune, memo);
+  }
+
+  private static BsonDocument thresholdStage(String json) {
+    var body = BsonDocument.parse(json);
+    var declarations = new BsonDocument();
+    for (String prefix : List.of("", "lots.")) {
+      for (String name : List.of("a", "b", "c")) {
+        declarations.put(prefix + name, BsonDocument.parse("{$divide:[40,'$" + prefix + "qty']}"));
+      }
+    }
+    body.put("computedFields", declarations);
+    body.put("returnStoredSource", BsonBoolean.TRUE);
+    return body;
+  }
+
+  private static Query translateComputed(
+      BsonDocument body,
+      SearchIndexDefinition index,
+      IndexReader reader,
+      LuceneSearchQueryFactoryDistributor factory,
+      boolean prune,
+      boolean memo)
+      throws Exception {
+    var parsed =
+        (OperatorQuery)
+            SearchQuery.fromBson(
+                body, DEFAULT_OPTIONS, new SearchQueryParseOptions(false, false, true, true));
+    return factory.createQuery(
+        parsed.operator(),
+        reader,
+        parsed.returnScope(),
+        DEFAULT_OPTIONS,
+        Optional.empty(),
+        Optional.of(
+            new ComputedBinding(parsed.computedFields().orElseThrow(), index, prune, memo)));
+  }
+
+  @Test
+  public void count_prohibitedExpression_onlyConfirmsAdmittedDocuments() throws Exception {
+    var definition = SearchIndexDefinitionBuilder.VALID_INDEX.toBson();
+    definition.put("storedSource", BsonBoolean.TRUE);
+    definition.put("mappings", BsonDocument.parse("{fields:{open:{type:'boolean'}}}"));
+    var index = SearchIndexDefinition.fromBson(definition);
+    var flags = FeatureFlags.withQueryFeaturesEnabled();
+    var factory =
+        LuceneSearchQueryFactoryDistributor.create(
+            index,
+            IndexFormatVersion.CURRENT,
+            AnalyzerRegistryBuilder.empty(),
+            SynonymRegistryBuilder.empty(),
+            queryMetrics(),
+            false,
+            flags);
+    try (var analyzer = new KeywordAnalyzer();
+        var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig(analyzer))) {
+      var policy =
+          DefaultIndexingPolicy.create(
+              analyzer,
+              index.createFieldDefinitionResolver(IndexFormatVersion.CURRENT),
+              new IndexMetricsUpdater.IndexingMetricsUpdater(
+                  SearchIndex.mockMetricsFactory(), IndexDefinition.Type.SEARCH),
+              flags);
+      for (String json : List.of("{_id:1,open:false,qty:0}", "{_id:2,open:true,qty:5}")) {
+        var source = BsonDocument.parse(json);
+        var block =
+            policy.createBuilder(LuceneDocumentIdEncoder.encodeDocumentId(source.get("_id")));
+        BsonDocumentProcessor.process(BsonUtils.documentToRaw(source), block);
+        writer.addDocuments(block.buildBlock());
+      }
+      try (var reader = DirectoryReader.open(writer)) {
+        var searcher = new IndexSearcher(reader);
+        String json =
+            "{computedFields:{ratio:{$divide:[1,'$qty']}},compound:{filter:[{equals:{path:'open',value:true}}],mustNot:[{range:{path:'ratio',gt:1}}]}}";
+        var query =
+            translateComputed(BsonDocument.parse(json), index, reader, factory, false, false);
+        assertThat(searcher.count(query)).isEqualTo(1);
+        assertThat(searcher.search(query, 2).scoreDocs[0].doc).isEqualTo(1);
+        var reached =
+            translateComputed(
+                BsonDocument.parse(json.replace("value:true", "value:false")),
+                index,
+                reader,
+                factory,
+                false,
+                false);
+        Assert.assertThrows(
+            ComputedFields.EvaluationException.class, () -> searcher.count(reached));
+        // The id dictionary selects just the second document. Applying it as an
+        // approximation would hide the first document's already-reached division error.
+        var composed =
+            BsonDocument.parse(
+                "{computedFields:{fault:{$divide:[1,'$qty']},"
+                    + "idKey:{$add:['$_id',0,0,0,0,0,0]}},compound:{filter:[{range:{path:'fault',gt:0}},"
+                    + "{range:{path:'idKey',gt:1}}]}}");
+        for (boolean prune : List.of(false, true)) {
+          var intersected = translateComputed(composed, index, reader, factory, prune, false);
+          assertThat(
+                  Assert.assertThrows(
+                      ComputedFields.EvaluationException.class, () -> searcher.count(intersected)))
+              .hasMessageThat()
+              .contains("fault");
+        }
+      }
+    }
+  }
+
+  @Test
+  public void count_falseComputedSibling_preservesReachedError() throws Exception {
+    var definition = SearchIndexDefinitionBuilder.VALID_INDEX.toBson();
+    definition.put("storedSource", BsonBoolean.TRUE);
+    var index = SearchIndexDefinition.fromBson(definition);
+    var factory =
+        LuceneSearchQueryFactoryDistributor.create(
+            index,
+            IndexFormatVersion.CURRENT,
+            AnalyzerRegistryBuilder.empty(),
+            SynonymRegistryBuilder.empty(),
+            queryMetrics(),
+            false,
+            FeatureFlags.getDefault());
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      writer.addDocument(new Document());
+      try (var reader = DirectoryReader.open(writer)) {
+        var searcher = new IndexSearcher(reader);
+        for (String first : List.of("0", "'$absent'")) {
+          for (boolean prune : List.of(false, true)) {
+            var body =
+                BsonDocument.parse(
+                    "{computedFields:{fault:{$divide:[1,0]},limit:{$add:["
+                        + first
+                        + ",0,0,0,0,0]}},compound:{filter:[{range:{path:'fault',gt:0}},"
+                        + "{range:{path:'limit',gt:0}}]}}");
+            var query = translateComputed(body, index, reader, factory, prune, false);
+            var failure =
+                Assert.assertThrows(
+                    ComputedFields.EvaluationException.class, () -> searcher.count(query));
+            assertThat(failure).hasMessageThat().contains("fault");
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  public void createSort_legacyScopedPhysicalKey_preservesValidation() throws Exception {
+    var factory = scopedSortTestFactory(Representation.INT64);
+    var scope =
+        new EmbeddedSortScope(
+            FieldPath.parse("variants"), BsonDocument.parse("{exists:{path:'variants.inStock'}}"));
+    var sort = scopedSortSpec(scope);
+    var beta = new SortBetaV1(sort.getSortFields());
+    var omit = QueryOptimizationFlagsBuilder.builder().omitSearchDocumentResults(true).build();
+    try (var reader = new MultiReader()) {
+      assertThat(
+              factory.createSort(
+                  Optional.of(sort),
+                  Optional.empty(),
+                  scopedMapping(),
+                  Optional.empty(),
+                  DEFAULT_OPTIONS,
+                  Optional.empty(),
+                  false,
+                  reader,
+                  true))
+          .isPresent();
+      assertThat(
+              factory.createSort(
+                  Optional.of(beta),
+                  Optional.empty(),
+                  scopedMapping(),
+                  Optional.empty(),
+                  omit,
+                  Optional.empty(),
+                  false,
+                  reader,
+                  true))
+          .isEmpty();
+      Assert.assertThrows(
+          InvalidQueryException.class,
+          () ->
+              factory.createSort(
+                  Optional.of(beta),
+                  Optional.empty(),
+                  scopedMapping(),
+                  Optional.empty(),
+                  DEFAULT_OPTIONS,
+                  Optional.empty(),
+                  false,
+                  reader,
+                  true));
+      Assert.assertThrows(
+          InvalidQueryException.class,
+          () ->
+              factory.createSort(
+                  Optional.of(beta),
+                  Optional.empty(),
+                  scopedMapping(),
+                  Optional.empty(),
+                  omit,
+                  Optional.empty(),
+                  true,
+                  reader,
+                  true));
+    }
+  }
+
+  private static void assertJoinedSource(
+      boolean nested,
+      SearchIndexDefinition index,
+      IndexSearcher searcher,
+      LuceneSearchQueryFactoryDistributor factory,
+      BsonDocument body,
+      String sourceField,
+      int expectedValue)
+      throws Exception {
+    body.put("returnStoredSource", BsonBoolean.TRUE);
+    var parsed =
+        (OperatorQuery)
+            SearchQuery.fromBson(
+                body, DEFAULT_OPTIONS, new SearchQueryParseOptions(false, false, true, true));
+    var binding =
+        parsed.computedFields().isPresent()
+            ? Optional.of(
+                new ComputedBinding(parsed.computedFields().orElseThrow(), index, false, false))
+            : Optional.<ComputedBinding>empty();
+    Callable<Query> translate =
+        () ->
+            factory.createQuery(
+                parsed.operator(),
+                searcher.getIndexReader(),
+                parsed.returnScope(),
+                DEFAULT_OPTIONS,
+                Optional.empty(),
+                binding);
+    if (!nested) {
+      var failure = Assert.assertThrows(InvalidQueryException.class, translate::call);
+      assertThat(failure).hasMessageThat().contains("structural descendant");
+      return;
+    }
+    var hits = searcher.search(translate.call(), 10).scoreDocs;
+    assertThat(hits).hasLength(1);
+    var bytes =
+        searcher
+            .storedFields()
+            .document(hits[0].doc)
+            .getBinaryValue(FieldName.StaticField.STORED_SOURCE.getLuceneFieldName());
+    var source = new RawBsonDocument(bytes.bytes, bytes.offset, bytes.length);
+    assertThat(source.getInt32(sourceField).getValue()).isEqualTo(expectedValue);
+  }
+
+  @Test
+  public void bind_dottedContainerAlias_reservesNameInBothScopes() throws Exception {
+    for (boolean child : List.of(false, true)) {
+      var aliases =
+          BsonDocument.parse(
+              "{catalog:{type:'document',fields:{entry:{type:'document',dynamic:true}}},'catalog.entry':{type:'number'}}");
+      var mappings =
+          new BsonDocument(
+              "fields",
+              child
+                  ? new BsonDocument(
+                      "lots",
+                      BsonDocument.parse("{type:'embeddedDocuments'}").append("fields", aliases))
+                  : aliases);
+      var definition = SearchIndexDefinitionBuilder.VALID_INDEX.toBson();
+      definition.put("mappings", mappings);
+      var index = SearchIndexDefinition.fromBson(definition);
+      String key = child ? "lots.catalog.entry" : "catalog.entry";
+      Assert.assertThrows(
+          InvalidQueryException.class,
+          () ->
+              new ComputedBinding(
+                  ComputedFields.parse(new BsonDocument(key, new org.bson.BsonInt32(1))),
+                  index,
+                  false,
+                  false));
+      var fields =
+          new ComputedBinding(
+              ComputedFields.parse(new BsonDocument(key + ".rank", new org.bson.BsonInt32(1))),
+              index,
+              false,
+              false);
+      assertThat(
+              fields.contains(
+                  FieldPath.parse(key + ".rank"),
+                  child ? Optional.of(FieldPath.parse("lots")) : Optional.empty()))
+          .isTrue();
+    }
+  }
+
+  @Test
+  public void moreLikeThisUsesPublicDottedNamesForShadowing() throws Exception {
+    var index = SearchIndexDefinitionBuilder.VALID_INDEX;
+    var fields =
+        new ComputedBinding(
+            ComputedFields.parse(BsonDocument.parse("{labels:3}")), index, false, false);
+    var factory =
+        LuceneSearchQueryFactoryDistributor.create(
+            index,
+            IndexFormatVersion.CURRENT,
+            AnalyzerRegistryBuilder.empty(),
+            SynonymRegistryBuilder.empty(),
+            queryMetrics(),
+            false,
+            FeatureFlags.getDefault());
+    var term = MoreLikeThisTestUtil.termQuery("labels.note", "pickup").getTerm();
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      for (int i = 0; i < 2; i++) {
+        writer.addDocument(List.of(new StringField(term.field(), term.text(), Field.Store.NO)));
+      }
+      try (var reader = DirectoryReader.open(writer)) {
+        var searcher = new IndexSearcher(reader);
+        var context = SingleQueryContext.createQueryRoot(reader);
+        for (String example : List.of("{labels:{note:'pickup'}}", "{'labels.note':'pickup'}")) {
+          var like = OperatorBuilder.moreLikeThis().like(BsonDocument.parse(example)).build();
+          assertThat(searcher.count(factory.createQuery(like, context))).isEqualTo(2);
+          assertThat(
+                  searcher.count(
+                      factory.createQuery(like, context.withComputed(Optional.of(fields)))))
+              .isEqualTo(0);
+        }
+      }
+    }
+  }
+
+  @Test
+  public void betaSortRejectsVirtualKeysBeforeOmittingOrCollectingHits() throws Exception {
+    var index =
+        SearchIndexDefinitionBuilder.from(SearchIndexDefinitionBuilder.VALID_INDEX)
+            .mappings(
+                DocumentFieldDefinitionBuilder.builder()
+                    .dynamic(false)
+                    .field(
+                        "physicalKey",
+                        FieldDefinitionBuilder.builder()
+                            .sortableNumberBetaV1(new SortableNumberBetaV1FieldDefinition())
+                            .build())
+                    .build())
+            .build();
+    var fields =
+        new ComputedBinding(
+            ComputedFields.parse(BsonDocument.parse("{rankKey:3}")), index, false, false);
+    var factory =
+        LuceneSearchQueryFactoryDistributor.create(
+            index,
+            IndexFormatVersion.CURRENT,
+            AnalyzerRegistryBuilder.empty(),
+            SynonymRegistryBuilder.empty(),
+            queryMetrics(),
+            false,
+            FeatureFlags.getDefault());
+    var beta =
+        SortSpecBuilder.builder()
+            .sortField(
+                SortFieldBuilder.builder()
+                    .path("rankKey")
+                    .sortOption(UserFieldSortOptions.DEFAULT_ASC)
+                    .build())
+            .buildSortBetaV1();
+    var physical =
+        SortSpecBuilder.builder()
+            .sortField(
+                SortFieldBuilder.builder()
+                    .path("physicalKey")
+                    .sortOption(UserFieldSortOptions.DEFAULT_ASC)
+                    .build())
+            .buildSortBetaV1();
+    try (var reader = new MultiReader()) {
+      var mapping =
+          new FieldToSortableTypesMapping(
+              ImmutableSetMultimap.of(
+                  FieldPath.parse("physicalKey"), FieldName.TypeField.SORTABLE_NUMBER_BETA_V1),
+              ImmutableMap.of());
+      var original =
+          factory.createSort(
+              Optional.of(physical),
+              Optional.empty(),
+              mapping,
+              Optional.empty(),
+              DEFAULT_OPTIONS,
+              Optional.empty(),
+              false,
+              reader,
+              false);
+      assertThat(
+              factory.createSort(
+                  Optional.of(physical),
+                  Optional.empty(),
+                  mapping,
+                  Optional.empty(),
+                  DEFAULT_OPTIONS,
+                  Optional.empty(),
+                  false,
+                  reader,
+                  false,
+                  Optional.of(fields)))
+          .isEqualTo(original);
+      for (boolean omit : List.of(false, true)) {
+        var failure =
+            Assert.assertThrows(
+                InvalidQueryException.class,
+                () ->
+                    factory.createSort(
+                        Optional.of(beta),
+                        Optional.empty(),
+                        FieldToSortableTypesMapping.create(reader),
+                        Optional.empty(),
+                        QueryOptimizationFlagsBuilder.builder()
+                            .omitSearchDocumentResults(omit)
+                            .build(),
+                        Optional.empty(),
+                        false,
+                        reader,
+                        false,
+                        Optional.of(fields)));
+        assertThat(failure).hasMessageThat().contains("sortBetaV1");
+      }
+    }
+  }
+
+  @Test
+  public void computedInBuildsMembershipOnceAcrossPathsAndHonorsClauseLimit() throws Exception {
+    var index = SearchIndexDefinitionBuilder.VALID_INDEX;
+    var fields =
+        new ComputedBinding(
+            ComputedFields.parse(BsonDocument.parse("{a:1,b:2,c:3}")), index, false, false);
+    var factory =
+        LuceneSearchQueryFactoryDistributor.create(
+            index,
+            IndexFormatVersion.CURRENT,
+            AnalyzerRegistryBuilder.empty(),
+            SynonymRegistryBuilder.empty(),
+            queryMetrics(),
+            false,
+            FeatureFlags.getDefault());
+    var in =
+        OperatorBuilder.in().paths(List.of("a", "b", "c")).longs(List.of(19L, 7L, 31L)).build();
+    var reads = new AtomicInteger();
+    var values =
+        new AbstractList<NonNullValue>() {
+          @Override
+          public NonNullValue get(int i) {
+            // The first value also identifies the type of each path.
+            if (i > 0) reads.incrementAndGet();
+            return in.values().get(i);
+          }
+
+          @Override
+          public int size() {
+            return in.values().size();
+          }
+        };
+    try (var reader = DirectoryReader.open(directory)) {
+      var context = SingleQueryContext.createQueryRoot(reader).withComputed(Optional.of(fields));
+      factory.createQuery(
+          new InOperator(in.score(), in.paths(), values, Optional.empty()), context);
+      assertThat(reads.get()).isEqualTo(values.size() - 1);
+      var tooMany =
+          Collections.nCopies(IndexSearcher.getMaxClauseCount() + 1, FieldPath.parse("a"));
+      var error =
+          Assert.assertThrows(
+              InvalidQueryException.class,
+              () ->
+                  factory.createQuery(
+                      new InOperator(in.score(), tooMany, values, Optional.empty()), context));
+      assertThat(error).hasMessageThat().contains("too many sub-queries");
+    }
   }
 
   @Test

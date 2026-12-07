@@ -8,7 +8,6 @@ import org.apache.lucene.search.LeafFieldComparator;
 import org.apache.lucene.search.Pruning;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.SortedNumericSelector;
-import org.apache.lucene.util.BitSet;
 
 /**
  * An {@link MqlLongComparator} whose per-doc value is reduced over only the matching children of an
@@ -58,10 +57,8 @@ public class EmbeddedScopedLongComparator extends MqlLongComparator {
       // reduce again across the parent's matching children.
       NumericDocValues perChildValues = super.getNumericDocValues(context, field);
       ScopeFilters scope = EmbeddedScopedLongComparator.this.scope;
-      BitSet parents = scope.parents().getBitSet(context);
-      BitSet children = scope.children().getBitSet(context);
-      return new BlockJoinReducedNumericDocValues(
-          perChildValues, parents, children, EmbeddedScopedLongComparator.this.reduceMax);
+      return scope.reduceNumeric(
+          field, perChildValues, context, EmbeddedScopedLongComparator.this.reduceMax);
     }
   }
 }

@@ -19,6 +19,7 @@ import com.xgen.mongot.index.lucene.explain.query.QueryChildren;
 import com.xgen.mongot.index.lucene.explain.query.QueryExecutionContextNode;
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.index.lucene.field.FieldName;
+import com.xgen.mongot.index.lucene.query.custom.ComputedDisjunction;
 import com.xgen.mongot.index.lucene.query.custom.ExactVectorSearchQuery;
 import com.xgen.mongot.index.lucene.query.custom.NullnessAwareIndexSortRangeQuery;
 import com.xgen.mongot.index.lucene.query.custom.NumericJoinQuery;
@@ -55,6 +56,9 @@ public class LuceneQuerySpecificationCreator {
           R extends Optional<? extends QueryChildren<? extends QueryExecutionContextNode>>>
       Optional<LuceneQuerySpecification> tryCreate(
           T query, R children, Explain.Verbosity verbosity) {
+    if (query instanceof ComputedDisjunction threshold) {
+      return tryCreate(threshold.logicalQuery(), children, verbosity);
+    }
     LuceneQuerySpecification.Type type = typeFor(query);
     return switch (type) {
       case BOOLEAN_QUERY ->
@@ -181,6 +185,9 @@ public class LuceneQuerySpecificationCreator {
   }
 
   private static LuceneQuerySpecification.Type typeFor(Query query) {
+    if (query instanceof WrappedToChildBlockJoinQuery) {
+      return LuceneQuerySpecification.Type.WRAPPED_TO_CHILD_BLOCK_JOIN_QUERY;
+    }
     String simpleClassName = query.getClass().getSimpleName();
     String fullClassName = query.getClass().getName();
     return LuceneQuerySpecification.Type.classFor(simpleClassName, fullClassName);

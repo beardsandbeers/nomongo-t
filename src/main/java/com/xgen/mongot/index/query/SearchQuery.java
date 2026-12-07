@@ -2,10 +2,13 @@ package com.xgen.mongot.index.query;
 
 import com.google.errorprone.annotations.Var;
 import com.xgen.mongot.index.query.collectors.AggregationCollector;
+import com.xgen.mongot.index.query.collectors.AggregationFacetDefinition;
 import com.xgen.mongot.index.query.collectors.AggregationValidator;
 import com.xgen.mongot.index.query.collectors.Collector;
+import com.xgen.mongot.index.query.collectors.FacetCollector;
 import com.xgen.mongot.index.query.counts.Count;
 import com.xgen.mongot.index.query.highlights.UnresolvedHighlight;
+import com.xgen.mongot.index.query.operators.EmbeddedDocumentScope;
 import com.xgen.mongot.index.query.operators.Operator;
 import com.xgen.mongot.index.query.operators.OperatorEmbeddedRootValidator;
 import com.xgen.mongot.index.query.sort.SequenceToken;
@@ -26,6 +29,8 @@ import org.bson.BsonDocument;
 public sealed interface SearchQuery extends Query permits CollectorQuery, OperatorQuery {
 
   class Fields {
+    static final Field.Optional<BsonDocument> COMPUTED_FIELDS =
+        Field.builder("computedFields").documentField().optional().noDefault();
     public static final Field.WithDefault<Count> COUNT =
         Field.builder("count")
             .classField(Count::fromBson)
@@ -96,8 +101,21 @@ public sealed interface SearchQuery extends Query permits CollectorQuery, Operat
       DocumentParser parser,
       QueryOptimizationFlags queryOptimizationFlags,
       SearchQueryParseOptions parseOptions,
-      boolean useAggregation)
+      boolean useAggregation,
+      Optional<String> missingIndex)
       throws BsonParseException {
+    var rawFields = parser.getField(Fields.COMPUTED_FIELDS).unwrap();
+    if (rawFields.isPresent() && !parseOptions.computedFieldsEnabled()) {
+      parser
+          .getContext()
+          .child(Fields.COMPUTED_FIELDS.getName())
+          .handleSemanticError("is not currently supported on this cluster");
+    }
+    Optional<ComputedFields> computed =
+        rawFields.isPresent()
+            ? Optional.of(ComputedFields.parse(rawFields.get()))
+            : Optional.empty();
+    boolean hasComputedFields = computed.isPresent() && !computed.get().names().isEmpty();
     var operator = Operator.atMostOneFromBson(parser);
     var collector = Collector.atMostOneFromBson(parser, parseOptions.allow10k(), useAggregation);
     if (operator.isPresent() && collector.isPresent()) {
@@ -129,6 +147,15 @@ public sealed interface SearchQuery extends Query permits CollectorQuery, Operat
           if (returnScope.unwrap().isPresent()) {
             scopeContext.handleSemanticError("cannot be used with returnScope");
           }
+          if (hasComputedFields) {
+            try (var nested =
+                BsonDocumentParser.withContext(
+                        scopeContext, options.embeddedScope().orElseThrow().toBson())
+                    .build()) {
+              new OperatorEmbeddedRootValidator(scopeContext, true)
+                  .validate(EmbeddedDocumentScope.fromBson(nested));
+            }
+          }
         }
       }
     }
@@ -155,12 +182,12 @@ public sealed interface SearchQuery extends Query permits CollectorQuery, Operat
       validateVectorSearchOperator(operator.get(), parser);
 
       OperatorEmbeddedRootValidator validator =
-          new OperatorEmbeddedRootValidator(parser.getContext());
+          new OperatorEmbeddedRootValidator(parser.getContext(), hasComputedFields);
       validator.validate(operator.get(), returnScope.unwrap().map(ReturnScope::path));
 
       return new OperatorQuery(
           operator.get(),
-          parser.getField(Query.Fields.INDEX).unwrap(),
+          missingIndex.orElse(parser.getField(Query.Fields.INDEX).unwrap()),
           parser.getField(Fields.COUNT).unwrap(),
           parser.getField(Fields.HIGHLIGHT).unwrap(),
           pagination,
@@ -169,14 +196,31 @@ public sealed interface SearchQuery extends Query permits CollectorQuery, Operat
           parser.getField(Fields.CONCURRENT).unwrap(),
           sortSpec,
           parser.getField(Fields.TRACKING).unwrap(),
-          returnScope.unwrap());
+          returnScope.unwrap(),
+          computed);
     }
 
     if (collector.isPresent()) {
+      var operatorValidator =
+          new OperatorEmbeddedRootValidator(parser.getContext(), hasComputedFields);
+      if (hasComputedFields) {
+        switch (collector.get()) {
+          case FacetCollector facet -> {
+            for (var definition : facet.facetDefinitions().values()) {
+              if (definition.embeddedDocument().isPresent()) {
+                operatorValidator.validate(definition.embeddedDocument().get());
+              }
+            }
+          }
+          case AggregationCollector aggregation -> {
+            for (var facet : aggregation.facets().values()) {
+              validateComputedScopes(operatorValidator, facet);
+            }
+          }
+        }
+      }
       if (collector.get().getOperator().isPresent()) {
-        OperatorEmbeddedRootValidator validator =
-            new OperatorEmbeddedRootValidator(parser.getContext());
-        validator.validate(
+        operatorValidator.validate(
             collector.get().getOperator().get(), returnScope.unwrap().map(ReturnScope::path));
       }
       // The global sort on an aggregation collector is borrowed solely to order first/last
@@ -191,7 +235,7 @@ public sealed interface SearchQuery extends Query permits CollectorQuery, Operat
       }
       return new CollectorQuery(
           resolvedCollector,
-          parser.getField(Query.Fields.INDEX).unwrap(),
+          missingIndex.orElse(parser.getField(Query.Fields.INDEX).unwrap()),
           parser.getField(Fields.COUNT).unwrap(),
           parser.getField(Fields.HIGHLIGHT).unwrap(),
           pagination,
@@ -200,13 +244,25 @@ public sealed interface SearchQuery extends Query permits CollectorQuery, Operat
           parser.getField(Fields.CONCURRENT).unwrap(),
           sortSpec,
           parser.getField(Fields.TRACKING).unwrap(),
-          returnScope.unwrap());
+          returnScope.unwrap(),
+          computed);
     }
     String errorDescription =
         String.format(
             "Query should contain either an operator [%s] " + "or a collector [%s]",
             Operator.ALL_OPERATORS, Collector.ALL_COLLECTORS);
     return parser.getContext().handleSemanticError(errorDescription);
+  }
+
+  private static void validateComputedScopes(
+      OperatorEmbeddedRootValidator validator, AggregationFacetDefinition facet)
+      throws BsonParseException {
+    if (facet.group().embeddedDocument().isPresent()) {
+      validator.validate(facet.group().embeddedDocument().get());
+    }
+    for (var child : facet.facets().values()) {
+      validateComputedScopes(validator, child);
+    }
   }
 
   /**
@@ -222,15 +278,27 @@ public sealed interface SearchQuery extends Query permits CollectorQuery, Operat
       QueryOptimizationFlags queryOptimizationFlags,
       SearchQueryParseOptions parseOptions)
       throws BsonParseException {
+    return fromBson(document, queryOptimizationFlags, parseOptions, Optional.empty());
+  }
+
+  static SearchQuery fromBson(
+      BsonDocument document,
+      QueryOptimizationFlags queryOptimizationFlags,
+      SearchQueryParseOptions parseOptions,
+      Optional<String> defaultIndex)
+      throws BsonParseException {
+    var missingIndex = defaultIndex.filter(ignored -> !document.containsKey("index"));
     boolean useAggregation =
         parseOptions.searchAggregationEnabled()
             && AggregationCollector.isAggregationCapable(document);
     try (var guard = Tracing.simpleSpanGuard("Query.fromBson")) {
       try (var parser = BsonDocumentParser.fromRoot(document).build()) {
-        return fromBson(parser, queryOptimizationFlags, parseOptions, useAggregation);
+        return fromBson(parser, queryOptimizationFlags, parseOptions, useAggregation, missingIndex);
       }
     }
   }
+
+  Optional<ComputedFields> computedFields();
 
   Count count();
 
@@ -303,6 +371,7 @@ public sealed interface SearchQuery extends Query permits CollectorQuery, Operat
 
     var document = documentBuilder.build();
 
+    computedFields().ifPresent(fields -> document.put("computedFields", fields.toBson()));
     document.putAll(this.queryToBson());
 
     return document;

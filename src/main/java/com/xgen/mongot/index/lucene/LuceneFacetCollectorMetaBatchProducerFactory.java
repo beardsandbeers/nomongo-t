@@ -9,6 +9,7 @@ import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.index.lucene.facet.ParentDedupedLongRangeFacetCounts;
 import com.xgen.mongot.index.lucene.facet.TokenFacetSparseRouting;
 import com.xgen.mongot.index.lucene.field.FieldName;
+import com.xgen.mongot.index.lucene.query.ComputedBinding;
 import com.xgen.mongot.index.lucene.query.LuceneSearchQueryFactoryDistributor;
 import com.xgen.mongot.index.lucene.searcher.LuceneIndexSearcher;
 import com.xgen.mongot.index.query.CollectorQuery;
@@ -49,7 +50,8 @@ public class LuceneFacetCollectorMetaBatchProducerFactory {
       FacetsCollector facetsCollector,
       Optional<NamedExecutorService> concurrentSearchExecutor,
       LuceneSearchQueryFactoryDistributor queryFactory,
-      boolean embeddedScopedFacetsEnabled)
+      boolean embeddedScopedFacetsEnabled,
+      Optional<ComputedBinding> computed)
       throws IOException, InterruptedException, InvalidQueryException {
     // Ensure that we have an exact count.
     checkState(
@@ -117,7 +119,8 @@ public class LuceneFacetCollectorMetaBatchProducerFactory {
                 searcherReference,
                 facetsCollector,
                 queryFactory,
-                embeddedScopedFacetsEnabled));
+                embeddedScopedFacetsEnabled,
+                computed));
 
         bucketProducers.addAll(
             getScopedBoundaryBucketProducers(
@@ -126,7 +129,8 @@ public class LuceneFacetCollectorMetaBatchProducerFactory {
                 searcherReference,
                 facetsCollector,
                 queryFactory,
-                embeddedScopedFacetsEnabled));
+                embeddedScopedFacetsEnabled,
+                computed));
 
         return new LuceneFacetCollectorMetaBatchProducer(
             topDocs.totalHits.value(), bucketProducers, facetCollector);
@@ -147,7 +151,8 @@ public class LuceneFacetCollectorMetaBatchProducerFactory {
       LuceneIndexSearcherReference searcherReference,
       FacetsCollector resultParentHits,
       LuceneSearchQueryFactoryDistributor queryFactory,
-      boolean embeddedScopedFacetsEnabled)
+      boolean embeddedScopedFacetsEnabled,
+      Optional<ComputedBinding> computed)
       throws IOException, InvalidQueryException {
     if (definitions.isEmpty()) {
       return List.of();
@@ -161,7 +166,7 @@ public class LuceneFacetCollectorMetaBatchProducerFactory {
     for (Map.Entry<String, FacetDefinition.StringFacetDefinition> entry : definitions.entrySet()) {
       Optional<EmbeddedScopedStringFacetCounter.ScopedCounts> scopedCounts =
           EmbeddedScopedStringFacetCounter.count(
-              searcher, queryFactory, entry.getValue(), resultParentHits);
+              searcher, queryFactory, entry.getValue(), resultParentHits, computed);
       if (scopedCounts.isEmpty()) {
         continue;
       }
@@ -187,7 +192,8 @@ public class LuceneFacetCollectorMetaBatchProducerFactory {
       LuceneIndexSearcherReference searcherReference,
       FacetsCollector resultParentHits,
       LuceneSearchQueryFactoryDistributor queryFactory,
-      boolean embeddedScopedFacetsEnabled)
+      boolean embeddedScopedFacetsEnabled,
+      Optional<ComputedBinding> computed)
       throws IOException, InvalidQueryException {
     if (definitions.isEmpty()) {
       return List.of();
@@ -204,7 +210,7 @@ public class LuceneFacetCollectorMetaBatchProducerFactory {
       FacetDefinition.BoundaryFacetDefinition<?> definition = entry.getValue();
       ParentDedupedLongRangeFacetCounts counts =
           EmbeddedScopedBoundaryFacetCounter.count(
-                  searcher, queryFactory, facetContext, definition, resultParentHits)
+                  searcher, queryFactory, facetContext, definition, resultParentHits, computed)
               .counts();
 
       List<IntermediateFacetBucket> buckets = new ArrayList<>();

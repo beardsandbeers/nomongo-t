@@ -232,6 +232,12 @@ public class QueryStringParser extends QueryParser {
     }
 
     FieldPath fieldPath = FieldPath.parse(userField);
+    if (this.singleQueryContext
+        .computed()
+        .filter(fields -> fields.hides(fieldPath, this.embeddedRoot))
+        .isPresent()) {
+      throw new ParseException("queryString cannot read computed field " + userField);
+    }
     return FieldName.TypeField.STRING.getLuceneFieldName(fieldPath, this.embeddedRoot);
   }
 }

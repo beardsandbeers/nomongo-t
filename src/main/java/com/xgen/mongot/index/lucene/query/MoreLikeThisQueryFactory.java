@@ -65,12 +65,14 @@ public class MoreLikeThisQueryFactory {
     }
 
     private synchronized Query select(
-        MoreLikeThisOperator operator, MoreLikeThisQueryFactory factory)
+        MoreLikeThisOperator operator,
+        MoreLikeThisQueryFactory factory,
+        Optional<ComputedBinding> fields)
         throws InvalidQueryException {
       QueryCancellation.check();
       @Var var query = this.queries.get(operator);
       if (query == null) {
-        query = factory.selectTerms(operator, this.partitions);
+        query = factory.selectTerms(operator, this.partitions, fields);
         this.queries.put(operator, query);
       }
       return query;
@@ -91,11 +93,17 @@ public class MoreLikeThisQueryFactory {
       throws InvalidQueryException {
     var selection = singleQueryContext.getTermSelection();
     return selection.isPresent()
-        ? selection.get().select(moreLikeThisOperator, this)
-        : selectTerms(moreLikeThisOperator, List.of(singleQueryContext.getIndexReader()));
+        ? selection.get().select(moreLikeThisOperator, this, singleQueryContext.computed())
+        : selectTerms(
+            moreLikeThisOperator,
+            List.of(singleQueryContext.getIndexReader()),
+            singleQueryContext.computed());
   }
 
-  private Query selectTerms(MoreLikeThisOperator moreLikeThisOperator, List<IndexReader> readers)
+  private Query selectTerms(
+      MoreLikeThisOperator moreLikeThisOperator,
+      List<IndexReader> readers,
+      Optional<ComputedBinding> fields)
       throws InvalidQueryException {
     var like = moreLikeThisOperator.like();
 
@@ -104,6 +112,10 @@ public class MoreLikeThisQueryFactory {
     for (BsonDocument doc : like) {
       visitRootDocument(doc, inputFieldAndTextPairs);
     }
+
+    fields.ifPresent(
+        binding ->
+            inputFieldAndTextPairs.removeIf(pair -> binding.hides(pair.path, Optional.empty())));
 
     // The fields that we'll be searching. This includes multis as well, so if the document is
     // {a: "hello"} and "a" is a multi field, we'll search in the multis too - that's why the
@@ -117,7 +129,7 @@ public class MoreLikeThisQueryFactory {
               .flatMap(Collection::stream)
               .distinct()
               .collect(Collectors.groupingBy(FieldName::withoutStringLayout));
-      if (readers.size() > 1 || layouts.values().stream().anyMatch(fields -> fields.size() > 1)) {
+      if (readers.size() > 1 || layouts.values().stream().anyMatch(layout -> layout.size() > 1)) {
         var logicalFields = new HashMap<FieldPath, List<String>>();
         fieldToLuceneFieldName.forEach(
             (path, physical) -> {

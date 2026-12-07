@@ -183,21 +183,23 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
                   info.getFeatureExplainer(
                       MetadataFeatureExplainer.class, MetadataFeatureExplainer::new))
           .ifPresent(metadata -> metadata.setIndexName(definition.getName()));
-      var expression = new BsonDocument();
-      expression.putAll(
-          StandaloneBson.document(request.getQueryBson().toByteArray(), 1024 * 1024, 100));
+      var expression =
+          StandaloneBson.document(request.getQueryBson().toByteArray(), 1024 * 1024, 100);
       if (expression.containsKey("index")
           && !expression.getString("index").getValue().equals(definition.getName())) {
         throw Status.INVALID_ARGUMENT
             .withDescription("Query index does not match index_id")
             .asRuntimeException();
       }
-      expression.put("index", new org.bson.BsonString(definition.getName()));
       @Var CursorQuery query;
       if (vector) {
         rejectUnusedBindings(request);
+        var vectorExpression = new BsonDocument();
+        vectorExpression.putAll(expression);
+        vectorExpression.put("index", new org.bson.BsonString(definition.getName()));
         var materialized =
-            this.runtime.materializeVectorQuery(VectorSearchQuery.fromBson(expression), definition);
+            this.runtime.materializeVectorQuery(
+                VectorSearchQuery.fromBson(vectorExpression), definition);
         var deadline =
             Optional.ofNullable(Context.current().getDeadline())
                 .map(
@@ -218,7 +220,8 @@ final class StandaloneQueryService extends QueryServiceGrpc.QueryServiceImplBase
             SearchQuery.fromBson(
                 expression,
                 QueryOptimizationFlags.DEFAULT_OPTIONS,
-                this.runtime.searchQueryParseOptions());
+                this.runtime.searchQueryParseOptions(),
+                Optional.of(definition.getName()));
         this.runtime.validateSearchQuery(parsed);
         parsed = this.runtime.materializeSearchQuery(parsed, definition);
         if (StandaloneJoinPlanner.containsJoin(StandaloneJoinPlanner.operator(parsed))) {

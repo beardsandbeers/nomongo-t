@@ -4,6 +4,7 @@ import static com.xgen.mongot.index.query.InvalidQueryException.Type;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableSet;
+import com.google.errorprone.annotations.Var;
 import com.xgen.mongot.featureflag.Feature;
 import com.xgen.mongot.featureflag.FeatureFlags;
 import com.xgen.mongot.featureflag.dynamic.DynamicFeatureFlagRegistry;
@@ -19,8 +20,10 @@ import com.xgen.mongot.index.lucene.explain.explainers.SortFeatureExplainer;
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.index.lucene.field.FieldName;
 import com.xgen.mongot.index.lucene.query.context.SearchQueryFactoryContext;
+import com.xgen.mongot.index.lucene.query.custom.ComputedDisjunction;
 import com.xgen.mongot.index.lucene.query.custom.WrappedKnnQuery;
 import com.xgen.mongot.index.lucene.query.custom.WrappedQuery;
+import com.xgen.mongot.index.lucene.query.sort.ComputedSort;
 import com.xgen.mongot.index.lucene.query.sort.EmbeddedScopedDateSort;
 import com.xgen.mongot.index.lucene.query.sort.EmbeddedScopedDoubleSort;
 import com.xgen.mongot.index.lucene.query.sort.EmbeddedScopedLongSort;
@@ -30,6 +33,7 @@ import com.xgen.mongot.index.lucene.query.sort.comparator.InstrumentedChildBitSe
 import com.xgen.mongot.index.lucene.query.sort.comparator.ScopeFilters;
 import com.xgen.mongot.index.lucene.query.sort.mixed.MqlMixedSort;
 import com.xgen.mongot.index.lucene.searcher.FieldToSortableTypesMapping;
+import com.xgen.mongot.index.query.ComputedFields;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.MaterializedVectorSearchQuery;
 import com.xgen.mongot.index.query.QueryOptimizationFlags;
@@ -72,6 +76,7 @@ import com.xgen.mongot.index.query.optimizer.rules.DefaultRuleRegistry;
 import com.xgen.mongot.index.query.sort.EmbeddedSortScope;
 import com.xgen.mongot.index.query.sort.MongotSortField;
 import com.xgen.mongot.index.query.sort.SequenceToken;
+import com.xgen.mongot.index.query.sort.SortBetaV1;
 import com.xgen.mongot.index.query.sort.SortSpec;
 import com.xgen.mongot.index.query.sort.UserFieldSortOptions;
 import com.xgen.mongot.index.synonym.SynonymRegistry;
@@ -85,17 +90,22 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Predicate;
 import org.apache.lucene.index.IndexReader;
+import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.join.BitSetProducer;
 import org.apache.lucene.search.join.QueryBitSetProducer;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
 import org.bson.BsonDocument;
+import org.bson.BsonValue;
 
 /**
  * This class is used for $search queries running against search index type. It can also handle
@@ -341,13 +351,32 @@ public class LuceneSearchQueryFactoryDistributor {
       QueryOptimizationFlags queryOptimizationFlags,
       Optional<MoreLikeThisQueryFactory.TermSelection> termSelection)
       throws InvalidQueryException, IOException {
+    return createQuery(
+        operator,
+        indexReader,
+        returnScope,
+        queryOptimizationFlags,
+        termSelection,
+        Optional.empty());
+  }
+
+  public Query createQuery(
+      Operator operator,
+      IndexReader indexReader,
+      Optional<ReturnScope> returnScope,
+      QueryOptimizationFlags queryOptimizationFlags,
+      Optional<MoreLikeThisQueryFactory.TermSelection> termSelection,
+      Optional<ComputedBinding> computed)
+      throws InvalidQueryException, IOException {
     validateReturnScope(returnScope);
-    Operator optimized = this.queryOptimizer.optimize(operator).tree();
+    Operator optimized =
+        computed.isPresent() ? operator : this.queryOptimizer.optimize(operator).tree();
     var scoredQuery =
         createQuery(
             optimized,
             SingleQueryContext.createQueryRootWithReturnScope(indexReader, returnScope)
-                .withTermSelection(termSelection));
+                .withTermSelection(termSelection)
+                .withComputed(computed));
     return queryOptimizationFlags.omitSearchDocumentResults()
         ? new ConstantScoreQuery(scoredQuery)
         : scoredQuery;
@@ -381,8 +410,20 @@ public class LuceneSearchQueryFactoryDistributor {
   public Query createEmbeddedChildQuery(
       Operator operator, FieldPath embeddedPath, IndexReader indexReader)
       throws InvalidQueryException, IOException {
+    return createEmbeddedChildQuery(operator, embeddedPath, indexReader, Optional.empty());
+  }
+
+  public Query createEmbeddedChildQuery(
+      Operator operator,
+      FieldPath embeddedPath,
+      IndexReader indexReader,
+      Optional<ComputedBinding> computed)
+      throws InvalidQueryException, IOException {
     return createQuery(
-        operator, SingleQueryContext.createQueryRoot(indexReader).withEmbeddedRoot(embeddedPath));
+        operator,
+        SingleQueryContext.createQueryRoot(indexReader)
+            .withEmbeddedRoot(embeddedPath)
+            .withComputed(computed));
   }
 
   /** Builds the same child-only query with the standard explain operator-path instrumentation. */
@@ -502,13 +543,32 @@ public class LuceneSearchQueryFactoryDistributor {
       QueryOptimizationFlags queryOptimizationFlags,
       Optional<MoreLikeThisQueryFactory.TermSelection> termSelection)
       throws InvalidQueryException, IOException {
+    return createSearchExplainQuery(
+        operator,
+        indexReader,
+        returnScope,
+        queryOptimizationFlags,
+        termSelection,
+        Optional.empty());
+  }
+
+  public Query createSearchExplainQuery(
+      Operator operator,
+      IndexReader indexReader,
+      Optional<ReturnScope> returnScope,
+      QueryOptimizationFlags queryOptimizationFlags,
+      Optional<MoreLikeThisQueryFactory.TermSelection> termSelection,
+      Optional<ComputedBinding> computed)
+      throws InvalidQueryException, IOException {
     validateReturnScope(returnScope);
-    Operator optimized = this.queryOptimizer.optimize(operator).tree();
+    Operator optimized =
+        computed.isPresent() ? operator : this.queryOptimizer.optimize(operator).tree();
     var explainQuery =
         createSearchExplainQuery(
             optimized,
             SingleQueryContext.createExplainRootWithReturnScope(indexReader, returnScope)
-                .withTermSelection(termSelection));
+                .withTermSelection(termSelection)
+                .withComputed(computed));
     return queryOptimizationFlags.omitSearchDocumentResults()
         ? new ConstantScoreQuery(explainQuery)
         : explainQuery;
@@ -528,6 +588,12 @@ public class LuceneSearchQueryFactoryDistributor {
   private Query createSearchExplainQuery(Operator operator, SingleQueryContext singleQueryContext)
       throws InvalidQueryException, IOException {
     if (operator instanceof VectorSearchOperator vectorSearchOperator) {
+      if (singleQueryContext.computed().isPresent()) {
+        singleQueryContext
+            .computed()
+            .get()
+            .validatePhysicalOperator(operator, singleQueryContext.getEmbeddedRoot());
+      }
       return createVectorSearchExplainQuery(vectorSearchOperator.criteria(), singleQueryContext);
     }
 
@@ -571,6 +637,31 @@ public class LuceneSearchQueryFactoryDistributor {
       IndexReader reader,
       boolean scopedSortEnabled)
       throws InvalidQueryException, IOException {
+    return createSort(
+        sortSpec,
+        sequenceToken,
+        fieldsToSortableTypesMapping,
+        returnScope,
+        queryOptimizationFlags,
+        indexSort,
+        sortDrivesAggregation,
+        reader,
+        scopedSortEnabled,
+        Optional.empty());
+  }
+
+  public Optional<Sort> createSort(
+      Optional<SortSpec> sortSpec,
+      Optional<SequenceToken> sequenceToken,
+      FieldToSortableTypesMapping fieldsToSortableTypesMapping,
+      Optional<ReturnScope> returnScope,
+      QueryOptimizationFlags queryOptimizationFlags,
+      Optional<org.apache.lucene.search.Sort> indexSort,
+      boolean sortDrivesAggregation,
+      IndexReader reader,
+      boolean scopedSortEnabled,
+      Optional<ComputedBinding> computed)
+      throws InvalidQueryException, IOException {
     // A sort exists to order the returned documents, so $searchMeta normally has no use for one.
     // first/last are the exception: there the sort picks each bucket's winner, which is meta
     // output and has to be built either way (CLOUDP-425978).
@@ -579,21 +670,49 @@ public class LuceneSearchQueryFactoryDistributor {
     }
 
     Optional<FieldPath> embeddedRoot = returnScope.map(ReturnScope::path);
+    if (computed.isPresent() && sortSpec.get() instanceof SortBetaV1) {
+      for (var field : sortSpec.get().getSortFields()) {
+        if (field.options() instanceof UserFieldSortOptions options) {
+          var scope = options.embeddedScope().map(EmbeddedSortScope::path).or(() -> embeddedRoot);
+          InvalidQueryException.validate(
+              !computed.get().contains(field.field(), scope),
+              "Computed sort key %s requires sort and cannot be used with sortBetaV1",
+              field.field());
+        }
+      }
+    }
     ScopedSortOverrides scopedOverrides =
         buildScopedSortOverrides(
-            sortSpec.get(), reader, fieldsToSortableTypesMapping, scopedSortEnabled, embeddedRoot);
+            sortSpec.get(),
+            reader,
+            fieldsToSortableTypesMapping,
+            scopedSortEnabled,
+            embeddedRoot,
+            computed);
+    var overrides = new HashMap<>(scopedOverrides.sortFields());
+    if (computed.isPresent()) {
+      for (var field : sortSpec.get().getSortFields()) {
+        if (field.options() instanceof UserFieldSortOptions options
+            && options.embeddedScope().isEmpty()
+            && computed.get().contains(field.field(), embeddedRoot)) {
+          overrides.put(field.field(), computed.get().sort(field.field(), options));
+        }
+      }
+    }
     if (queryOptimizationFlags.omitSearchDocumentResults() && !sortDrivesAggregation) {
       return Optional.empty();
     }
-    this.luceneSortFactory.validateSortSpec(sortSpec.get(), embeddedRoot);
+    this.luceneSortFactory.validateSortSpec(sortSpec.get(), embeddedRoot, overrides.keySet());
     Sort sort =
         this.luceneSortFactory.createLuceneSort(
             sortSpec.get(),
             sequenceToken,
             fieldsToSortableTypesMapping,
             embeddedRoot,
-            indexSort,
-            scopedOverrides.sortFields());
+            overrides.values().stream().anyMatch(ComputedSort.class::isInstance)
+                ? Optional.empty()
+                : indexSort,
+            overrides);
     Explain.getQueryInfo()
         .flatMap(queryInfo -> queryInfo.getFeatureExplainer(SortFeatureExplainer.class))
         .ifPresent(
@@ -616,7 +735,8 @@ public class LuceneSearchQueryFactoryDistributor {
       IndexReader reader,
       FieldToSortableTypesMapping fieldsToSortableTypesMapping,
       boolean scopedSortEnabled,
-      Optional<FieldPath> returnScope)
+      Optional<FieldPath> returnScope,
+      Optional<ComputedBinding> computed)
       throws InvalidQueryException, IOException {
     Map<FieldPath, SortField> overrides = new HashMap<>();
     Map<FieldPath, Query> childQueries = new HashMap<>();
@@ -639,6 +759,28 @@ public class LuceneSearchQueryFactoryDistributor {
       InvalidQueryException.validate(
           this.queryFactoryContext.getIndexCapabilities().supportsEmbeddedNumericAndDateV2(),
           "embeddedDocument-scoped numeric sort requires index feature version 4 or later");
+      EmbeddedSortScope sortScope = userOptions.embeddedScope().orElseThrow();
+      EmbeddedDocumentScope scope =
+          parseSortScope(field.field(), sortScope.toBson(), computed.isPresent());
+      Query childQuery;
+      if (Explain.isEnabled()) {
+        childQuery =
+            createSearchExplainQuery(
+                scope.operator(),
+                SingleQueryContext.createExplainRoot(reader)
+                    .withEmbeddedRoot(scopePath)
+                    .withComputed(computed));
+        childQueries.put(field.field(), childQuery);
+      } else {
+        childQuery = createEmbeddedChildQuery(scope.operator(), scopePath, reader, computed);
+      }
+      if (computed.isPresent() && computed.get().contains(field.field(), Optional.of(scopePath))) {
+        computed.get().validateSort(field.field());
+        overrides.put(
+            field.field(),
+            computed.get().scopedSort(field.field(), userOptions, scopePath, childQuery, reader));
+        continue;
+      }
       var numericDefinition =
           this.queryFactoryContext.getNumericFieldDefinition(field.field(), Optional.of(scopePath));
       var dateDefinition =
@@ -723,15 +865,6 @@ public class LuceneSearchQueryFactoryDistributor {
       // child docs (needs the reader) only after the cheap validations above pass. The sort option
       // keeps the operator unparsed to avoid a sort -> operators dependency cycle; reassemble the
       // {path, operator} block the operators-layer scope parser expects.
-      EmbeddedSortScope sortScope = userOptions.embeddedScope().orElseThrow();
-      EmbeddedDocumentScope scope = parseSortScope(field.field(), sortScope.toBson());
-      Query childQuery;
-      if (Explain.isEnabled()) {
-        childQuery = createEmbeddedChildExplainQuery(scope.operator(), scope.path(), reader);
-        childQueries.put(field.field(), childQuery);
-      } else {
-        childQuery = createEmbeddedChildQuery(scope.operator(), scope.path(), reader);
-      }
       // Instrument the child side only: the parent filter is the shared root-documents bitset,
       // not a cost the scope introduces.
       BitSetProducer childFilter =
@@ -740,7 +873,10 @@ public class LuceneSearchQueryFactoryDistributor {
               this.queryFactoryContext.getMetrics().getScopedSortChildEvaluationLatencyTimer(),
               this.queryFactoryContext.getMetrics().getScopedSortMatchingChildrenPerSegment());
       BitSetProducer parentFilter = rootParentBitSetProducer();
-      ScopeFilters scopeFilters = new ScopeFilters(parentFilter, childFilter);
+      ScopeFilters scopeFilters =
+          computed.isPresent() && hasComputedPredicate(childQuery)
+              ? ComputedBinding.scopedChildren(scopePath, childQuery, reader)
+              : new ScopeFilters(parentFilter, childFilter);
       SortField scopedSort;
       if (useMixed) {
         scopedSort =
@@ -766,10 +902,11 @@ public class LuceneSearchQueryFactoryDistributor {
 
   /** Parses a scoped sort key and validates its operator against the scope's embedded root. */
   private static EmbeddedDocumentScope parseSortScope(
-      FieldPath field, BsonDocument embeddedDocument) throws InvalidQueryException {
+      FieldPath field, BsonDocument embeddedDocument, boolean hasComputedFields)
+      throws InvalidQueryException {
     try (var parser = BsonDocumentParser.fromRoot(embeddedDocument).build()) {
-      EmbeddedDocumentScope scope = EmbeddedDocumentScope.fromBson(parser);
-      new OperatorEmbeddedRootValidator(parser.getContext()).validate(scope);
+      var scope = EmbeddedDocumentScope.fromBson(parser);
+      new OperatorEmbeddedRootValidator(parser.getContext(), hasComputedFields).validate(scope);
       return scope;
     } catch (BsonParseException e) {
       throw new InvalidQueryException(
@@ -779,10 +916,111 @@ public class LuceneSearchQueryFactoryDistributor {
     }
   }
 
+  static boolean hasComputedPredicate(Query query) {
+    var found = new AtomicBoolean();
+    query.visit(
+        new QueryVisitor() {
+          @Override
+          public QueryVisitor getSubVisitor(BooleanClause.Occur occur, Query parent) {
+            return this;
+          }
+
+          @Override
+          public void visitLeaf(Query q) {
+            if (q instanceof ComputedPredicate) found.set(true);
+          }
+        });
+    return found.get();
+  }
+
+  private Optional<Query> computedClause(
+      Operator operator, SingleQueryContext context, ComputedBinding fields)
+      throws InvalidQueryException {
+    var owner = context.getEmbeddedRoot();
+    for (var path : operator.score().getChildPaths()) {
+      InvalidQueryException.validate(
+          !fields.contains(path, owner), "Computed score operand %s is unsupported", path);
+    }
+    List<FieldPath> paths =
+        switch (operator) {
+          case RangeOperator range -> range.paths();
+          case EqualsOperator eq -> List.of(eq.path());
+          case ExistsOperator exists -> List.of(FieldPath.parse(exists.path()));
+          case InOperator in -> in.paths();
+          case CompoundOperator ignored -> List.of();
+          case EmbeddedDocumentOperator ignored -> List.of();
+          case HasRootOperator ignored -> List.of();
+          case HasAncestorOperator ignored -> List.of();
+          case AllDocumentsOperator ignored -> List.of();
+          default -> {
+            fields.validatePhysicalOperator(operator, owner);
+            yield List.of();
+          }
+        };
+    var physical = new ArrayList<FieldPath>();
+    var clauses = new ArrayList<Query>();
+    @Var Predicate<BsonValue> test = null;
+    for (var path : paths) {
+      if (!fields.contains(path, owner)) {
+        physical.add(path);
+        continue;
+      }
+      switch (operator) {
+        case RangeOperator range ->
+            fields.validateType(
+                path,
+                range
+                    .bounds()
+                    .getLower()
+                    .map(p -> p.toBson())
+                    .orElseGet(() -> range.bounds().getUpper().orElseThrow().toBson()));
+        case EqualsOperator eq -> fields.validateType(path, eq.value().toBson());
+        case InOperator in -> fields.validateType(path, in.values().getFirst().toBson());
+        default -> {}
+      }
+      if (clauses.size() >= IndexSearcher.getMaxClauseCount()) {
+        throw new IndexSearcher.TooManyClauses();
+      }
+      if (test == null) {
+        test =
+            switch (operator) {
+              case RangeOperator range -> ComputedPredicate.range(range.bounds());
+              case ExistsOperator ignored -> v -> v != ComputedFields.MISSING;
+              case EqualsOperator eq -> ComputedPredicate.equality(List.of(eq.value()));
+              case InOperator in -> ComputedPredicate.equality(in.values());
+              default -> throw new AssertionError();
+            };
+      }
+      clauses.add(
+          new ComputedPredicate(
+              fields,
+              path.toString(),
+              this.allDocsQueryFactory.fromAllDocuments(context),
+              test,
+              context.allowsPredicateRewrite() && paths.size() == 1));
+    }
+    if (clauses.isEmpty()) return Optional.empty();
+    if (!physical.isEmpty()) {
+      if (operator instanceof RangeOperator range)
+        clauses.add(this.rangeQueryFactory.fromBounds(range.bounds(), physical, context));
+      else if (operator instanceof InOperator in)
+        clauses.add(
+            this.inQueryFactory.fromValues(in.values(), in.getValueType(), physical, context));
+    }
+    Query query =
+        clauses.size() == 1 ? clauses.getFirst() : new ComputedDisjunction(clauses, 1, 1f);
+    return Optional.of(operator instanceof InOperator ? new ConstantScoreQuery(query) : query);
+  }
+
   private Query createUnscoredQueryFromOperator(
       Operator operator, SingleQueryContext singleQueryContext)
       throws InvalidQueryException, IOException {
     try {
+      if (singleQueryContext.computed().isPresent()) {
+        var computed =
+            computedClause(operator, singleQueryContext, singleQueryContext.computed().get());
+        if (computed.isPresent()) return computed.get();
+      }
       return switch (operator) {
         case JoinOperator ignored ->
             throw new InvalidQueryException("join requires query planning");
@@ -795,7 +1033,12 @@ public class LuceneSearchQueryFactoryDistributor {
         case AutocompleteOperator autocompleteOperator ->
             this.autocompleteQueryFactory.fromCompletion(autocompleteOperator, singleQueryContext);
         case CompoundOperator compoundOperator ->
-            this.compoundQueryFactory.fromCompound(compoundOperator, singleQueryContext);
+            this.compoundQueryFactory.fromCompound(
+                compoundOperator,
+                singleQueryContext.computed().isPresent()
+                        && compoundOperator.getOperators().limit(2).count() > 1
+                    ? singleQueryContext.withoutPredicateRewrites()
+                    : singleQueryContext);
         case EmbeddedDocumentOperator embeddedDocumentOperator ->
             this.embeddedDocumentQueryFactory.fromEmbeddedDocument(
                 embeddedDocumentOperator, singleQueryContext, this);

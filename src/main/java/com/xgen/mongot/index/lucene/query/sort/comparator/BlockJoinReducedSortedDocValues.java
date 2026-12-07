@@ -25,9 +25,9 @@ import org.jetbrains.annotations.Nullable;
  */
 public final class BlockJoinReducedSortedDocValues extends SortedDocValues {
 
-  private final @Nullable SortedDocValues childValues;
-  private final @Nullable BitSet parents;
-  private final @Nullable BitSet children;
+  private @Nullable SortedDocValues childValues;
+  private @Nullable BitSet parents;
+  private @Nullable ScopeFilters.Children children;
   private final boolean max;
 
   private int docID = -1;
@@ -36,12 +36,19 @@ public final class BlockJoinReducedSortedDocValues extends SortedDocValues {
   public BlockJoinReducedSortedDocValues(
       @Nullable SortedDocValues childValues,
       @Nullable BitSet parents,
-      @Nullable BitSet children,
+      @Nullable ScopeFilters.Children children,
       boolean max) {
     this.childValues = childValues;
     this.parents = parents;
     this.children = children;
     this.max = max;
+  }
+
+  // Retired bucket comparators can still hold this reduction after collection moves to a new leaf.
+  void release() {
+    this.childValues = null;
+    this.children = null;
+    this.parents = null;
   }
 
   @Override
@@ -62,9 +69,9 @@ public final class BlockJoinReducedSortedDocValues extends SortedDocValues {
 
     @Var boolean found = false;
     @Var int reduced = -1;
-    for (int child = this.children.nextSetBit(firstChild);
+    for (int child = this.children.next(firstChild, parentDoc);
         child != DocIdSetIterator.NO_MORE_DOCS && child < parentDoc;
-        child = this.children.nextSetBit(child + 1)) {
+        child = this.children.next(child + 1, parentDoc)) {
       if (!this.childValues.advanceExact(child)) {
         continue;
       }

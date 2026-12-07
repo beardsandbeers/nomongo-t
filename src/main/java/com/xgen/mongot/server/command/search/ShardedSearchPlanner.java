@@ -134,7 +134,7 @@ public class ShardedSearchPlanner {
                   "Aggregation is not enabled. Please contact support.");
             }
             yield buildAggregationMetaPipeline(
-                countType, aggregationCollector, query.sortSpec(), enforceRequestedBucketLimit);
+                countType, aggregationCollector, query.rawSortSpec(), enforceRequestedBucketLimit);
           }
         }
       }

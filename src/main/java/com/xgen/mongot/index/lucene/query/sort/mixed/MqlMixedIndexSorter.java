@@ -133,7 +133,10 @@ class MqlMixedIndexSorter implements IndexSorter {
 
     List<MixedLeafFieldComparator> leaves = new ArrayList<>(comparators.length);
     for (MixedFieldComparator c : comparators) {
-      c.getLeaf(composite, reader, SortUtil.getBracketPriority(c.getBsonType(), this.nullPos))
+      c.getLeaf(
+              composite,
+              reader.getContext(),
+              SortUtil.getBracketPriority(c.getBsonType(), this.nullPos))
           .ifPresent(leaves::add);
     }
     return leaves.toArray(MixedLeafFieldComparator[]::new);

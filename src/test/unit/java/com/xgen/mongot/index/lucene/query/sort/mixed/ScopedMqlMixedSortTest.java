@@ -27,6 +27,7 @@ import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafMetaData;
 import org.apache.lucene.index.LeafReader;
+import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.IndexSearcher;
@@ -102,6 +103,43 @@ public class ScopedMqlMixedSortTest {
   public void tearDown() throws IOException {
     this.searcher.getIndexReader().close();
     this.directory.close();
+  }
+
+  @Test
+  public void confirmedChildrenUseTheOriginalSegmentForBothTypeComparators() throws IOException {
+    try (var dir = new ByteBuffersDirectory();
+        var writer =
+            new IndexWriter(dir, new IndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE))) {
+      writer.addDocuments(List.of(child(number(40)), child(token("m")), root("a")));
+      writer.commit();
+      var excluded = new Document();
+      excluded.add(number(1));
+      excluded.add(token("zz"));
+      excluded.add(new StringField("selected", "false", Field.Store.NO));
+      writer.addDocuments(List.of(excluded, child(number(7)), child(token("z")), root("b")));
+      try (var reader = DirectoryReader.open(writer)) {
+        var search = new IndexSearcher(reader);
+        var selected = new TermQuery(new Term("selected", "true"));
+        var weight =
+            search.createWeight(
+                search.rewrite(selected), org.apache.lucene.search.ScoreMode.COMPLETE, 1f);
+        var scope = ScopeFilters.withinBlocks(PARENTS, weight);
+        for (var options :
+            List.of(UserFieldSortOptions.DEFAULT_ASC, UserFieldSortOptions.DEFAULT_DESC)) {
+          var sort =
+              new Sort(MqlMixedSort.scoped(new MongotSortField(PATH, options), SCOPE, scope));
+          var first = (FieldDoc) search.search(ROOTS, 1, sort).scoreDocs[0];
+          var second = (FieldDoc) search.searchAfter(first, ROOTS, 1, sort).scoreDocs[0];
+          assertThat(first.doc).isEqualTo(6);
+          assertThat(second.doc).isEqualTo(2);
+          assertThat(first.fields[0])
+              .isEqualTo(
+                  options == UserFieldSortOptions.DEFAULT_ASC
+                      ? new BsonInt64(7)
+                      : new BsonString("z"));
+        }
+      }
+    }
   }
 
   @Test

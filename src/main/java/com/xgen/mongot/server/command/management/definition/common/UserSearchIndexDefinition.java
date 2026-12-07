@@ -111,6 +111,19 @@ public record UserSearchIndexDefinition(
     }
     var mappings = parser.getField(Fields.MAPPINGS).unwrap();
     mappings.validateExplicitVectorAliases(parser);
+    // Validate new user definitions here so an older internal catalog entry can still be read.
+    for (var scope : mappings.fieldHierarchyContext().getFieldsByEmbeddedRoot().entrySet()) {
+      for (var field : scope.getValue().entrySet()) {
+        if (field.getValue().searchIndexVectorFieldDefinition().isPresent()) {
+          parser
+              .getContext()
+              .handleSemanticError(
+                  String.format(
+                      "Search vector field '%s' is unsupported inside embeddedDocuments '%s'",
+                      field.getKey(), scope.getKey()));
+        }
+      }
+    }
     return new UserSearchIndexDefinition(
         parser.getField(Fields.ANALYZER).unwrap(),
         parser.getField(Fields.SEARCH_ANALYZER).unwrap(),

@@ -48,8 +48,8 @@ public class WrappedExplainWeightTest {
 
     Explanation expected = Explanation.match(5f, query.getClass().getSimpleName());
     Explanation actual =
-        new WrappedExplainWeight(new MockWeight(null, scorer, query))
-            .validateExplanation(null, 0, Explanation.match(10f, "unused"));
+        new WrappedExplainWeight(new MockWeight(Explanation.match(10f, "unused"), scorer, query))
+            .explain(null, 0);
     Assert.assertEquals(expected, actual);
   }
 

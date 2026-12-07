@@ -30,6 +30,11 @@
   ],
   "invalid": [
     {
+      "description": "static vector within embedded document",
+      "value": {"mappings": {"fields": {"lots": {"type": "embeddedDocuments", "fields": {"detail": {"type": "document", "fields": {"signal": {"type": "vector", "numDimensions": 2, "similarity": "cosine"}}}}}}}},
+      "errorMessageContains": "unsupported inside embeddedDocuments"
+    },
+    {
       "description": "nestedRoot not supported in search index",
       "value": {
         "mappings": {

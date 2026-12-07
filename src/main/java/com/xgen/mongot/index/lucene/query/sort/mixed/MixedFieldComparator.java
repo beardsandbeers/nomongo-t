@@ -1,8 +1,6 @@
 package com.xgen.mongot.index.lucene.query.sort.mixed;
 
 import com.xgen.mongot.index.lucene.field.FieldName.TypeField;
-import com.xgen.mongot.index.lucene.query.sort.comparator.BlockJoinReducedNumericDocValues;
-import com.xgen.mongot.index.lucene.query.sort.comparator.BlockJoinReducedSortedDocValues;
 import com.xgen.mongot.index.lucene.query.sort.comparator.ScopeFilters;
 import com.xgen.mongot.index.query.sort.SortSelector;
 import com.xgen.mongot.util.BsonUtils;
@@ -11,7 +9,6 @@ import java.io.IOException;
 import java.util.Optional;
 import java.util.function.BiFunction;
 import java.util.function.Function;
-import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.index.SortedDocValues;
@@ -57,32 +54,22 @@ public class MixedFieldComparator {
 
   /** Reduces numeric doc-values over a parent's matching children when scoped; else identity. */
   private NumericDocValues maybeReduce(
-      NumericDocValues dv, LeafReader reader, SortSelector selector) throws IOException {
+      NumericDocValues dv, LeafReaderContext ctx, SortSelector selector) throws IOException {
     if (this.scope.isEmpty()) {
       return dv;
     }
     ScopeFilters scopeFilters = this.scope.get();
-    LeafReaderContext ctx = reader.getContext();
-    return new BlockJoinReducedNumericDocValues(
-        dv,
-        scopeFilters.parents().getBitSet(ctx),
-        scopeFilters.children().getBitSet(ctx),
-        selector == SortSelector.MAX);
+    return scopeFilters.reduceNumeric(this.path, dv, ctx, selector == SortSelector.MAX);
   }
 
   /** Reduces sorted (ordinal) doc-values over a parent's matching children when scoped. */
-  private SortedDocValues maybeReduce(SortedDocValues dv, LeafReader reader, SortSelector selector)
-      throws IOException {
+  private SortedDocValues maybeReduce(
+      SortedDocValues dv, LeafReaderContext ctx, SortSelector selector) throws IOException {
     if (this.scope.isEmpty()) {
       return dv;
     }
     ScopeFilters scopeFilters = this.scope.get();
-    LeafReaderContext ctx = reader.getContext();
-    return new BlockJoinReducedSortedDocValues(
-        dv,
-        scopeFilters.parents().getBitSet(ctx),
-        scopeFilters.children().getBitSet(ctx),
-        selector == SortSelector.MAX);
+    return scopeFilters.reduceOrdinals(this.path, dv, ctx, selector == SortSelector.MAX);
   }
 
   public BsonType getBsonType() {
@@ -90,25 +77,25 @@ public class MixedFieldComparator {
   }
 
   Optional<MixedLeafFieldComparator> getLeaf(
-      CompositeComparator parent, LeafReader reader, int bracketPriority) throws IOException {
+      CompositeComparator parent, LeafReaderContext ctx, int bracketPriority) throws IOException {
     SortSelector selector = parent.options.selector();
     return switch (this.typeField) {
-      case TOKEN -> createOrdComparatorForTokenFieldType(parent, reader, selector, bracketPriority);
+      case TOKEN -> createOrdComparatorForTokenFieldType(parent, ctx, selector, bracketPriority);
       case NUMBER_DOUBLE_V2 ->
-          createNumericLeaf(parent, reader, selector, MixedDoubleLeafComparator::new);
+          createNumericLeaf(parent, ctx, selector, MixedDoubleLeafComparator::new);
       case NUMBER_INT64_V2 ->
-          createNumericLeaf(parent, reader, selector, MixedLongLeafComparator::new);
-      case DATE_V2 -> createNumericLeaf(parent, reader, selector, MixedDateLeafComparator::new);
-      case UUID -> createOrdComparatorForUuidFieldType(parent, reader, selector, bracketPriority);
+          createNumericLeaf(parent, ctx, selector, MixedLongLeafComparator::new);
+      case DATE_V2 -> createNumericLeaf(parent, ctx, selector, MixedDateLeafComparator::new);
+      case UUID -> createOrdComparatorForUuidFieldType(parent, ctx, selector, bracketPriority);
       case NULL ->
           createOrdComparatorForNullFieldType(
-              reader,
+              ctx,
               selector,
               bracketPriority,
               parent.options.nullEmptySortPosition().getNullMissingSortValue());
       case OBJECT_ID ->
-          createOrdComparatorForObjectIdFieldType(parent, reader, selector, bracketPriority);
-      case BOOLEAN -> createOrdComparatorForBooleanFieldType(parent, reader, selector);
+          createOrdComparatorForObjectIdFieldType(parent, ctx, selector, bracketPriority);
+      case BOOLEAN -> createOrdComparatorForBooleanFieldType(parent, ctx, selector);
       case SORTABLE_DATE_BETA_V1,
           SORTABLE_NUMBER_BETA_V1,
           SORTABLE_STRING_BETA_V1,
@@ -136,75 +123,77 @@ public class MixedFieldComparator {
   }
 
   private Optional<MixedLeafFieldComparator> createOrdComparatorForTokenFieldType(
-      CompositeComparator parent, LeafReader reader, SortSelector selector, int bracketPriority)
+      CompositeComparator parent, LeafReaderContext ctx, SortSelector selector, int bracketPriority)
       throws IOException {
-    return createOrdComparator(
-        parent, reader, selector, BsonUtils.STRING_CONVERTER, bracketPriority);
+    return createOrdComparator(parent, ctx, selector, BsonUtils.STRING_CONVERTER, bracketPriority);
   }
 
   private Optional<MixedLeafFieldComparator> createOrdComparatorForUuidFieldType(
-      CompositeComparator parent, LeafReader reader, SortSelector selector, int bracketPriority)
+      CompositeComparator parent, LeafReaderContext ctx, SortSelector selector, int bracketPriority)
       throws IOException {
-    return createOrdComparator(parent, reader, selector, BsonUtils.UUID_CONVERTER, bracketPriority);
+    return createOrdComparator(parent, ctx, selector, BsonUtils.UUID_CONVERTER, bracketPriority);
   }
 
   private Optional<MixedLeafFieldComparator> createOrdComparatorForBooleanFieldType(
-      CompositeComparator parent, LeafReader reader, SortSelector selector) throws IOException {
-    @Nullable SortedSetDocValues setDv = reader.getSortedSetDocValues(this.path);
+      CompositeComparator parent, LeafReaderContext ctx, SortSelector selector) throws IOException {
+    @Nullable SortedSetDocValues setDv = ctx.reader().getSortedSetDocValues(this.path);
     if (setDv == null) {
       return Optional.empty();
     }
     SortedDocValues dv =
-        maybeReduce(SortedSetSelector.wrap(setDv, selector.sortedSetSelector), reader, selector);
+        maybeReduce(SortedSetSelector.wrap(setDv, selector.sortedSetSelector), ctx, selector);
     return Optional.of(new MixedBooleanLeafComparator(parent, dv));
   }
 
   private Optional<MixedLeafFieldComparator> createOrdComparatorForObjectIdFieldType(
-      CompositeComparator parent, LeafReader reader, SortSelector selector, int bracketPriority)
+      CompositeComparator parent, LeafReaderContext ctx, SortSelector selector, int bracketPriority)
       throws IOException {
     return createOrdComparator(
-        parent, reader, selector, BsonUtils.OBJECT_ID_CONVERTER, bracketPriority);
+        parent, ctx, selector, BsonUtils.OBJECT_ID_CONVERTER, bracketPriority);
   }
 
   private Optional<MixedLeafFieldComparator> createOrdComparator(
       CompositeComparator parent,
-      LeafReader reader,
+      LeafReaderContext ctx,
       SortSelector selector,
       Function<BytesRef, BsonValue> converter,
       int bracketPriority)
       throws IOException {
-    @Nullable SortedSetDocValues setDv = reader.getSortedSetDocValues(this.path);
+    @Nullable SortedSetDocValues setDv = ctx.reader().getSortedSetDocValues(this.path);
     if (setDv == null) {
       return Optional.empty();
     }
     SortedDocValues dv =
-        maybeReduce(SortedSetSelector.wrap(setDv, selector.sortedSetSelector), reader, selector);
+        maybeReduce(SortedSetSelector.wrap(setDv, selector.sortedSetSelector), ctx, selector);
     return Optional.of(new MixedOrdinalLeafComparator(parent, dv, bracketPriority, converter));
   }
 
   private Optional<MixedLeafFieldComparator> createOrdComparatorForNullFieldType(
-      LeafReader reader, SortSelector selector, int bracketPriority, BsonValue nullMissingSortValue)
+      LeafReaderContext ctx,
+      SortSelector selector,
+      int bracketPriority,
+      BsonValue nullMissingSortValue)
       throws IOException {
-    @Nullable SortedDocValues dv = reader.getSortedDocValues(this.path);
+    @Nullable SortedDocValues dv = ctx.reader().getSortedDocValues(this.path);
     if (dv == null) {
       return Optional.empty();
     }
     return Optional.of(
         new MixedNullLeafComparator(
-            maybeReduce(dv, reader, selector), bracketPriority, nullMissingSortValue));
+            maybeReduce(dv, ctx, selector), bracketPriority, nullMissingSortValue));
   }
 
   private Optional<MixedLeafFieldComparator> createNumericLeaf(
       CompositeComparator parent,
-      LeafReader reader,
+      LeafReaderContext ctx,
       SortSelector selector,
       BiFunction<CompositeComparator, NumericDocValues, MixedLeafFieldComparator> factory)
       throws IOException {
-    @Nullable SortedNumericDocValues setDv = reader.getSortedNumericDocValues(this.path);
+    @Nullable SortedNumericDocValues setDv = ctx.reader().getSortedNumericDocValues(this.path);
     if (setDv == null) {
       return Optional.empty();
     }
     NumericDocValues dv = SortedNumericSelector.wrap(setDv, selector.numericSelector, Type.LONG);
-    return Optional.of(factory.apply(parent, maybeReduce(dv, reader, selector)));
+    return Optional.of(factory.apply(parent, maybeReduce(dv, ctx, selector)));
   }
 }

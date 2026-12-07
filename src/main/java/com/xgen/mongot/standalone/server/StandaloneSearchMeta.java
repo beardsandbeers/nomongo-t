@@ -44,18 +44,18 @@ final class StandaloneSearchMeta {
     var context = Context.current();
     try (var regexScope = RegexBudget.openScope();
         var cancellation = QueryCancellation.openScope(() -> checkCancellation(context))) {
-      var expression = new org.bson.BsonDocument();
-      expression.putAll(
-          StandaloneBson.document(request.getQueryBson().toByteArray(), 16 * 1024 * 1024, 100));
+      var expression =
+          StandaloneBson.document(request.getQueryBson().toByteArray(), 16 * 1024 * 1024, 100);
+      @Var Optional<String> defaultIndex = Optional.empty();
       if (!request.getTargetIndexId().isEmpty()) {
         LocalIndexCatalog.validateIndexId(request.getTargetIndexId());
         StandaloneAuthInterceptor.requireIndex(request.getTargetIndexId());
         var target = this.runtime.reads().describe(request.getTargetIndexId());
-        if (!expression.containsKey("index")) {
-          expression.put("index", new org.bson.BsonString(target.getName()));
-        }
+        defaultIndex = Optional.of(target.getName());
       }
-      var query = SearchQuery.fromBson(expression, FLAGS, this.runtime.searchQueryParseOptions());
+      var query =
+          SearchQuery.fromBson(
+              expression, FLAGS, this.runtime.searchQueryParseOptions(), defaultIndex);
       this.runtime.validateSearchQuery(query);
       if (request.getJoinIndexesCount() != 0
           && !StandaloneJoinPlanner.containsJoin(StandaloneJoinPlanner.operator(query))) {

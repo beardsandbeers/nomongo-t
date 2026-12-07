@@ -1,0 +1,854 @@
+package com.xgen.mongot.index.lucene.query;
+
+import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
+
+import com.sun.management.ThreadMXBean;
+import com.xgen.mongot.index.definition.SearchIndexDefinition;
+import com.xgen.mongot.index.definition.StoredSourceDefinition;
+import com.xgen.mongot.index.lucene.explain.ProfilingIndexSearcher;
+import com.xgen.mongot.index.lucene.explain.explainers.CollectorTimingFeatureExplainer;
+import com.xgen.mongot.index.lucene.explain.explainers.MetadataFeatureExplainer;
+import com.xgen.mongot.index.lucene.explain.profiler.QueryProfiler;
+import com.xgen.mongot.index.lucene.explain.tracing.Explain;
+import com.xgen.mongot.index.lucene.field.FieldName;
+import com.xgen.mongot.index.lucene.query.custom.ComputedDisjunction;
+import com.xgen.mongot.index.lucene.query.custom.WrappedQuery;
+import com.xgen.mongot.index.lucene.query.sort.comparator.ScopeFilters;
+import com.xgen.mongot.index.lucene.query.util.WrappedToParentBlockJoinQuery;
+import com.xgen.mongot.index.lucene.searcher.LuceneIndexSearcher;
+import com.xgen.mongot.index.lucene.util.LuceneDocumentIdEncoder;
+import com.xgen.mongot.index.query.ComputedFields;
+import com.xgen.mongot.index.query.sort.UserFieldSortOptions;
+import com.xgen.mongot.util.FieldPath;
+import com.xgen.testing.mongot.index.definition.SearchIndexDefinitionBuilder;
+import java.lang.management.ManagementFactory;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.lucene.document.Document;
+import org.apache.lucene.document.Field;
+import org.apache.lucene.document.StoredField;
+import org.apache.lucene.document.StringField;
+import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.NoMergePolicy;
+import org.apache.lucene.index.Term;
+import org.apache.lucene.queries.function.FunctionScoreQuery;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
+import org.apache.lucene.search.BoostQuery;
+import org.apache.lucene.search.ConstantScoreQuery;
+import org.apache.lucene.search.DocIdSetIterator;
+import org.apache.lucene.search.DoubleValuesSource;
+import org.apache.lucene.search.FieldDoc;
+import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.MatchAllDocsQuery;
+import org.apache.lucene.search.MatchNoDocsQuery;
+import org.apache.lucene.search.Query;
+import org.apache.lucene.search.ScoreMode;
+import org.apache.lucene.search.Sort;
+import org.apache.lucene.search.TermQuery;
+import org.apache.lucene.search.join.QueryBitSetProducer;
+import org.apache.lucene.search.join.ToParentBlockJoinQuery;
+import org.apache.lucene.store.ByteBuffersDirectory;
+import org.apache.lucene.util.BitSet;
+import org.bson.BsonBinary;
+import org.bson.BsonDateTime;
+import org.bson.BsonDocument;
+import org.bson.BsonInt32;
+import org.bson.BsonInt64;
+import org.bson.BsonNull;
+import org.bson.RawBsonDocument;
+import org.bson.codecs.BsonDocumentCodec;
+import org.junit.Test;
+import org.mockito.ArgumentMatchers;
+import org.mockito.Mockito;
+
+public class ComputedPredicateTest {
+  private static final String SOURCE = FieldName.StaticField.STORED_SOURCE.getLuceneFieldName();
+
+  private static ComputedBinding binding(String declarations, boolean prune, boolean cache)
+      throws Exception {
+    var definition =
+        SearchIndexDefinitionBuilder.from(SearchIndexDefinitionBuilder.VALID_INDEX)
+            .storedSource(StoredSourceDefinition.createIncludeAll())
+            .build();
+    return new ComputedBinding(
+        ComputedFields.parse(BsonDocument.parse(declarations)), definition, prune, cache);
+  }
+
+  private static Document document(String state, String source) {
+    var doc = new Document();
+    doc.add(new StringField("state", state, Field.Store.NO));
+    var raw =
+        new RawBsonDocument(BsonDocument.parse(source), new BsonDocumentCodec())
+            .getByteBuffer()
+            .asNIO();
+    byte[] bytes = new byte[raw.remaining()];
+    raw.get(bytes);
+    doc.add(new StoredField(SOURCE, bytes));
+    return doc;
+  }
+
+  @Test
+  public void values_warmedMemo_preservesFormulaAndOperandInError() throws Exception {
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      writer.addDocument(document("open", "{units:2}"));
+      writer.addDocument(document("open", "{units:[1]}"));
+      try (var reader = DirectoryReader.open(writer)) {
+        for (boolean memo : List.of(false, true)) {
+          var fields =
+              binding(
+                  "{amount:{$add:['$units',1,1,1,1,1,1]},"
+                      + "safe:{$cond:[false,{$add:['$units',1,1,1,1,1,1]},3]}}",
+                  false,
+                  memo);
+          var leaf = reader.leaves().getFirst();
+          var values = fields.values("amount", leaf);
+          var cold =
+              assertThrows(
+                  ComputedFields.EvaluationException.class,
+                  () -> fields.values("amount", leaf).get(1));
+          assertThat(cold)
+              .hasMessageThat()
+              .isEqualTo(
+                  "Error evaluating computed field amount: Computed fields require a scalar at"
+                      + " units");
+          assertThat(values.get(0).asNumber().intValue()).isEqualTo(8);
+          assertThat(
+                  assertThrows(ComputedFields.EvaluationException.class, () -> values.get(1))
+                      .getMessage())
+              .isEqualTo(cold.getMessage());
+          assertThat(fields.values("safe", leaf).get(1).asNumber().intValue()).isEqualTo(3);
+        }
+      }
+    }
+  }
+
+  @Test
+  public void read_opaqueTerminal_boundsAllocationAfterFetch() throws Exception {
+    var management = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+    var payload = new BsonBinary(new byte[1 << 20]);
+    var source =
+        new RawBsonDocument(
+            new BsonDocument("small", new BsonBinary(new byte[1]))
+                .append("large", payload)
+                .append("nested", new BsonDocument("value", payload)),
+            new BsonDocumentCodec());
+    for (String path : List.of("small", "large", "nested")) {
+      var segments = List.of(path);
+      var expectedType = source.get(path).getBsonType();
+      ComputedBinding.read(source, segments);
+      long before = management.getCurrentThreadAllocatedBytes();
+      var value = ComputedBinding.read(source, segments);
+      long allocated = management.getCurrentThreadAllocatedBytes() - before;
+      assertThat(value.getBsonType()).isEqualTo(expectedType);
+      assertThat(allocated).isLessThan(32_768L);
+    }
+  }
+
+  @Test
+  public void values_opaqueOperands_preserveNullArithmeticAndTypeErrors() throws Exception {
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      writer.addDocument(document("lot", "{value:{$binary:{base64:'AQI=',subType:'00'}}}"));
+      writer.addDocument(document("lot", "{value:{nested:1}}"));
+      writer.addDocument(document("lot", "{value:{$undefined:true}}"));
+      try (var reader = DirectoryReader.open(writer)) {
+        var fields =
+            binding(
+                "{absorbed:{$subtract:[null,'$value']},copy:'$value',"
+                    + "truth:{$cond:['$value',1,0]},equal:{$eq:['$value',1]}}",
+                false,
+                false);
+        var leaf = reader.leaves().getFirst();
+        var absorbed = fields.values("absorbed", leaf);
+        var copy = fields.values("copy", leaf);
+        for (int doc = 0; doc < 3; doc++) {
+          int target = doc;
+          assertThat(absorbed.get(target)).isEqualTo(BsonNull.VALUE);
+          var error =
+              assertThrows(ComputedFields.EvaluationException.class, () -> copy.get(target));
+          assertThat(error)
+              .hasMessageThat()
+              .contains("Unsupported " + List.of("BINARY", "DOCUMENT", "UNDEFINED").get(target));
+          assertThrows(
+              ComputedFields.EvaluationException.class,
+              () -> fields.values("truth", leaf).get(target));
+          assertThrows(
+              ComputedFields.EvaluationException.class,
+              () -> fields.values("equal", leaf).get(target));
+        }
+      }
+    }
+  }
+
+  @Test
+  public void search_threshold_countsDuplicateClausesAndScoresOnlyConfirmedTargets()
+      throws Exception {
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      writer.addDocument(document("skip", "{units:1}"));
+      writer.addDocument(document("open", "{units:2}"));
+      try (var reader = DirectoryReader.open(writer)) {
+        var searcher = new IndexSearcher(reader);
+        var visits = new ArrayList<Integer>();
+        var expression =
+            new ComputedPredicate(
+                binding("{v:'$units'}", false, false),
+                "v",
+                new MatchAllDocsQuery(),
+                value -> {
+                  visits.add(value.asNumber().intValue());
+                  return true;
+                });
+        var boosted = new BoostQuery(expression, 2);
+        var physical = new TermQuery(new Term("state", "skip"));
+        var clauses = List.<Query>of(boosted, boosted, physical);
+        var gate = new TermQuery(new Term("state", "open"));
+        for (int threshold : List.of(1, 2, 3)) {
+          visits.clear();
+          var group = new ComputedDisjunction(clauses, threshold, 1f);
+          var query =
+              new BooleanQuery.Builder()
+                  .add(gate, BooleanClause.Occur.FILTER)
+                  .add(group, BooleanClause.Occur.MUST)
+                  .build();
+          var hits = searcher.search(query, 2).scoreDocs;
+          if (threshold == 3) {
+            assertThat(hits).isEmpty();
+            assertThat(visits).isEmpty();
+          } else {
+            assertThat(hits).hasLength(1);
+            assertThat(hits[0].score).isEqualTo(4f);
+            assertThat(visits).containsExactly(2, 2);
+          }
+        }
+        visits.clear();
+        var group = new ComputedDisjunction(clauses, 1, 0.25f);
+        var scored =
+            new BooleanQuery.Builder()
+                .add(gate, BooleanClause.Occur.FILTER)
+                .add(group, BooleanClause.Occur.MUST)
+                .build();
+        var hit = searcher.search(scored, 1).scoreDocs[0];
+        assertThat(hit.score).isEqualTo(2.5f);
+        assertThat(searcher.explain(scored, hit.doc).getValue().floatValue()).isEqualTo(2.5f);
+        assertThat(visits).doesNotContain(1);
+      }
+    }
+  }
+
+  @Test
+  public void scoreDetailsOnlyConfirmEligibleDocuments() throws Exception {
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      writer.addDocument(document("child", "{units:0}"));
+      writer.addDocument(document("parent", "{units:0}"));
+      writer.addDocument(document("excluded", "{units:[1]}"));
+      writer.addDocument(document("child", "{units:3}"));
+      writer.addDocument(document("parent", "{}"));
+      writer.addDocument(document("child", "{units:[2]}"));
+      writer.addDocument(document("parent", "{}"));
+      try (var reader = DirectoryReader.open(writer)) {
+        var searcher = new IndexSearcher(reader);
+        var fields = binding("{key:'$units'}", false, false);
+        var pred =
+            new ComputedPredicate(
+                fields,
+                "key",
+                new MatchAllDocsQuery(),
+                v -> v.isNumber() && v.asNumber().intValue() > 0);
+        var parent = new TermQuery(new Term("state", "parent"));
+        var child =
+            new BooleanQuery.Builder()
+                .add(new TermQuery(new Term("state", "child")), BooleanClause.Occur.FILTER)
+                .add(pred, BooleanClause.Occur.MUST)
+                .build();
+        var join =
+            new WrappedToParentBlockJoinQuery(
+                child,
+                new QueryBitSetProducer(parent),
+                org.apache.lucene.search.join.ScoreMode.Max);
+        var optional =
+            new BooleanQuery.Builder()
+                .add(parent, BooleanClause.Occur.MUST)
+                .add(pred, BooleanClause.Occur.SHOULD)
+                .build();
+        assertThat(searcher.explain(ScoreDetailsWrappedQuery.wrap(optional), 1).isMatch()).isTrue();
+        var expectedScores =
+            Map.of(
+                join,
+                1f,
+                new WrappedQuery(join, Optional.of(FieldPath.parse("compound.must"))),
+                1f,
+                new BoostQuery(join, 7f),
+                7f,
+                new ConstantScoreQuery(join),
+                1f,
+                new FunctionScoreQuery(join, DoubleValuesSource.constant(4)),
+                4f);
+        for (var entry : expectedScores.entrySet()) {
+          var wrapped = ScoreDetailsWrappedQuery.wrap(entry.getKey());
+          assertThat(searcher.explain(wrapped, 1).isMatch()).isFalse();
+          var detail = searcher.explain(wrapped, 4);
+          assertThat(detail.isMatch()).isTrue();
+          assertThat(detail.getValue().floatValue()).isEqualTo(entry.getValue());
+          assertThrows(
+              ComputedFields.EvaluationException.class, () -> searcher.explain(wrapped, 6));
+        }
+      }
+    }
+  }
+
+  @Test
+  public void oneBoundaryLookupPerVisitedParentBlock() throws Exception {
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      for (int i = 0; i < 128; i++) writer.addDocument(document("child", "{}"));
+      writer.addDocument(document("parent", "{units:1}"));
+      writer.addDocument(document("child", "{}"));
+      writer.addDocument(document("parent", "{units:0}"));
+      try (var reader = DirectoryReader.open(writer)) {
+        var searcher = new IndexSearcher(reader);
+        var parent = new TermQuery(new Term("state", "parent"));
+        var fields = binding("{v:'$units'}", false, false);
+        var pred = new ComputedPredicate(fields, "v", parent, v -> v.asInt32().getValue() > 0);
+        var bits = Mockito.mock(BitSet.class);
+        var lookups = new AtomicInteger();
+        Mockito.when(bits.nextSetBit(ArgumentMatchers.anyInt()))
+            .thenAnswer(
+                call -> {
+                  lookups.incrementAndGet();
+                  return (int) call.getArgument(0) <= 128 ? 128 : 130;
+                });
+        var joined =
+            ComputedParentJoin.create(
+                pred,
+                leaf -> bits,
+                SingleQueryContext.createQueryRoot(reader).withComputed(Optional.of(fields)));
+        assertThat(searcher.count(joined)).isEqualTo(128);
+        assertThat(lookups.get()).isEqualTo(2);
+      }
+    }
+  }
+
+  @Test
+  public void productiveRetiredAccessorsCannotStarveLaterBatches() throws Exception {
+    var stats = new ComputedBinding.Stats();
+    var fields =
+        new ComputedBinding(
+            ComputedFields.parse(BsonDocument.parse("{v:{$add:['$units',1,1,1,1,1,1]}}")),
+            SearchIndexDefinitionBuilder.from(SearchIndexDefinitionBuilder.VALID_INDEX)
+                .storedSource(StoredSourceDefinition.createIncludeAll())
+                .build(),
+            false,
+            true,
+            stats);
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      for (int i = 0; i < 1025; i++) writer.addDocument(document("open", "{units:" + i + "}"));
+      try (var reader = DirectoryReader.open(writer)) {
+        var leaf = reader.leaves().getFirst();
+        for (int batch = 0; batch < 4; batch++) {
+          var values = fields.values("v", leaf);
+          for (int i = 1; i <= 1024; i++) {
+            values.get(0);
+            values.get(i);
+          }
+        }
+        var values = fields.values("v", leaf);
+        values.get(0);
+        values.get(1024);
+        values.get(0);
+        long before = stats.hits.sum();
+        assertThat(values.get(1024).asNumber().intValue()).isEqualTo(1030);
+        assertThat(stats.hits.sum()).isGreaterThan(before);
+      }
+    }
+  }
+
+  @Test
+  public void allPlansPreserveCandidatesErrorsAndTruthAcrossLeaves() throws Exception {
+    try (var dir = new ByteBuffersDirectory();
+        var writer =
+            new IndexWriter(dir, new IndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE))) {
+      // The first leaf contains no stored source column at all.
+      writer.addDocument(List.of(new StringField("state", "open", Field.Store.NO)));
+      writer.commit();
+      writer.addDocument(document("closed", "{units:[1]}"));
+      writer.addDocument(document("remove", "{units:[1]}"));
+      for (int i = 0; i < 80; i++) {
+        writer.addDocument(document("open", i % 2 == 0 ? "{units:2}" : "{units:0}"));
+      }
+      writer.deleteDocuments(new Term("state", "remove"));
+      try (var reader = DirectoryReader.open(writer)) {
+        var searcher = new IndexSearcher(reader);
+        for (boolean prune : List.of(false, true)) {
+          for (boolean cache : List.of(false, true)) {
+            var fields =
+                binding("{v:{$multiply:[{$ifNull:['$units',1]},1,2,1,1,1]}}", prune, cache);
+            var pred =
+                new ComputedPredicate(
+                    fields, "v", new MatchAllDocsQuery(), v -> v.asNumber().intValue() > 0);
+            var selected =
+                new BooleanQuery.Builder()
+                    .add(pred, BooleanClause.Occur.MUST)
+                    .add(new TermQuery(new Term("state", "open")), BooleanClause.Occur.FILTER)
+                    .build();
+            assertThat(searcher.count(selected)).isEqualTo(41);
+            assertThat(searcher.search(selected, 1).scoreDocs[0].score).isEqualTo(1f);
+            assertThrows(ComputedFields.EvaluationException.class, () -> searcher.count(pred));
+            var weight = searcher.createWeight(pred, ScoreMode.COMPLETE, 1);
+            assertThat(weight.scorer(reader.leaves().getLast()).twoPhaseIterator()).isNotNull();
+            assertThat(weight.isCacheable(reader.leaves().getLast())).isFalse();
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  public void constantRewriteRespectsScopeAndDefersReachedErrors() throws Exception {
+    var fields = binding("{fixed:{$cond:[true,42,'$unused']},bad:{$divide:[2,0]}}", true, false);
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      writer.addDocument(document("closed", "{}"));
+      try (var reader = DirectoryReader.open(writer)) {
+        var searcher = new IndexSearcher(reader);
+        var scope = new TermQuery(new Term("state", "open"));
+        var keep = new ComputedPredicate(fields, "fixed", scope, v -> true);
+        assertThat(searcher.count(keep)).isEqualTo(0);
+        assertThat(searcher.rewrite(new ComputedPredicate(fields, "fixed", scope, v -> false)))
+            .isInstanceOf(MatchNoDocsQuery.class);
+        assertThat(searcher.count(new ComputedPredicate(fields, "bad", scope, v -> true)))
+            .isEqualTo(0);
+      }
+    }
+  }
+
+  @Test
+  public void childSelectorConfirmsOnlyInsideTheRequestedBlock() throws Exception {
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      writer.addDocument(document("child", "{units:[1]}"));
+      writer.addDocument(document("parent", "{}"));
+      writer.addDocument(document("child", "{units:5}"));
+      writer.addDocument(document("parent", "{}"));
+      writer.addDocument(document("child", "{units:[2]}"));
+      writer.addDocument(document("parent", "{}"));
+      try (var reader = DirectoryReader.open(writer)) {
+        var searcher = new IndexSearcher(reader);
+        var leaf = reader.leaves().getFirst();
+        var fields = binding("{v:'$units'}", false, false);
+        var pred =
+            new ComputedPredicate(
+                fields,
+                "v",
+                new TermQuery(new Term("state", "child")),
+                v -> v.asNumber().intValue() > 0);
+        var weight = searcher.createWeight(pred, ScoreMode.COMPLETE_NO_SCORES, 1);
+        var scope =
+            ScopeFilters.withinBlocks(
+                new QueryBitSetProducer(new TermQuery(new Term("state", "parent"))), weight);
+        var children = scope.source().open(leaf);
+        assertThat(children.next(2, 3)).isEqualTo(2);
+        assertThat(children.next(3, 3)).isEqualTo(DocIdSetIterator.NO_MORE_DOCS);
+        assertThrows(ComputedFields.EvaluationException.class, () -> children.next(4, 5));
+      }
+    }
+  }
+
+  @Test
+  public void scopedSort_parentPredicate_doesNotReadLaterParents() throws Exception {
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      writer.addDocument(document("child", "{}"));
+      writer.addDocument(document("parent", "{units:0}"));
+      writer.addDocument(document("child", "{}"));
+      writer.addDocument(document("parent", "{units:[2]}"));
+      try (var reader = DirectoryReader.open(writer)) {
+        var searcher = new IndexSearcher(reader);
+        var parent = new TermQuery(new Term("state", "parent"));
+        var parents = new QueryBitSetProducer(parent);
+        var fields = binding("{v:'$units'}", false, false);
+        var filter =
+            new ComputedPredicate(fields, "v", parent, value -> value.asInt32().getValue() > 0);
+        var childrenQuery =
+            ComputedParentJoin.create(
+                filter,
+                parents,
+                SingleQueryContext.createQueryRoot(reader).withComputed(Optional.of(fields)));
+        var weight =
+            searcher.createWeight(searcher.rewrite(childrenQuery), ScoreMode.COMPLETE_NO_SCORES, 1);
+        var children =
+            ScopeFilters.withinBlocks(parents, weight).source().open(reader.leaves().getFirst());
+        assertThat(children.next(0, 1)).isEqualTo(DocIdSetIterator.NO_MORE_DOCS);
+        assertThrows(ComputedFields.EvaluationException.class, () -> children.next(2, 3));
+      }
+    }
+  }
+
+  @Test
+  public void scoredParentJoinAlsoConfirmsOnlySelectedParentsAndPreservesBoost() throws Exception {
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      writer.addDocument(document("selected", "{}"));
+      writer.addDocument(document("parent", "{units:0}"));
+      writer.addDocument(document("other", "{}"));
+      writer.addDocument(document("parent", "{units:[2]}"));
+      writer.addDocument(document("selected", "{}"));
+      writer.addDocument(document("selected", "{}"));
+      writer.addDocument(document("parent", "{units:3}"));
+      try (var reader = DirectoryReader.open(writer)) {
+        var searcher = new IndexSearcher(reader);
+        var parent = new TermQuery(new Term("state", "parent"));
+        var fields = binding("{v:'$units'}", false, false);
+        var pred =
+            new BoostQuery(
+                new ComputedPredicate(fields, "v", parent, v -> v.asNumber().intValue() > 0), 7f);
+        var joined =
+            ComputedParentJoin.create(
+                pred,
+                new QueryBitSetProducer(parent),
+                SingleQueryContext.createQueryRoot(reader).withComputed(Optional.of(fields)));
+        var selected =
+            new BooleanQuery.Builder()
+                .add(joined, BooleanClause.Occur.MUST)
+                .add(new TermQuery(new Term("state", "selected")), BooleanClause.Occur.FILTER)
+                .build();
+        var hits = searcher.search(selected, 10).scoreDocs;
+        assertThat(hits).hasLength(2);
+        assertThat(hits[0].doc).isEqualTo(4);
+        assertThat(hits[1].doc).isEqualTo(5);
+        assertThat(hits[0].score).isEqualTo(7f);
+        assertThat(hits[1].score).isEqualTo(7f);
+        assertThat(searcher.explain(selected, 4).getValue().floatValue()).isEqualTo(7f);
+      }
+    }
+  }
+
+  @Test
+  public void splitSiblingsCountAndPageUsingOnlyQualifiedChildren() throws Exception {
+    var definition = SearchIndexDefinitionBuilder.VALID_INDEX.toBson();
+    definition.put(
+        "mappings",
+        BsonDocument.parse(
+            "{dynamic:false,fields:{lots:{type:'embeddedDocuments',storedSource:true}}}"));
+    var index = SearchIndexDefinition.fromBson(definition);
+    var rootTerm = HasRootQueryFactory.ROOT_DOCUMENTS_QUERY.getTerm();
+    var owner = FieldPath.parse("lots");
+    var childScope = (TermQuery) EmbeddedDocumentQueryFactory.parentFilter(Optional.of(owner));
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      // The first parent splits the two qualifying conditions. The second matches twice.
+      // Its smaller, ineligible sibling must not become its ascending sort key.
+      writer.addDocuments(
+          List.of(
+              tagged(childScope.getTerm(), "open", 1),
+              tagged(childScope.getTerm(), "closed", 12),
+              tagged(rootTerm, "parent", 0)));
+      writer.addDocuments(
+          List.of(
+              tagged(childScope.getTerm(), "open", 15),
+              tagged(childScope.getTerm(), "open", 11),
+              tagged(childScope.getTerm(), "closed", 1),
+              tagged(rootTerm, "parent", 0)));
+      writer.addDocuments(
+          List.of(tagged(childScope.getTerm(), "open", 8), tagged(rootTerm, "parent", 0)));
+      writer.addDocument(tagged(rootTerm, "parent", 0));
+      try (var reader = DirectoryReader.open(writer)) {
+        var searcher = new IndexSearcher(reader);
+        for (boolean prune : List.of(false, true)) {
+          for (boolean memoize : List.of(false, true)) {
+            var fields =
+                new ComputedBinding(
+                    ComputedFields.parse(
+                        BsonDocument.parse("{'lots.key':{$add:['$lots.units',1,1,1,1,1,1]}}")),
+                    index,
+                    prune,
+                    memoize);
+            var key = FieldPath.parse("lots.key");
+            var child =
+                new BooleanQuery.Builder()
+                    .add(new TermQuery(new Term("state", "open")), BooleanClause.Occur.FILTER)
+                    .add(
+                        new ComputedPredicate(
+                            fields, key.toString(), childScope, v -> v.asNumber().intValue() >= 14),
+                        BooleanClause.Occur.FILTER)
+                    .build();
+            var parents =
+                new ToParentBlockJoinQuery(
+                    child,
+                    HasRootQueryFactory.ROOT_BIT_SET_PRODUCER,
+                    org.apache.lucene.search.join.ScoreMode.None);
+            assertThat(searcher.count(parents)).isEqualTo(2);
+            var sort =
+                new Sort(
+                    fields.scopedSort(key, UserFieldSortOptions.DEFAULT_ASC, owner, child, reader));
+            var first = (FieldDoc) searcher.search(parents, 1, sort).scoreDocs[0];
+            assertThat(first.doc).isEqualTo(8);
+            assertThat(first.fields[0]).isEqualTo(new BsonInt64(14));
+            var second = (FieldDoc) searcher.searchAfter(first, parents, 1, sort).scoreDocs[0];
+            assertThat(second.doc).isEqualTo(6);
+            assertThat(second.fields[0]).isEqualTo(new BsonInt64(17));
+            assertThat(searcher.searchAfter(second, parents, 1, sort).scoreDocs).isEmpty();
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  public void scopedSort_explicitNullAndMissing_preservesSelectorOrder() throws Exception {
+    var definition = SearchIndexDefinitionBuilder.VALID_INDEX.toBson();
+    definition.put(
+        "mappings",
+        BsonDocument.parse("{fields:{lots:{type:'embeddedDocuments',storedSource:true}}}"));
+    var index = SearchIndexDefinition.fromBson(definition);
+    var scope = FieldPath.parse("lots");
+    var child = (TermQuery) EmbeddedDocumentQueryFactory.parentFilter(Optional.of(scope));
+    var roots = HasRootQueryFactory.ROOT_DOCUMENTS_QUERY;
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      for (String source : List.of("{}", "{units:null}")) {
+        var other = document("lot", source);
+        other.add(new StringField(child.getTerm().field(), child.getTerm().text(), Field.Store.NO));
+        writer.addDocuments(
+            List.of(
+                other, tagged(child.getTerm(), "lot", 4), tagged(roots.getTerm(), "auction", 0)));
+      }
+      try (var reader = DirectoryReader.open(writer)) {
+        var searcher = new IndexSearcher(reader);
+        var binding =
+            new ComputedBinding(
+                ComputedFields.parse(BsonDocument.parse("{'lots.rank':'$lots.units'}")),
+                index,
+                false,
+                false);
+        var options = UserFieldSortOptions.DEFAULT_ASC;
+        var rank = FieldPath.parse("lots.rank");
+        for (var order : List.of(options, options.invert())) {
+          var sort = new Sort(binding.scopedSort(rank, order, scope, child, reader));
+          var hits = searcher.search(roots, 2, sort).scoreDocs;
+          assertThat(hits).hasLength(2);
+          assertThat(hits[0].doc).isEqualTo(order == options ? 5 : 2);
+          for (var hit : hits) {
+            assertThat(((FieldDoc) hit).fields[0])
+                .isEqualTo(
+                    hit.doc == 5
+                        ? options.nullEmptySortPosition().getNullMissingSortValue()
+                        : new BsonInt64(4));
+          }
+        }
+      }
+    }
+  }
+
+  private static Document tagged(Term scope, String state, int units) {
+    var result = document(state, "{units:" + units + "}");
+    result.add(new StringField(scope.field(), scope.text(), Field.Store.NO));
+    return result;
+  }
+
+  @Test
+  public void guardedSourceReadsAndDiscardedCacheBudgets() throws Exception {
+    var expr =
+        ComputedFields.parse(
+            BsonDocument.parse(
+                "{cold:{$add:['$units',1,1,1,1,1,1]},"
+                    + " guarded:{$cond:[true,42,{$add:['$units',1,1,1,1,1,1]}]}}"));
+    var stats = new ComputedBinding.Stats();
+    var fields =
+        new ComputedBinding(
+            expr,
+            SearchIndexDefinitionBuilder.from(SearchIndexDefinitionBuilder.VALID_INDEX)
+                .storedSource(StoredSourceDefinition.createIncludeAll())
+                .build(),
+            false,
+            true,
+            stats);
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      for (int i = 0; i < 1024; i++) writer.addDocument(document("any", "{units:" + i + "}"));
+      try (var reader = DirectoryReader.open(writer)) {
+        var leaf = reader.leaves().getFirst();
+        assertThat(fields.values("guarded", leaf).get(0)).isEqualTo(new BsonInt32(42));
+        assertThat(stats.reads.sum()).isEqualTo(0);
+        // Each separate accessor sees unique keys until its hit rate disables its table.
+        // Together they would exhaust the shared request budget if it were never refunded.
+        for (int i = 0; i < 5; i++) {
+          var values = fields.values("cold", leaf);
+          for (int doc = 0; doc < 1024; doc++) values.get(doc);
+        }
+        var values = fields.values("cold", leaf);
+        values.get(0);
+        values.get(1);
+        values.get(0);
+        values.get(1);
+        assertThat(stats.hits.sum()).isEqualTo(1);
+      }
+    }
+  }
+
+  @Test
+  public void getScoreDetails_profiledPages_preservesScoresAndOperatorPaths() throws Exception {
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      writer.addDocument(document("lot", "{units:2}"));
+      writer.addDocument(document("lot", "{units:3}"));
+      try (var reader = DirectoryReader.open(writer)) {
+        var profiler = new QueryProfiler();
+        var searcher =
+            new ProfilingIndexSearcher(
+                LuceneIndexSearcher.create(
+                    reader,
+                    Optional::empty,
+                    Optional.empty(),
+                    Optional.empty(),
+                    false,
+                    false,
+                    Optional.empty()),
+                profiler,
+                new CollectorTimingFeatureExplainer(),
+                new MetadataFeatureExplainer());
+        var path = FieldPath.parse("compound.filter");
+        var predicate =
+            new WrappedQuery(
+                new ComputedPredicate(
+                    binding("{v:'$units'}", false, false),
+                    "v",
+                    new MatchAllDocsQuery(),
+                    v -> v.asNumber().intValue() > 0),
+                Optional.of(path));
+        var query =
+            new BooleanQuery.Builder()
+                .add(predicate, BooleanClause.Occur.FILTER)
+                .add(
+                    new WrappedQuery(
+                        new TermQuery(new Term("state", "lot")),
+                        Optional.of(FieldPath.parse("compound.must"))),
+                    BooleanClause.Occur.MUST)
+                .build();
+        var first = searcher.search(query, 1).scoreDocs[0];
+        var plan = profiler.explainInformation(Explain.Verbosity.QUERY_PLANNER).getFirst().toBson();
+        assertThat(plan.toJson()).contains(path.toString());
+        assertThat(plan.toJson()).contains("compound.must");
+        var wrapped = ScoreDetailsWrappedQuery.wrap(query);
+        assertThat(searcher.explain(wrapped, first.doc).getValue().floatValue())
+            .isEqualTo(first.score);
+        var second = searcher.searchAfter(first, query, 1).scoreDocs[0];
+        assertThat(second.doc).isNotEqualTo(first.doc);
+        assertThat(searcher.explain(wrapped, second.doc).getValue().floatValue())
+            .isEqualTo(second.score);
+        for (var batch : profiler.explainInformation(Explain.Verbosity.QUERY_PLANNER)) {
+          assertThat(batch.toBson()).isEqualTo(plan);
+        }
+        var threshold = new ComputedDisjunction(List.of(query, new MatchAllDocsQuery()), 2, 1f);
+        assertThat(searcher.search(threshold, 1).scoreDocs[0].score).isEqualTo(first.score + 1);
+        var thresholdPlan =
+            profiler
+                .explainInformation(Explain.Verbosity.QUERY_PLANNER)
+                .getLast()
+                .toBson()
+                .toJson();
+        assertThat(thresholdPlan).contains(path.toString());
+        assertThat(thresholdPlan).contains("minimumShouldMatch");
+      }
+    }
+  }
+
+  @Test
+  public void createWeight_dictionaryLimit_preservesEligibleHitsAndBoost() throws Exception {
+    try (var dir = new ByteBuffersDirectory();
+        var writer =
+            new IndexWriter(dir, new IndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE))) {
+      for (int count : List.of(64, 65)) {
+        for (int i = 0; i < count; i++) {
+          var doc = document(i % 2 == 0 ? "open" : "closed", "{_id:" + i + "}");
+          doc.add(
+              LuceneDocumentIdEncoder.documentIdField(
+                  LuceneDocumentIdEncoder.encodeDocumentId(new BsonInt32(i))));
+          writer.addDocument(doc);
+        }
+        writer.commit();
+      }
+      try (var reader = DirectoryReader.open(writer)) {
+        var fields = binding("{v:'$_id'}", true, false);
+        var even = new TermQuery(new Term("state", "open"));
+        var predicate =
+            new ComputedPredicate(fields, "v", even, v -> v.asNumber().intValue() >= 62);
+        assertThat(
+                fields.dictionaryFilter(
+                    "v", reader.leaves().getFirst(), v -> v.asNumber().intValue() >= 62))
+            .isPresent();
+        assertThat(
+                fields.dictionaryFilter(
+                    "v", reader.leaves().getLast(), v -> v.asNumber().intValue() >= 62))
+            .isEmpty();
+        var hits = new IndexSearcher(reader).search(new BoostQuery(predicate, 5f), 10).scoreDocs;
+        assertThat(java.util.Arrays.stream(hits).map(h -> h.doc).toList())
+            .containsExactly(62, 126, 128);
+        for (var hit : hits) {
+          assertThat(hit.score).isEqualTo(5f);
+        }
+      }
+    }
+  }
+
+  @Test
+  public void dictionaryRewriteKeepsLeafLocalIdsAndTermTypes() throws Exception {
+    try (var dir = new ByteBuffersDirectory();
+        var writer =
+            new IndexWriter(dir, new IndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE))) {
+      for (int id = 1; id < 7; id++) {
+        var doc = document("open", "{_id:" + id + "}");
+        var value = LuceneDocumentIdEncoder.encodeDocumentId(new BsonInt32(id));
+        doc.add(LuceneDocumentIdEncoder.documentIdField(value));
+        writer.addDocument(doc);
+        if (id == 3) {
+          writer.commit();
+        }
+      }
+      try (var reader = DirectoryReader.open(writer)) {
+        var searcher = new IndexSearcher(reader);
+        for (boolean pruning : List.of(false, true)) {
+          var fields = binding("{v:{$multiply:['$_id',2]}}", pruning, false);
+          var pred =
+              new ComputedPredicate(
+                  fields, "v", new MatchAllDocsQuery(), v -> v.asNumber().intValue() >= 10);
+          var weight = searcher.createWeight(pred, ScoreMode.COMPLETE, 3);
+          if (pruning) {
+            assertThat(weight.scorerSupplier(reader.leaves().getFirst())).isNull();
+          }
+          var hits = searcher.search(new BoostQuery(pred, 3), 10).scoreDocs;
+          assertThat(hits).hasLength(2);
+          assertThat(hits[0].doc).isEqualTo(4);
+          assertThat(hits[0].score).isEqualTo(3f);
+        }
+      }
+    }
+  }
+
+  @Test
+  public void virtualDateValuesHaveLeafLocalDocumentIdsAndLosslessMilliseconds() throws Exception {
+    var reads = new AtomicInteger();
+    var dates =
+        ComputedBinding.dateValues(
+            doc -> {
+              reads.incrementAndGet();
+              return doc == 3 ? new BsonDateTime(Long.MAX_VALUE) : BsonNull.VALUE;
+            },
+            5);
+    assertThat(dates.advanceExact(1)).isFalse();
+    assertThat(dates.advance(3)).isEqualTo(3);
+    assertThat(dates.longValue()).isEqualTo(Long.MAX_VALUE);
+    assertThat(dates.nextDoc()).isEqualTo(DocIdSetIterator.NO_MORE_DOCS);
+    assertThat(reads.get()).isEqualTo(3);
+  }
+}

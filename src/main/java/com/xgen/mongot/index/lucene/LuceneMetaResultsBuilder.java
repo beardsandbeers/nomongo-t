@@ -13,6 +13,7 @@ import com.xgen.mongot.index.lucene.facet.TokenFacetSparseRouting;
 import com.xgen.mongot.index.lucene.facet.TokenFacetsStateCache;
 import com.xgen.mongot.index.lucene.facet.TokenSsdvFacetState;
 import com.xgen.mongot.index.lucene.field.FieldName;
+import com.xgen.mongot.index.lucene.query.ComputedBinding;
 import com.xgen.mongot.index.lucene.query.LuceneSearchQueryFactoryDistributor;
 import com.xgen.mongot.index.lucene.searcher.LuceneIndexSearcher;
 import com.xgen.mongot.index.query.CollectorQuery;
@@ -88,7 +89,8 @@ class LuceneMetaResultsBuilder {
       FacetsCollector collector,
       CollectorQuery collectorQuery,
       boolean concurrentSearch,
-      boolean embeddedScopedFacetsEnabled)
+      boolean embeddedScopedFacetsEnabled,
+      Optional<ComputedBinding> computed)
       throws IOException, InterruptedException, InvalidQueryException {
 
     // Ensure that we have an exact count.
@@ -150,7 +152,8 @@ class LuceneMetaResultsBuilder {
                         searcherReference,
                         scopedStringDefs,
                         collector,
-                        embeddedScopedFacetsEnabled),
+                        embeddedScopedFacetsEnabled,
+                        computed),
                     getBoundaryFacetResults(
                         unscopedBoundaryDefs,
                         collector,
@@ -161,7 +164,8 @@ class LuceneMetaResultsBuilder {
                         searcherReference,
                         scopedBoundaryDefs,
                         collector,
-                        embeddedScopedFacetsEnabled))
+                        embeddedScopedFacetsEnabled,
+                        computed))
                 .flatMap(map -> map.entrySet().stream())
                 .collect(CollectionUtils.toMapUnsafe(Map.Entry::getKey, Map.Entry::getValue));
 
@@ -550,7 +554,8 @@ class LuceneMetaResultsBuilder {
       LuceneIndexSearcherReference searcherReference,
       Map<String, FacetDefinition.StringFacetDefinition> scopedStringDefinitions,
       FacetsCollector resultParentHits,
-      boolean embeddedScopedFacetsEnabled)
+      boolean embeddedScopedFacetsEnabled,
+      Optional<ComputedBinding> computed)
       throws IOException, InvalidQueryException {
     if (scopedStringDefinitions.isEmpty()) {
       return Map.of();
@@ -569,7 +574,7 @@ class LuceneMetaResultsBuilder {
         scopedStringDefinitions.entrySet()) {
       Optional<EmbeddedScopedStringFacetCounter.ScopedCounts> scopedCounts =
           EmbeddedScopedStringFacetCounter.count(
-              searcher, scopedQueryFactory, entry.getValue(), resultParentHits);
+              searcher, scopedQueryFactory, entry.getValue(), resultParentHits, computed);
       if (scopedCounts.isEmpty()) {
         result.put(entry.getKey(), new FacetInfo(List.of()));
         continue;
@@ -605,7 +610,8 @@ class LuceneMetaResultsBuilder {
       LuceneIndexSearcherReference searcherReference,
       Map<String, FacetDefinition.BoundaryFacetDefinition<?>> scopedBoundaryDefinitions,
       FacetsCollector resultParentHits,
-      boolean embeddedScopedFacetsEnabled)
+      boolean embeddedScopedFacetsEnabled,
+      Optional<ComputedBinding> computed)
       throws IOException, InvalidQueryException {
     if (scopedBoundaryDefinitions.isEmpty()) {
       return Map.of();
@@ -625,7 +631,12 @@ class LuceneMetaResultsBuilder {
       FacetDefinition.BoundaryFacetDefinition<?> definition = entry.getValue();
       ParentDedupedLongRangeFacetCounts counts =
           EmbeddedScopedBoundaryFacetCounter.count(
-                  searcher, scopedQueryFactory, this.facetContext, definition, resultParentHits)
+                  searcher,
+                  scopedQueryFactory,
+                  this.facetContext,
+                  definition,
+                  resultParentHits,
+                  computed)
               .counts();
 
       List<FacetBucket> buckets = new ArrayList<>();

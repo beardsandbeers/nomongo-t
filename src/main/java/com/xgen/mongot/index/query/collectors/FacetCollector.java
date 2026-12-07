@@ -147,7 +147,7 @@ public record FacetCollector(
   @Override
   public BsonValue collectorToBson() {
     return BsonDocumentBuilder.builder()
-        .field(Fields.OPERATOR, this.operator)
+        .fieldOmitDefaultValue(Fields.OPERATOR, this.operator)
         .field(Fields.FACETS_10K, this.facetDefinitions)
         .build();
   }

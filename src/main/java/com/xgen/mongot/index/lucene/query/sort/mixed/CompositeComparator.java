@@ -134,7 +134,7 @@ class CompositeComparator extends FieldComparator<BsonValue> {
     for (MixedFieldComparator comparator : this.comparators) {
       Optional<MixedLeafFieldComparator> leaf =
           comparator.getLeaf(
-              this, reader, SortUtil.getBracketPriority(comparator.getBsonType(), nullPosition));
+              this, context, SortUtil.getBracketPriority(comparator.getBsonType(), nullPosition));
       leaf.ifPresent(children::add);
     }
     if (children.isEmpty()) {

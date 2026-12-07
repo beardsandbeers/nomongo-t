@@ -30,7 +30,9 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import org.bson.BsonDocument;
+import org.bson.BsonDouble;
 import org.bson.BsonInt32;
+import org.bson.BsonInt64;
 import org.bson.BsonString;
 import org.bson.BsonTimestamp;
 import org.bson.BsonValue;
@@ -223,6 +225,23 @@ public class AutoEmbeddingSortedIdCollectionScannerTest {
     assertThat(events.get(0).getDocumentId()).isEqualTo(new BsonInt32(3));
     assertThat(events.get(1).getEventType()).isEqualTo(DocumentEvent.EventType.DELETE);
     assertThat(events.get(1).getDocumentId()).isEqualTo(new BsonInt32(7));
+  }
+
+  @Test
+  public void sortMergeEvents_adjacentLongAndDoubleIds_emitSeparateDeleteAndInsert() {
+    var scanner = newCollectionIndexScanner();
+    var staleId = new BsonDouble(1L << 53);
+    var sourceId = new BsonInt64((1L << 53) + 1);
+    var source = raw(new BsonDocument("_id", sourceId));
+    var stale = raw(new BsonDocument("_id", staleId));
+
+    var events = scanner.sortMergeEvents(List.of(source), List.of(stale));
+
+    assertThat(events).hasSize(2);
+    assertThat(events.get(0).getEventType()).isEqualTo(DocumentEvent.EventType.DELETE);
+    assertThat(events.get(0).getDocumentId()).isEqualTo(staleId);
+    assertThat(events.get(1).getEventType()).isEqualTo(DocumentEvent.EventType.INSERT);
+    assertThat(events.get(1).getDocumentId()).isEqualTo(sourceId);
   }
 
   /**

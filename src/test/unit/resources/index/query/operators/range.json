@@ -1,6 +1,10 @@
 {
   "valid": [
     {
+      "description": "mixed adjacent native bounds",
+      "value": {"path": "point", "gte": {"$numberDouble": "9007199254740992.0"}, "lt": {"$numberLong": "9007199254740993"}}
+    },
+    {
       "description": "doesNotAffect",
       "value": {
         "path": "point",
@@ -134,6 +138,11 @@
     }
   ],
   "invalid": [
+    {
+      "description": "reversed mixed adjacent native bounds",
+      "value": {"path": "point", "gte": {"$numberLong": "9007199254740993"}, "lte": {"$numberDouble": "9007199254740992.0"}},
+      "errorMessageContains": "must not be greater"
+    },
     {
       "description": "GeoJSON bounds",
       "value": {

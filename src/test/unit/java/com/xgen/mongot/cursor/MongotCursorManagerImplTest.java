@@ -14,7 +14,10 @@ import static com.xgen.testing.mongot.mock.index.query.Query.mockBadIndexNameQue
 import static com.xgen.testing.mongot.mock.index.query.Query.mockQuery;
 import static com.xgen.testing.mongot.mock.index.query.Query.simpleQueryBuilder;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import com.google.errorprone.annotations.Var;
 import com.xgen.mongot.catalog.DefaultIndexCatalog;
@@ -23,9 +26,11 @@ import com.xgen.mongot.cursor.batch.QueryCursorOptions;
 import com.xgen.mongot.index.IndexGeneration;
 import com.xgen.mongot.index.IndexUnavailableException;
 import com.xgen.mongot.index.InitializedIndex;
+import com.xgen.mongot.index.SearchIndexReader.SearchProducerAndMetaProducer;
 import com.xgen.mongot.index.autoembedding.UnresolvedAutoEmbeddingIndexGeneration;
 import com.xgen.mongot.index.definition.VectorIndexDefinition;
 import com.xgen.mongot.index.definition.VectorIndexDefinitionGeneration;
+import com.xgen.mongot.index.query.ComputedFields;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.Query;
 import com.xgen.mongot.index.query.QueryOptimizationFlags;
@@ -69,6 +74,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import org.bson.BsonArray;
 import org.bson.BsonTimestamp;
 import org.bson.types.ObjectId;
 import org.junit.Assert;
@@ -801,6 +807,55 @@ public class MongotCursorManagerImplTest {
     org.mockito.Mockito.verify(producer).close();
     Assert.assertThrows(
         MongotCursorNotFoundException.class, () -> manager.getNextBatch(cursorId, bytes, options));
+  }
+
+  @Test
+  public void getNextBatch_computedFailure_releasesBothIntermediateCursors() throws Exception {
+    assertComputedFailureClosesPair(true);
+    assertComputedFailureClosesPair(false);
+  }
+
+  private void assertComputedFailureClosesPair(boolean pageHits) throws Exception {
+    var control = openDeepCursor(mock(NamedScheduledExecutorService.class));
+    var hits = mock(com.xgen.mongot.index.BatchProducer.class);
+    var meta = mock(com.xgen.mongot.index.BatchProducer.class);
+    doReturn(new SearchProducerAndMetaProducer(hits, meta))
+        .when(control.reader())
+        .intermediateQuery(any(), any(), any(), any());
+    var options = QueryCursorOptions.empty();
+    var bytes = CursorConfig.DEFAULT_BSON_SIZE_SOFT_LIMIT;
+    var pair =
+        control
+            .manager()
+            .newIntermediateCursors(
+                MOCK_INDEX_DATABASE_NAME,
+                MOCK_INDEX_LAST_OBSERVED_COLLECTION_NAME,
+                MOCK_INDEX_COLLECTION_UUID,
+                Optional.empty(),
+                mockQuery(),
+                INTERMEDIATE_PROTOCOL_VERSION,
+                options,
+                QueryOptimizationFlags.DEFAULT_OPTIONS,
+                Optional.empty());
+    var error = new ComputedFields.EvaluationException("invalid operand");
+    var failingProducer = pageHits ? hits : meta;
+    long failingId = pageHits ? pair.searchCursorId : pair.metaCursorId;
+    when(failingProducer.getNextBatch(bytes)).thenReturn(new BsonArray()).thenThrow(error);
+    control.manager().getNextBatch(failingId, bytes, options);
+    assertThat(
+            Assert.assertThrows(
+                error.getClass(), () -> control.manager().getNextBatch(failingId, bytes, options)))
+        .isSameInstanceAs(error);
+    verify(hits).close();
+    verify(meta).close();
+    Assert.assertThrows(
+        MongotCursorNotFoundException.class,
+        () ->
+            control
+                .manager()
+                .getNextBatch(pageHits ? pair.metaCursorId : pair.searchCursorId, bytes, options));
+    when(control.producer().getNextBatch(bytes)).thenReturn(new BsonArray());
+    control.manager().getNextBatch(control.id(), bytes, options);
   }
 
   @Test

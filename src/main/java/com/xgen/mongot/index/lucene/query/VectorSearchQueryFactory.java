@@ -91,6 +91,10 @@ class VectorSearchQueryFactory {
     // Check if this is an embedded vector field
     Optional<FieldPath> embeddedRoot = determineEmbeddedRoot(path, queryContext);
 
+    if (queryContext.computed().isPresent()) {
+      queryContext.computed().get().requirePhysical(path, embeddedRoot);
+    }
+
     if (embeddedRoot.isPresent()
         && !this.factoryContext.getFeatureFlags().isEnabled(Feature.NESTED_VECTOR)) {
       throw new InvalidQueryException("Nested vector search is not supported on this cluster");
@@ -142,7 +146,8 @@ class VectorSearchQueryFactory {
                 this.vectorSearchFilterQueryFactory.createLuceneFilter(
                     criteria.parentFilter().get(),
                     SingleQueryContext.createQueryRoot(queryContext.getIndexReader())
-                        .withTermSelection(queryContext.getTermSelection())))
+                        .withTermSelection(queryContext.getTermSelection())
+                        .withComputed(queryContext.computed())))
             : Optional.empty();
 
     VectorSimilarity indexedVectorSimilarity = mappedField.similarity();

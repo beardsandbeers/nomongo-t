@@ -4,10 +4,13 @@ import com.xgen.mongot.index.lucene.field.FieldName;
 import com.xgen.mongot.index.lucene.query.sort.comparator.EmbeddedScopedLongComparator;
 import com.xgen.mongot.index.lucene.query.sort.comparator.MqlLongComparator;
 import com.xgen.mongot.index.lucene.query.sort.comparator.ScopeFilters;
+import com.xgen.mongot.index.query.sort.BucketSort;
 import com.xgen.mongot.index.query.sort.MongotSortField;
 import com.xgen.mongot.util.FieldPath;
 import java.util.Optional;
+import java.util.function.Consumer;
 import org.apache.lucene.search.Pruning;
+import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.SortedNumericSelector;
 
 /**
@@ -20,9 +23,11 @@ import org.apache.lucene.search.SortedNumericSelector;
  * <p>The child-selecting operator that produces the scope's child filter is resolved at the query
  * layer (see CLOUDP-441316); this engine takes the {@link ScopeFilters} directly.
  */
-public class EmbeddedScopedLongSort extends MqlLongSort {
+public class EmbeddedScopedLongSort extends MqlLongSort implements BucketSort {
 
   private final ScopeFilters scope;
+  private final MongotSortField sortField;
+  private final FieldPath embeddedPath;
 
   public EmbeddedScopedLongSort(
       MongotSortField sortField, FieldPath embeddedPath, ScopeFilters scope) {
@@ -34,6 +39,16 @@ public class EmbeddedScopedLongSort extends MqlLongSort {
         /* indexSorted= */ false,
         /* isSortableNumberBetaV1= */ false);
     this.scope = scope;
+    this.sortField = sortField;
+    this.embeddedPath = embeddedPath;
+  }
+
+  @Override
+  public SortField forBuckets(Consumer<Runnable> onLeafChange) {
+    var shared = this.scope.forBuckets(onLeafChange);
+    return shared == this.scope
+        ? this
+        : new EmbeddedScopedLongSort(this.sortField, this.embeddedPath, shared);
   }
 
   @Override

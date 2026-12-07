@@ -1,6 +1,7 @@
 package com.xgen.mongot.index.lucene;
 
 import com.xgen.mongot.index.lucene.facet.ParentDedupedLongRangeFacetCounts;
+import com.xgen.mongot.index.lucene.query.ComputedBinding;
 import com.xgen.mongot.index.lucene.query.LuceneSearchQueryFactoryDistributor;
 import com.xgen.mongot.index.lucene.searcher.LuceneIndexSearcher;
 import com.xgen.mongot.index.query.InvalidQueryException;
@@ -35,7 +36,8 @@ final class EmbeddedScopedBoundaryFacetCounter {
       LuceneSearchQueryFactoryDistributor queryFactory,
       LuceneFacetContext facetContext,
       FacetDefinition.BoundaryFacetDefinition<?> definition,
-      FacetsCollector resultParentHits)
+      FacetsCollector resultParentHits,
+      Optional<ComputedBinding> computed)
       throws IOException, InvalidQueryException {
     EmbeddedDocumentScope scope = definition.embeddedDocument().orElseThrow();
     Optional<com.xgen.mongot.util.FieldPath> embeddedPath = Optional.of(scope.path());
@@ -55,7 +57,7 @@ final class EmbeddedScopedBoundaryFacetCounter {
 
     Query childQuery =
         queryFactory.createEmbeddedChildQuery(
-            scope.operator(), scope.path(), searcher.getIndexReader());
+            scope.operator(), scope.path(), searcher.getIndexReader(), computed);
     FacetsCollector childHits = searcher.search(childQuery, new FacetsCollectorManager());
 
     ParentDedupedLongRangeFacetCounts counts =

@@ -664,7 +664,9 @@ class LuceneSearchBatchProducer implements BatchProducer {
       if (LuceneSearchBatchProducer.this.firstHit) {
         LuceneSearchBatchProducer.this.firstHit = false;
         Optional<SequenceToken> sequenceToken = LuceneSearchBatchProducer.this.sequenceToken;
-        if (sequenceToken.isPresent() && sequenceToken.get().id().isPresent()) {
+        if (!LuceneSearchBatchProducer.this.isReturnScopePresent
+            && sequenceToken.isPresent()
+            && sequenceToken.get().id().isPresent()) {
           BsonValue metaId =
               fetchedMetaId.isPresent()
                   ? fetchedMetaId.get()
@@ -680,8 +682,14 @@ class LuceneSearchBatchProducer implements BatchProducer {
       }
     }
 
-    // If the returned value is empty, it means the current iterator position is out of bound and
-    // this iterator is exhausted.
+    boolean needsOpeningRefill() {
+      return this.skippedHead
+          && this.currentValue.isEmpty()
+          && !LuceneSearchBatchProducer.this.exhausted
+          && !LuceneSearchBatchProducer.this.searchManager.isResumableVectorStream();
+    }
+
+    // An empty value means the current page is exhausted.
     public Optional<IterValue> peek() {
       return this.currentValue;
     }

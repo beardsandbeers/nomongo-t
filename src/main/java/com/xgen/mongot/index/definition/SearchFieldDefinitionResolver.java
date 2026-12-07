@@ -372,9 +372,8 @@ public class SearchFieldDefinitionResolver implements FieldDefinitionResolver {
         .or(() -> findAlias(logical, scope, select));
   }
 
-  // Export visits real BSON keys. Its query policy must have exactly the same ancestors as a
-  // subsequent public query for the same dotted name, regardless of which spelling was visited.
-  private static FieldPath canonicalQueryPath(FieldPath path) {
+  /** Resolves ancestors in a public Search path, including names visited as literal BSON keys. */
+  public static FieldPath canonicalQueryPath(FieldPath path) {
     if (path.toString().contains(".")) {
       for (var component : path.getPathHierarchy()) {
         if (component.getLeaf().contains(".")) {
@@ -409,6 +408,15 @@ public class SearchFieldDefinitionResolver implements FieldDefinitionResolver {
   }
 
   private boolean isUsedBsonPath(HierarchicalFieldDefinition parent, List<String> keys, int index) {
+    if (parent instanceof EmbeddedDocumentsFieldDefinition embedded
+        && embedded.storedSourceDefinition().isPresent()
+        && embedded
+            .storedSourceDefinition()
+            .get()
+            .isPathToStored(
+                FieldPath.fromParts(keys.subList(index, keys.size()).toArray(String[]::new)))) {
+      return true;
+    }
     var field = parent.getField(keys.get(index)).or(() -> getDynamicFieldDefinition(parent));
     if (field.isEmpty()) {
       return false;
@@ -440,7 +448,20 @@ public class SearchFieldDefinitionResolver implements FieldDefinitionResolver {
                 embeddedRoot ->
                     getQueryFieldDefinition(path, Optional.of(embeddedRoot), Optional::of)
                         .isPresent())
-        || this.indexDefinition.getStoredSource().isPathToStored(path);
+        || this.indexDefinition.getStoredSource().isPathToStored(path)
+        || path.ancestorPaths()
+            .anyMatch(
+                prefix -> {
+                  var scopes = this.indexDefinition.embeddedScopes(prefix.toString());
+                  if (scopes.isEmpty()) {
+                    return false;
+                  }
+                  var relative =
+                      FieldPath.parse(path.toString().substring(prefix.toString().length() + 1));
+                  return scopes.stream()
+                      .flatMap(scope -> scope.mapping().storedSourceDefinition().stream())
+                      .anyMatch(stored -> stored.isPathToStored(relative));
+                });
   }
 
   @Override
@@ -467,7 +488,9 @@ public class SearchFieldDefinitionResolver implements FieldDefinitionResolver {
 
   public Optional<TypeSetVectorFieldDefinition> getTypeSetVectorRule(
       FieldPath path, Optional<FieldPath> embeddedRoot) {
-    if (embeddedRoot.isPresent() || !hasTypeSetVectorFields()) return Optional.empty();
+    if (embeddedRoot.isPresent() || !hasTypeSetVectorFields()) {
+      return Optional.empty();
+    }
     var canonical = getFieldDefinition(path, embeddedRoot);
     if (canonical.flatMap(FieldDefinition::vectorFieldSpecification).isPresent())
       return Optional.empty();
@@ -498,15 +521,29 @@ public class SearchFieldDefinitionResolver implements FieldDefinitionResolver {
 
   /** Enumerates the declarations that can receive this public dotted path during BSON traversal. */
   public List<FieldDefinition> getQueryFieldDefinitions(FieldPath path, Optional<FieldPath> root) {
+    return getFieldContributors(this.indexDefinition, path, root, true);
+  }
+
+  public static List<FieldDefinition> getExplicitFieldDefinitions(
+      SearchIndexDefinition index, FieldPath path, Optional<FieldPath> root) {
+    return getFieldContributors(index, path, root, false);
+  }
+
+  private static List<FieldDefinition> getFieldContributors(
+      SearchIndexDefinition index,
+      FieldPath path,
+      Optional<FieldPath> root,
+      boolean includeDynamic) {
     var fields = new ArrayList<FieldDefinition>();
     String dotted = path.toString();
     if (root.isEmpty()) {
-      collectContributors(this.indexDefinition.getMappings(), dotted, fields);
+      collectContributors(index, index.getMappings(), dotted, fields, includeDynamic);
     } else {
       String prefix = root.get() + ".";
       if (dotted.startsWith(prefix)) {
-        for (var scope : this.indexDefinition.embeddedScopes(root.get().toString())) {
-          collectContributors(scope.mapping(), dotted.substring(prefix.length()), fields);
+        for (var scope : index.embeddedScopes(root.get().toString())) {
+          collectContributors(
+              index, scope.mapping(), dotted.substring(prefix.length()), fields, includeDynamic);
         }
       }
     }
@@ -524,10 +561,16 @@ public class SearchFieldDefinitionResolver implements FieldDefinitionResolver {
         .findFirst();
   }
 
-  private void collectContributors(
-      HierarchicalFieldDefinition parent, String remaining, List<FieldDefinition> fields) {
+  private static void collectContributors(
+      SearchIndexDefinition index,
+      HierarchicalFieldDefinition parent,
+      String remaining,
+      List<FieldDefinition> fields,
+      boolean includeDynamic) {
     if (parent.fields().isEmpty()) {
-      getDynamicFieldDefinition(parent).ifPresent(fields::add);
+      if (includeDynamic) {
+        index.getDynamicFieldDefinition(parent).ifPresent(fields::add);
+      }
       return;
     }
     var whole = parent.getField(remaining);
@@ -541,10 +584,17 @@ public class SearchFieldDefinitionResolver implements FieldDefinitionResolver {
         implicitDocument = true;
       } else if (prefix.get().documentFieldDefinition().isPresent()) {
         collectContributors(
-            prefix.get().documentFieldDefinition().get(), remaining.substring(end + 1), fields);
+            index,
+            prefix.get().documentFieldDefinition().get(),
+            remaining.substring(end + 1),
+            fields,
+            includeDynamic);
       }
     }
-    var dynamic = getDynamicFieldDefinition(parent);
+    if (!includeDynamic) {
+      return;
+    }
+    var dynamic = index.getDynamicFieldDefinition(parent);
     if (whole.isEmpty()
         || (implicitDocument
             && dynamic.flatMap(FieldDefinition::documentFieldDefinition).isPresent())) {

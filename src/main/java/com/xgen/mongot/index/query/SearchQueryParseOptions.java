@@ -14,7 +14,14 @@ package com.xgen.mongot.index.query;
  * @param embeddedScopedSortEnabled whether embedded-document-scoped sort syntax is enabled
  */
 public record SearchQueryParseOptions(
-    boolean allow10k, boolean searchAggregationEnabled, boolean embeddedScopedSortEnabled) {
+    boolean allow10k,
+    boolean searchAggregationEnabled,
+    boolean embeddedScopedSortEnabled,
+    boolean computedFieldsEnabled) {
+  public SearchQueryParseOptions(
+      boolean allow10k, boolean searchAggregationEnabled, boolean embeddedScopedSortEnabled) {
+    this(allow10k, searchAggregationEnabled, embeddedScopedSortEnabled, false);
+  }
 
   public SearchQueryParseOptions(boolean allow10k, boolean searchAggregationEnabled) {
     this(allow10k, searchAggregationEnabled, false);

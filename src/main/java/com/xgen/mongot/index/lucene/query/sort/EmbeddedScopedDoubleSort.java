@@ -4,11 +4,14 @@ import com.xgen.mongot.index.lucene.field.FieldName;
 import com.xgen.mongot.index.lucene.query.sort.comparator.DoubleFieldConverter;
 import com.xgen.mongot.index.lucene.query.sort.comparator.EmbeddedScopedLongComparator;
 import com.xgen.mongot.index.lucene.query.sort.comparator.ScopeFilters;
+import com.xgen.mongot.index.query.sort.BucketSort;
 import com.xgen.mongot.index.query.sort.MongotSortField;
 import com.xgen.mongot.util.FieldPath;
 import java.util.Optional;
+import java.util.function.Consumer;
 import org.apache.lucene.search.FieldComparator;
 import org.apache.lucene.search.Pruning;
+import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.SortedNumericSelector;
 
 /**
@@ -21,9 +24,11 @@ import org.apache.lucene.search.SortedNumericSelector;
  * wrapper. The child-selecting operator is resolved at the query layer (CLOUDP-441316); this engine
  * takes the {@link ScopeFilters} directly.
  */
-public class EmbeddedScopedDoubleSort extends MqlDoubleSort {
+public class EmbeddedScopedDoubleSort extends MqlDoubleSort implements BucketSort {
 
   private final ScopeFilters scope;
+  private final MongotSortField sortField;
+  private final FieldPath embeddedPath;
 
   public EmbeddedScopedDoubleSort(
       MongotSortField sortField, FieldPath embeddedPath, ScopeFilters scope) {
@@ -35,6 +40,16 @@ public class EmbeddedScopedDoubleSort extends MqlDoubleSort {
         /* indexSorted= */ false,
         /* isSortableNumberBetaV1= */ false);
     this.scope = scope;
+    this.sortField = sortField;
+    this.embeddedPath = embeddedPath;
+  }
+
+  @Override
+  public SortField forBuckets(Consumer<Runnable> onLeafChange) {
+    var shared = this.scope.forBuckets(onLeafChange);
+    return shared == this.scope
+        ? this
+        : new EmbeddedScopedDoubleSort(this.sortField, this.embeddedPath, shared);
   }
 
   @Override

@@ -172,6 +172,12 @@ public class JoinPlanner {
       plan.reserveBytes(8192L + 8L * query.toBson().toJson().length());
       long dependencyStart = joinExplain.isPresent() ? System.nanoTime() : 0;
       plan.add(localGeneration.indexId.toHexString(), Optional.of(localGeneration));
+      var localSnapshot =
+          Objects.requireNonNull(plan.snapshots.get(localGeneration.indexId.toHexString()));
+      if (query.computedFields().filter(fields -> !fields.names().isEmpty()).isPresent()) {
+        localSnapshot.validateComputedJoinKeys(
+            query, joins.stream().map(JoinOperator::localField).toList());
+      }
       // Authorize and pin every dependency before executing any foreign predicate.
       Map<JoinOperator, String> targets = new HashMap<>();
       for (var join : joins) {
@@ -187,8 +193,6 @@ public class JoinPlanner {
         targets.put(join, id);
       }
       long dependencyNanos = joinExplain.isPresent() ? System.nanoTime() - dependencyStart : 0;
-      var localSnapshot =
-          Objects.requireNonNull(plan.snapshots.get(localGeneration.indexId.toHexString()));
       // Membership is charged to this cursor's reservation and must not outlive the plan.
       localSnapshot.disableQueryCache();
       plan.localSnapshot = localSnapshot;

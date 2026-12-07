@@ -32,6 +32,9 @@ import com.xgen.mongot.index.definition.VectorSimilarity;
 import com.xgen.mongot.index.definition.quantization.VectorAutoEmbedQuantization;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.OperatorQuery;
+import com.xgen.mongot.index.query.QueryOptimizationFlags;
+import com.xgen.mongot.index.query.SearchQuery;
+import com.xgen.mongot.index.query.SearchQueryParseOptions;
 import com.xgen.mongot.index.query.counts.Count;
 import com.xgen.mongot.index.query.operators.ApproximateVectorSearchCriteria;
 import com.xgen.mongot.index.query.operators.ExactVectorSearchCriteria;
@@ -53,6 +56,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import org.bson.BsonDocument;
 import org.bson.BsonTimestamp;
 import org.bson.types.ObjectId;
 import org.junit.After;
@@ -451,7 +455,8 @@ public class SearchAutoEmbeddingHelperTest {
   }
 
   @Test
-  public void resolveAutoEmbeddingFieldsMapping_unresolvedOfflineIndex_usesPersistedMapping() {
+  public void resolveAutoEmbeddingFieldsMapping_unresolvedOfflineIndex_usesPersistedMapping()
+      throws Exception {
     SearchIndexDefinition rawDef = SearchIndex.mockAutoEmbeddingSearchDefinition(new ObjectId());
     SearchIndexDefinitionGeneration rawGen =
         new SearchIndexDefinitionGeneration(
@@ -477,6 +482,30 @@ public class SearchAutoEmbeddingHelperTest {
             rawDef.getName());
 
     assertThat(mapping).isEqualTo(AUTO_EMBED_FIELDS_MAPPING);
+    var options = new SearchQueryParseOptions(false, false, false, true);
+    for (String vectorInput : List.of("queryVector:[1.0,2.0,3.0]", "query:{text:'sample'}")) {
+      var request =
+          BsonDocument.parse(
+              "{computedFields:{content:1},vectorSearch:{path:'content',limit:1,numCandidates:10,"
+                  + vectorInput
+                  + "}}");
+      var query = SearchQuery.fromBson(request, QueryOptimizationFlags.DEFAULT_OPTIONS, options);
+      var error =
+          Assert.assertThrows(
+              InvalidQueryException.class,
+              () ->
+                  SearchAutoEmbeddingHelper.prepare(
+                      indexCatalog,
+                      () -> {
+                        throw new AssertionError("unexpected embedding request");
+                      },
+                      rawDef.getDatabase(),
+                      rawDef.getCollectionUuid(),
+                      Optional.empty(),
+                      query,
+                      rawDef));
+      assertThat(error).hasMessageThat().contains("computed field content");
+    }
   }
 
   private static Supplier<EmbeddingServiceManager> mockEmbeddingServiceManager(

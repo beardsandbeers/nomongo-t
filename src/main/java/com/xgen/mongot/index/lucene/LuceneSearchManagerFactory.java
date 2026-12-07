@@ -57,6 +57,7 @@ class LuceneSearchManagerFactory {
   LuceneSearchManager<AggregationQueryInfo> newAggregationManager(
       Query query,
       Optional<Sort> luceneSort,
+      Optional<Sort> metricSort,
       Optional<Sort> invertedLuceneSort,
       Optional<SequenceToken> searchAfter,
       AggregationPlan aggregationPlan,
@@ -67,6 +68,7 @@ class LuceneSearchManagerFactory {
         new LuceneAggregationSearchManager(
             query,
             luceneSort,
+            metricSort,
             invertedLuceneSort,
             searchAfter,
             aggregationPlan,

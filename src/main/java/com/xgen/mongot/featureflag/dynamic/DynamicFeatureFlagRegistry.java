@@ -141,10 +141,10 @@ public class DynamicFeatureFlagRegistry {
 
   /**
    * Community has no DFF, so this factory seeds the flags that should default on for community /
-   * on-prem — {@link DynamicFeatureFlags#BLOOM_FILTER_FOR_ID_FIELD}, {@link
-   * DynamicFeatureFlags#MV_GC_ENABLED} and {@link DynamicFeatureFlags#MV_GC_DELETION_ENABLED} — as
-   * {@code ENABLED}, while leaving every other flag unregistered (falling through to its declared
-   * fallback, identical to {@link #empty()}).
+   * on-prem, including computed fields and {@link DynamicFeatureFlags#BLOOM_FILTER_FOR_ID_FIELD},
+   * {@link DynamicFeatureFlags#MV_GC_ENABLED} and {@link
+   * DynamicFeatureFlags#MV_GC_DELETION_ENABLED} — as {@code ENABLED}, while leaving every other
+   * flag unregistered (falling through to its declared fallback, identical to {@link #empty()}).
    *
    * <p>A synthetic cluster id ({@link #ONPREM_SENTINEL_CLUSTER_ID}) is supplied so these flags'
    * evaluations are eagerly cached by {@code buildInternalConfig}. Without a cluster id a {@code
@@ -157,6 +157,7 @@ public class DynamicFeatureFlagRegistry {
     return new DynamicFeatureFlagRegistry(
         Optional.of(
             List.of(
+                communityEnabled(DynamicFeatureFlags.ENABLE_COMPUTED_FIELDS),
                 communityEnabled(DynamicFeatureFlags.BLOOM_FILTER_FOR_ID_FIELD),
                 communityEnabled(DynamicFeatureFlags.MV_GC_ENABLED),
                 communityEnabled(DynamicFeatureFlags.MV_GC_DELETION_ENABLED),
@@ -173,6 +174,7 @@ public class DynamicFeatureFlagRegistry {
     return new DynamicFeatureFlagRegistry(
         Optional.of(
             List.of(
+                communityEnabled(DynamicFeatureFlags.ENABLE_COMPUTED_FIELDS),
                 communityEnabled(DynamicFeatureFlags.BLOOM_FILTER_FOR_ID_FIELD),
                 communityEnabled(DynamicFeatureFlags.MV_GC_ENABLED),
                 communityEnabled(DynamicFeatureFlags.MV_GC_DELETION_ENABLED),

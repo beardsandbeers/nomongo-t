@@ -6,6 +6,7 @@ import com.xgen.mongot.index.lucene.query.sort.comparator.BlockJoinReducedSorted
 import com.xgen.mongot.index.lucene.query.sort.comparator.BsonConverter;
 import com.xgen.mongot.index.lucene.query.sort.comparator.FieldComparatorBsonWrapper;
 import com.xgen.mongot.index.lucene.query.sort.comparator.ScopeFilters;
+import com.xgen.mongot.index.query.sort.BucketSort;
 import com.xgen.mongot.index.query.sort.MongotSortField;
 import com.xgen.mongot.index.query.sort.NullEmptySortPosition;
 import com.xgen.mongot.index.query.sort.SortOptions;
@@ -14,15 +15,16 @@ import com.xgen.mongot.util.BsonUtils;
 import com.xgen.mongot.util.FieldPath;
 import java.io.IOException;
 import java.util.Optional;
+import java.util.function.Consumer;
 import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SortedDocValues;
 import org.apache.lucene.search.FieldComparator;
 import org.apache.lucene.search.Pruning;
+import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.SortedSetSelector;
 import org.apache.lucene.search.SortedSetSortField;
 import org.apache.lucene.search.comparators.TermOrdValComparator;
-import org.apache.lucene.util.BitSet;
 import org.apache.lucene.util.BytesRef;
 import org.bson.BsonBoolean;
 import org.bson.BsonString;
@@ -34,7 +36,8 @@ import org.jetbrains.annotations.NotNull;
  * sorts. Like {@link MqlSortedNumericSortField}, provides a relaxed {@code equals()} override when
  * created in a sorted-index context to survive Lucene's serialization boundary.
  */
-public class MqlSortedSetSortField extends SortedSetSortField {
+public class MqlSortedSetSortField extends SortedSetSortField implements BucketSort {
+  private final SortOptions options;
   private static final BytesRef TRUE_BYTES = new BytesRef(FieldValue.BOOLEAN_TRUE_FIELD_VALUE);
   private static final BsonConverter<BytesRef> STRING_CONVERTER =
       new BsonConverter<>(null) {
@@ -88,6 +91,7 @@ public class MqlSortedSetSortField extends SortedSetSortField {
     this.missingValueSortValue =
         ((UserFieldSortOptions) options).nullEmptySortPosition().getNullMissingSortValue();
 
+    this.options = options;
     this.converter = converter;
     this.enablePruning = enablePruning;
     this.indexSorted = indexSorted;
@@ -124,6 +128,23 @@ public class MqlSortedSetSortField extends SortedSetSortField {
   }
 
   @Override
+  public SortField forBuckets(Consumer<Runnable> onLeafChange) {
+    if (this.scope.isEmpty()) {
+      return this;
+    }
+    var shared = this.scope.get().forBuckets(onLeafChange);
+    return shared == this.scope.get()
+        ? this
+        : new MqlSortedSetSortField(
+            getField(),
+            this.options,
+            this.converter,
+            this.enablePruning,
+            this.indexSorted,
+            Optional.of(shared));
+  }
+
+  @Override
   public FieldComparator<?> getComparator(int numHits, Pruning lucenePruning) {
     // Consider both mongot & lucene pruning configuration
     Pruning configurePruning = this.enablePruning ? lucenePruning : Pruning.NONE;
@@ -154,10 +175,8 @@ public class MqlSortedSetSortField extends SortedSetSortField {
             }
             // embeddedDoc-scoped: reduce the ordinal over the parent's matching children.
             ScopeFilters scope = MqlSortedSetSortField.this.scope.get();
-            BitSet parents = scope.parents().getBitSet(context);
-            BitSet children = scope.children().getBitSet(context);
             boolean max = MqlSortedSetSortField.super.getSelector() == SortedSetSelector.Type.MAX;
-            return new BlockJoinReducedSortedDocValues(perChild, parents, children, max);
+            return scope.reduceOrdinals(field, perChild, context, max);
           }
         };
 

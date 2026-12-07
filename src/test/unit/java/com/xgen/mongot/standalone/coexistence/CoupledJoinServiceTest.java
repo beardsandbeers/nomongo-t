@@ -3,6 +3,7 @@ package com.xgen.mongot.standalone.coexistence;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -23,10 +24,12 @@ import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.QueryOptimizationFlags;
 import com.xgen.mongot.index.query.SearchQuery;
+import com.xgen.mongot.index.query.SearchQueryParseOptions;
 import com.xgen.mongot.index.query.operators.JoinField;
 import com.xgen.mongot.index.query.operators.JoinSource;
 import com.xgen.mongot.index.version.Generation;
 import com.xgen.mongot.index.version.GenerationId;
+import com.xgen.mongot.util.FieldPath;
 import com.xgen.mongot.util.bson.parser.BsonDocumentParser;
 import java.io.Closeable;
 import java.util.List;
@@ -155,6 +158,31 @@ public class CoupledJoinServiceTest {
       }
     }
     assertThat(JoinPlanner.retainedBytes()).isEqualTo(0.0);
+  }
+
+  @Test
+  public void prepare_shadowedSecondJoinKey_failsBeforeEitherForeignCollection() throws Exception {
+    var fixture = new Fixture();
+    var query =
+        SearchQuery.fromBson(
+            BsonDocument.parse(
+                """
+                {computedFields:{shadow:1}, compound:{filter:[
+                  {join:{localField:'parent',foreignField:'key',operator:{exists:{path:'key'}}}},
+                  {join:{localField:'shadow',foreignField:'key',operator:{exists:{path:'key'}}}}]}}
+                """),
+            QueryOptimizationFlags.DEFAULT_OPTIONS,
+            new SearchQueryParseOptions(false, false, false, true));
+    doThrow(new InvalidQueryException("shadowed"))
+        .when(fixture.snapshot)
+        .validateComputedJoinKeys(
+            query, List.of(FieldPath.parse("parent"), FieldPath.parse("shadow")));
+    assertThrows(
+        InvalidQueryException.class,
+        () -> new JoinPlanner(fixture).prepare(query, fixture.generation));
+    verify(fixture.snapshot, never()).joinFields(any());
+    verify(fixture.lease).close();
+    assertThat(JoinPlanner.retainedBytes()).isEqualTo(0);
   }
 
   @Test

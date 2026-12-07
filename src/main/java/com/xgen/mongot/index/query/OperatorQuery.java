@@ -19,8 +19,36 @@ public record OperatorQuery(
     boolean concurrent,
     Optional<SortSpec> rawSortSpec,
     Optional<Tracking> tracking,
-    Optional<ReturnScope> returnScope)
+    Optional<ReturnScope> returnScope,
+    Optional<ComputedFields> computedFields)
     implements SearchQuery {
+
+  public OperatorQuery(
+      Operator operator,
+      String index,
+      Count count,
+      Optional<UnresolvedHighlight> highlight,
+      Optional<Pagination> pagination,
+      boolean returnStoredSource,
+      boolean scoreDetails,
+      boolean concurrent,
+      Optional<SortSpec> rawSortSpec,
+      Optional<Tracking> tracking,
+      Optional<ReturnScope> returnScope) {
+    this(
+        operator,
+        index,
+        count,
+        highlight,
+        pagination,
+        returnStoredSource,
+        scoreDetails,
+        concurrent,
+        rawSortSpec,
+        tracking,
+        returnScope,
+        Optional.empty());
+  }
 
   public OperatorQuery {
     Check.argNotEmpty(index, "index");
@@ -39,7 +67,8 @@ public record OperatorQuery(
         this.concurrent,
         this.rawSortSpec,
         this.tracking,
-        this.returnScope);
+        this.returnScope,
+        this.computedFields);
   }
 
   @Override

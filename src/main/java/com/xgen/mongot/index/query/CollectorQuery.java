@@ -22,8 +22,36 @@ public record CollectorQuery(
     boolean concurrent,
     Optional<SortSpec> rawSortSpec,
     Optional<Tracking> tracking,
-    Optional<ReturnScope> returnScope)
+    Optional<ReturnScope> returnScope,
+    Optional<ComputedFields> computedFields)
     implements SearchQuery {
+
+  public CollectorQuery(
+      Collector collector,
+      String index,
+      Count count,
+      Optional<UnresolvedHighlight> highlight,
+      Optional<Pagination> pagination,
+      boolean returnStoredSource,
+      boolean scoreDetails,
+      boolean concurrent,
+      Optional<SortSpec> rawSortSpec,
+      Optional<Tracking> tracking,
+      Optional<ReturnScope> returnScope) {
+    this(
+        collector,
+        index,
+        count,
+        highlight,
+        pagination,
+        returnStoredSource,
+        scoreDetails,
+        concurrent,
+        rawSortSpec,
+        tracking,
+        returnScope,
+        Optional.empty());
+  }
 
   public CollectorQuery {
     Check.argNotEmpty(index, "index");
@@ -53,6 +81,7 @@ public record CollectorQuery(
         this.concurrent,
         this.rawSortSpec,
         this.tracking,
-        this.returnScope);
+        this.returnScope,
+        this.computedFields);
   }
 }

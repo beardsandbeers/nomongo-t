@@ -25,6 +25,7 @@ import com.xgen.mongot.index.lucene.explain.information.LuceneQuerySpecification
 import com.xgen.mongot.index.lucene.explain.information.SearchExplainInformation;
 import com.xgen.mongot.index.lucene.explain.information.SearchExplainInformationBuilder;
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
+import com.xgen.mongot.index.query.ComputedFields;
 import com.xgen.mongot.metrics.MetricsFactory;
 import com.xgen.mongot.server.command.Command;
 import com.xgen.mongot.server.command.CommandFactory;
@@ -61,6 +62,22 @@ public class GetMoreCommandTest {
     return this.metricsFactory
         .counter("regexAnalysisLimitExceeded", Tags.of("command", "getMore"))
         .count();
+  }
+
+  @Test
+  public void run_failedComputedEvaluationClosesCursor() throws Exception {
+    var manager =
+        getThrowableCursorManager(
+            () -> new ComputedFields.EvaluationException("invalid date operand"));
+    var request =
+        new BsonDocument(GetMoreCommandDefinition.NAME, new BsonInt64(MOCK_SEARCH_CURSOR_ID));
+    var response =
+        new GetMoreCommand.Factory(
+                manager, CursorConfig.DEFAULT_BSON_SIZE_SOFT_LIMIT, this.metricsFactory)
+            .create(request)
+            .run();
+    Truth.assertThat(response.getString("errmsg").getValue()).isEqualTo("invalid date operand");
+    verify(manager).killCursor(MOCK_SEARCH_CURSOR_ID);
   }
 
   @Test

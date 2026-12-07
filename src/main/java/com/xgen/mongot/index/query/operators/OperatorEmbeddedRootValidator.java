@@ -12,6 +12,7 @@ import java.util.Optional;
 
 public class OperatorEmbeddedRootValidator {
   private final BsonParseContext bsonParseContext;
+  private final boolean hasComputedFields;
 
   private static class ErrorMessages {
     private static String invalidQueryPath(
@@ -127,7 +128,13 @@ public class OperatorEmbeddedRootValidator {
   }
 
   public OperatorEmbeddedRootValidator(BsonParseContext bsonParseContext) {
+    this(bsonParseContext, false);
+  }
+
+  public OperatorEmbeddedRootValidator(
+      BsonParseContext bsonParseContext, boolean hasComputedFields) {
     this.bsonParseContext = bsonParseContext;
+    this.hasComputedFields = hasComputedFields;
   }
 
   private void validateEmbeddedOperator(
@@ -282,7 +289,10 @@ public class OperatorEmbeddedRootValidator {
               knnBetaOperator.score().getChildPaths(),
               context.of(knnBetaOperator));
       case MoreLikeThisOperator moreLikeThisOperator -> {
-        // MLT is not supported by any operators using embeddedDocuments
+        if (this.hasComputedFields
+            && (context.embeddedRoot().isPresent() || context.numJoins() > 0)) {
+          validateEmbeddedDocsAllowedOperator(moreLikeThisOperator);
+        }
       }
       case NearOperator nearOperator ->
           validateLeafOperatorPaths(

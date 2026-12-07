@@ -5,10 +5,14 @@ import static com.xgen.mongot.util.bson.parser.OptionalField.MISSING_VALUE;
 import com.google.common.collect.Sets;
 import com.xgen.mongot.util.DeploymentEnvironment;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.Optional;
 import java.util.Set;
+import org.bson.BsonBinaryReader;
 import org.bson.BsonDocument;
+import org.bson.BsonType;
 import org.bson.BsonValue;
+import org.bson.RawBsonDocument;
 
 public class BsonDocumentParser implements DocumentParser {
 
@@ -166,14 +170,28 @@ public class BsonDocumentParser implements DocumentParser {
     return this.context;
   }
 
+  private Set<String> fieldNames() {
+    if (!(this.wrapped instanceof RawBsonDocument raw)) {
+      return this.wrapped.keySet();
+    }
+    var names = new LinkedHashSet<String>();
+    try (var reader = new BsonBinaryReader(raw.getByteBuffer().asNIO().slice())) {
+      reader.readStartDocument();
+      while (reader.readBsonType() != BsonType.END_OF_DOCUMENT) {
+        names.add(reader.readName());
+        reader.skipValue();
+      }
+    }
+    return names;
+  }
+
   @Override
   public void close() throws BsonParseException {
     if (this.allowUnknownFields) {
       return;
     }
 
-    Sets.SetView<String> fieldsNotRequested =
-        Sets.difference(this.wrapped.keySet(), this.witnessedFields);
+    Sets.SetView<String> fieldsNotRequested = Sets.difference(fieldNames(), this.witnessedFields);
 
     if (!fieldsNotRequested.isEmpty()) {
       this.context.handleUnexpectedFields(fieldsNotRequested, this.witnessedFields);

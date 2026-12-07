@@ -45,7 +45,7 @@ public record EmbeddedDocumentOperator(Score score, FieldPath path, Operator ope
       FieldPath path, Operator operator, BsonParseContext context) throws BsonParseException {
     // TODO(CLOUDP-327217): delegate error reporting to OperatorEmbeddedRootValidator and remove
     // this method.
-    ImmutableList<FieldPath> childPaths = Operators.getAdjacentChildPaths(operator);
+    ImmutableList<FieldPath> childPaths = Operators.getAdjacentChildPaths(operator, context);
     for (FieldPath child : childPaths) {
       if (!child.isChildOf(path)) {
         context.handleSemanticError(String.format("%s is not a subfield of %s", child, path));

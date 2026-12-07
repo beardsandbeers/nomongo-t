@@ -4,10 +4,13 @@ import com.xgen.mongot.index.lucene.field.FieldName;
 import com.xgen.mongot.index.lucene.query.sort.comparator.EmbeddedScopedLongComparator;
 import com.xgen.mongot.index.lucene.query.sort.comparator.MqlLongComparator;
 import com.xgen.mongot.index.lucene.query.sort.comparator.ScopeFilters;
+import com.xgen.mongot.index.query.sort.BucketSort;
 import com.xgen.mongot.index.query.sort.MongotSortField;
 import com.xgen.mongot.util.FieldPath;
 import java.util.Optional;
+import java.util.function.Consumer;
 import org.apache.lucene.search.Pruning;
+import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.SortedNumericSelector;
 
 /**
@@ -19,9 +22,11 @@ import org.apache.lucene.search.SortedNumericSelector;
  * wrapper decoding the reduced value back to a BSON date. The child-selecting operator is resolved
  * at the query layer (CLOUDP-441316); this engine takes the {@link ScopeFilters} directly.
  */
-public class EmbeddedScopedDateSort extends MqlDateSort {
+public class EmbeddedScopedDateSort extends MqlDateSort implements BucketSort {
 
   private final ScopeFilters scope;
+  private final MongotSortField sortField;
+  private final FieldPath embeddedPath;
 
   public EmbeddedScopedDateSort(
       MongotSortField sortField, FieldPath embeddedPath, ScopeFilters scope) {
@@ -33,6 +38,16 @@ public class EmbeddedScopedDateSort extends MqlDateSort {
         /* indexSorted= */ false,
         /* isIndexWriterConfigSortField= */ false);
     this.scope = scope;
+    this.sortField = sortField;
+    this.embeddedPath = embeddedPath;
+  }
+
+  @Override
+  public SortField forBuckets(Consumer<Runnable> onLeafChange) {
+    var shared = this.scope.forBuckets(onLeafChange);
+    return shared == this.scope
+        ? this
+        : new EmbeddedScopedDateSort(this.sortField, this.embeddedPath, shared);
   }
 
   @Override

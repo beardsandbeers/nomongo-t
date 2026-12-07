@@ -5,6 +5,7 @@ import static java.lang.String.format;
 import com.xgen.mongot.index.lucene.facet.ParentDedupedSortedSetDocValuesFacetCounts;
 import com.xgen.mongot.index.lucene.facet.TokenSsdvFacetState;
 import com.xgen.mongot.index.lucene.field.FieldName;
+import com.xgen.mongot.index.lucene.query.ComputedBinding;
 import com.xgen.mongot.index.lucene.query.LuceneSearchQueryFactoryDistributor;
 import com.xgen.mongot.index.lucene.searcher.LuceneIndexSearcher;
 import com.xgen.mongot.index.query.InvalidQueryException;
@@ -38,7 +39,8 @@ final class EmbeddedScopedStringFacetCounter {
       LuceneIndexSearcher searcher,
       LuceneSearchQueryFactoryDistributor queryFactory,
       FacetDefinition.StringFacetDefinition definition,
-      FacetsCollector resultParentHits)
+      FacetsCollector resultParentHits,
+      Optional<ComputedBinding> computed)
       throws IOException, InvalidQueryException {
     EmbeddedDocumentScope scope = definition.embeddedDocument().orElseThrow();
 
@@ -55,13 +57,16 @@ final class EmbeddedScopedStringFacetCounter {
             FieldPath.parse(definition.path()), Optional.of(scope.path()));
     Optional<TokenSsdvFacetState> fieldState =
         searcher.getTokenFacetsStateCache().get().get(lucenePath);
-    if (fieldState.isEmpty()) {
+    if (fieldState.isEmpty() && computed.isEmpty()) {
       return Optional.empty();
     }
-
     Query childQuery =
         queryFactory.createEmbeddedChildQuery(
-            scope.operator(), scope.path(), searcher.getIndexReader());
+            scope.operator(), scope.path(), searcher.getIndexReader(), computed);
+    if (fieldState.isEmpty()) {
+      // Resolve qualified paths even when this partition has no physical facet column.
+      return Optional.empty();
+    }
     FacetsCollector childHits = searcher.search(childQuery, new FacetsCollectorManager());
 
     Facets counts =

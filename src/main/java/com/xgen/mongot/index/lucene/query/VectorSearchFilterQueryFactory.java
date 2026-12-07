@@ -98,6 +98,16 @@ public class VectorSearchFilterQueryFactory {
 
   Query createLuceneFilter(VectorSearchFilter filter, SingleQueryContext singleQueryContext)
       throws InvalidQueryException, IOException {
+    if (singleQueryContext.computed().isPresent()) {
+      if (!(filter instanceof VectorSearchFilter.OperatorFilter search)) {
+        throw new InvalidQueryException(
+            "Computed fields with an MQL vector prefilter are unsupported");
+      }
+      singleQueryContext
+          .computed()
+          .get()
+          .validatePhysicalOperator(search.operator(), singleQueryContext.getEmbeddedRoot());
+    }
     VectorSearchFilter optimized = this.queryOptimizer.optimize(filter).tree();
     return switch (optimized) {
       case VectorSearchFilter.ClauseFilter clauseFilter ->

@@ -10,6 +10,12 @@ import org.bson.BsonDocument;
 public class SearchExplainInformationBuilder {
   private Optional<List<QueryExplainInformation>> queryInfos = Optional.empty();
   private Optional<List<LuceneQueryDetails>> luceneQuery = Optional.empty();
+  private Optional<BsonDocument> computedFieldStats = Optional.empty();
+
+  public void computedFieldStats(BsonDocument stats) {
+    this.computedFieldStats = Optional.of(stats);
+  }
+
   private Optional<JoinExplainInformation> joins = Optional.empty();
   private Optional<QueryExecutionArea> allCollectorStats = Optional.empty();
   private Optional<ResourceUsageOutput> resourceUsage = Optional.empty();
@@ -198,7 +204,8 @@ public class SearchExplainInformationBuilder {
           this.dynamicFeatureFlags,
           this.optimizerRulesFired,
           this.luceneQuery,
-          this.joins);
+          this.joins,
+          this.computedFieldStats);
     }
 
     // Query/collect/highlight land in indexPartitionExplain. aggregation stays top-level because
@@ -223,6 +230,7 @@ public class SearchExplainInformationBuilder {
         this.dynamicFeatureFlags,
         this.optimizerRulesFired,
         Optional.empty(),
-        this.joins);
+        this.joins,
+        this.computedFieldStats);
   }
 }

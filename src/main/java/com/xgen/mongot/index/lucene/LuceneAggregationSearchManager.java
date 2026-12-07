@@ -45,7 +45,7 @@ public class LuceneAggregationSearchManager
    * which {@code last} collects under. Held here rather than exposed on the shared search-manager
    * base class, which has no other reason to.
    */
-  private final Optional<Sort> luceneSort;
+  private final Optional<Sort> metricSort;
 
   private final Optional<Sort> invertedLuceneSort;
 
@@ -74,6 +74,7 @@ public class LuceneAggregationSearchManager
   public LuceneAggregationSearchManager(
       Query luceneQuery,
       Optional<Sort> luceneSort,
+      Optional<Sort> metricSort,
       Optional<Sort> invertedLuceneSort,
       Optional<SequenceToken> searchAfter,
       AggregationPlan aggregationPlan,
@@ -81,7 +82,7 @@ public class LuceneAggregationSearchManager
       boolean applyLimitOnReduce,
       SearchAggregationMetricsReporter metricsReporter) {
     super(luceneQuery, luceneSort, searchAfter);
-    this.luceneSort = luceneSort;
+    this.metricSort = metricSort;
     this.invertedLuceneSort = invertedLuceneSort;
     this.rootSpec = aggregationPlan.rootSpec();
     this.fieldResolver = aggregationPlan.fieldResolver();
@@ -104,7 +105,7 @@ public class LuceneAggregationSearchManager
             // first/last borrow the query's global sort to order the documents in a bucket, and
             // the partition id to order documents that the sort leaves tied. last collects under
             // the inverted sort, since a top-docs collector only ever keeps a top document.
-            this.luceneSort,
+            this.metricSort,
             this.invertedLuceneSort,
             this.indexPartitionId,
             Explain.atVerbosity(Explain.Verbosity.EXECUTION_STATS),

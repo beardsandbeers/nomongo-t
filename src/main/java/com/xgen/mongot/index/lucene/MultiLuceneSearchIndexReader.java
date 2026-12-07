@@ -18,6 +18,7 @@ import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.index.lucene.facet.TokenFacetsStateCache;
 import com.xgen.mongot.index.lucene.query.MoreLikeThisQueryFactory.TermSelection;
 import com.xgen.mongot.index.query.CollectorQuery;
+import com.xgen.mongot.index.query.ComputedFields;
 import com.xgen.mongot.index.query.DeadlineExceededException;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.OperatorQuery;
@@ -434,6 +435,12 @@ public class MultiLuceneSearchIndexReader implements SearchIndexReader {
     }
 
     @Override
+    public void validateComputedJoinKeys(SearchQuery query, List<FieldPath> paths)
+        throws InvalidQueryException {
+      this.snapshots.getFirst().validateComputedJoinKeys(query, paths);
+    }
+
+    @Override
     public List<JoinField> joinFields(FieldPath path) throws InvalidQueryException {
       return this.snapshots.getFirst().joinFields(path);
     }
@@ -825,6 +832,7 @@ public class MultiLuceneSearchIndexReader implements SearchIndexReader {
       // Command handlers distinguish analyzer limits and cancellation from internal failures.
       case QueryCancellation.OwnerClosedException closed -> throw closed;
       case RegexInterruptedException interrupted -> throw interrupted;
+      case ComputedFields.EvaluationException computed -> throw computed;
       case DeadlineExceededException deadline -> throw deadline;
       case RegexLimitExceededException regexLimitExceededException ->
           throw regexLimitExceededException;

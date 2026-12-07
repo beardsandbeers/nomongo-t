@@ -316,7 +316,7 @@ public final class SearchIndexDefinition implements IndexDefinition {
             .orElse(Collections.emptyMap());
     var scopes = ImmutableListMultimap.<String, EmbeddedScope>builder();
     if (hasEmbeddedFields()) {
-      collectEmbeddedScopes(this.mappings, Optional.empty(), scopes);
+      collectEmbeddedScopes(this.mappings, Optional.empty(), ImmutableList.of(), scopes);
     }
     this.embeddedScopes = scopes.build();
     this.definitionVersion = definitionVersion;
@@ -868,10 +868,19 @@ public final class SearchIndexDefinition implements IndexDefinition {
   }
 
   public record EmbeddedScope(
-      ImmutableList<String> keys, EmbeddedDocumentsFieldDefinition mapping) {}
+      ImmutableList<String> keys,
+      EmbeddedDocumentsFieldDefinition mapping,
+      ImmutableList<String> ancestors) {}
 
   public ImmutableList<EmbeddedScope> embeddedScopes(String dottedRoot) {
     return this.embeddedScopes.get(dottedRoot);
+  }
+
+  /** A Lucene path marker can represent multiple projections of the same dotted name. */
+  public boolean isEmbeddedDescendant(FieldPath child, FieldPath parent) {
+    var projections = embeddedScopes(child.toString());
+    return !projections.isEmpty()
+        && projections.stream().allMatch(scope -> scope.ancestors().contains(parent.toString()));
   }
 
   public boolean hasTypeSetVectorFields() {
@@ -888,6 +897,7 @@ public final class SearchIndexDefinition implements IndexDefinition {
   private static void collectEmbeddedScopes(
       HierarchicalFieldDefinition parent,
       Optional<FieldPath> prefix,
+      ImmutableList<String> ancestors,
       ImmutableListMultimap.Builder<String, EmbeddedScope> scopes) {
     parent
         .fields()
@@ -896,15 +906,24 @@ public final class SearchIndexDefinition implements IndexDefinition {
               var path = prefix.map(p -> p.newChild(name)).orElseGet(() -> FieldPath.newRoot(name));
               field
                   .documentFieldDefinition()
-                  .ifPresent(doc -> collectEmbeddedScopes(doc, Optional.of(path), scopes));
+                  .ifPresent(
+                      doc -> collectEmbeddedScopes(doc, Optional.of(path), ancestors, scopes));
               field
                   .embeddedDocumentsFieldDefinition()
                   .ifPresent(
                       embedded -> {
                         scopes.put(
                             path.toString(),
-                            new EmbeddedScope(ImmutableList.copyOf(path.getSegments()), embedded));
-                        collectEmbeddedScopes(embedded, Optional.of(path), scopes);
+                            new EmbeddedScope(
+                                ImmutableList.copyOf(path.getSegments()), embedded, ancestors));
+                        collectEmbeddedScopes(
+                            embedded,
+                            Optional.of(path),
+                            ImmutableList.<String>builder()
+                                .addAll(ancestors)
+                                .add(path.toString())
+                                .build(),
+                            scopes);
                       });
             });
   }

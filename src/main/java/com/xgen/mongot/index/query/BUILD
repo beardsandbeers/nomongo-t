@@ -5,6 +5,8 @@ java_library(
     srcs = [
         "AutoEmbedQueryVectorReconciler.java",
         "CollectorQuery.java",
+        "ComputedFields.java",
+        "ComputedNumbers.java",
         "DeadlineExceededException.java",
         "InvalidQueryException.java",
         "MaterializedVectorSearchQuery.java",
@@ -38,6 +40,7 @@ java_library(
     deps = [
         "//src/main/java/com/xgen/mongot/index/definition",
         "//src/main/java/com/xgen/mongot/index/definition/quantization",
+        "//src/main/java/com/xgen/mongot/index/lucene/query/pushdown",
         "//src/main/java/com/xgen/mongot/index/path/string",
         "//src/main/java/com/xgen/mongot/index/query/collectors",
         "//src/main/java/com/xgen/mongot/index/query/counts",

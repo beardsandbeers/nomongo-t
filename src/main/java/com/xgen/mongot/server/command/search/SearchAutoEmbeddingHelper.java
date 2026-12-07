@@ -17,6 +17,7 @@ import com.xgen.mongot.index.definition.IndexDefinition;
 import com.xgen.mongot.index.definition.SearchAutoEmbedFieldDefinition;
 import com.xgen.mongot.index.definition.SearchIndexDefinition;
 import com.xgen.mongot.index.query.AutoEmbedQueryVectorReconciler;
+import com.xgen.mongot.index.query.ComputedFields;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.OperatorQuery;
 import com.xgen.mongot.index.query.SearchQuery;
@@ -79,6 +80,20 @@ public final class SearchAutoEmbeddingHelper {
     var autoEmbeddingFieldsMapping =
         SearchAutoEmbeddingHelper.resolveAutoEmbeddingFieldsMapping(
             indexCatalog, database, collectionUuid, viewName, queryDefinition.index());
+
+    if (queryDefinition.computedFields().isPresent()
+        && !getMatViewFieldPath(criteria.path(), autoEmbeddingFieldsMapping)
+            .equals(criteria.path())) {
+      var computed = queryDefinition.computedFields().get();
+      for (var prefix : criteria.path().getPathHierarchy()) {
+        if (computed.names().contains(prefix.toString())
+            && ComputedFields.owner(prefix.toString(), searchDef)
+                .equals(ComputedFields.owner(criteria.path().toString(), searchDef))) {
+          throw new InvalidQueryException(
+              "Unsupported vector operand for computed field " + prefix);
+        }
+      }
+    }
 
     VectorSearchCriteria rewrittenCriteria;
     if (textToEmbed.isPresent()) {

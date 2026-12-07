@@ -2,6 +2,8 @@ load("//bazel/java:test.bzl", "java_test_suite", "mongot_java_unit_test_suite")
 
 _TEST_DEPS = [
     "//src/test/bench/java/com/xgen/mongot/index/lucene/query:ordinal_join_prototype",
+    "//src/main/java/com/xgen/mongot/index/lucene/explain",
+    "//src/main/java/com/xgen/mongot/index/lucene/explain/profiler",
     "//src/main/java/com/xgen/mongot/index/lucene/explain/joins",
     "//src/main/java/com/xgen/mongot/featureflag",
     "//src/main/java/com/xgen/mongot/featureflag/dynamic",
@@ -11,6 +13,8 @@ _TEST_DEPS = [
     "//src/main/java/com/xgen/mongot/index/analyzer/wrapper",
     "//src/main/java/com/xgen/mongot/index/definition",
     "//src/main/java/com/xgen/mongot/index/definition/quantization",
+    "//src/main/java/com/xgen/mongot/index/ingestion",
+    "//src/main/java/com/xgen/mongot/index/lucene/document",
     "//src/main/java/com/xgen/mongot/index/lucene/explain/explainers",
     "//src/main/java/com/xgen/mongot/index/lucene/explain/information",
     "//src/main/java/com/xgen/mongot/index/lucene/explain/tracing",
@@ -76,6 +80,7 @@ java_test_suite(
         "AutocompleteQueryFactoryTest.java",
         "BooleanRangeQueryFactoryTest.java",
         "BooleanRangeVectorQueryFactoryTest.java",
+        "ComputedPredicateTest.java",
         "DateRangeQueryFactoryTest.java",
         "DateRangeVectorQueryFactoryTest.java",
         "EmbeddedDocumentQueryFactoryTest.java",

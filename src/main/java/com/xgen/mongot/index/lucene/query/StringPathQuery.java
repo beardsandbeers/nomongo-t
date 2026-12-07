@@ -31,6 +31,20 @@ class StringPathQuery {
 
   /** All pairs of paths and queries. */
   static Stream<StringPathQuery> resolveAndProduct(
+      SingleQueryContext context, List<UnresolvedStringPath> paths, List<String> queries) {
+    var resolved =
+        resolveAndProduct(context.getIndexReader(), context.getEmbeddedRoot(), paths, queries);
+    return context.computed().isEmpty()
+        ? resolved
+        : resolved.filter(
+            p ->
+                !context
+                    .computed()
+                    .get()
+                    .hides(p.path.getBaseFieldPath(), context.getEmbeddedRoot()));
+  }
+
+  static Stream<StringPathQuery> resolveAndProduct(
       IndexReader indexReader,
       Optional<FieldPath> embeddedRoot,
       List<UnresolvedStringPath> path,

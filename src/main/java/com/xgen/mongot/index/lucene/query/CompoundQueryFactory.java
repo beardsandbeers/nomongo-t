@@ -5,6 +5,7 @@ import com.xgen.mongot.featureflag.dynamic.DynamicFeatureFlagRegistry;
 import com.xgen.mongot.featureflag.dynamic.DynamicFeatureFlags;
 import com.xgen.mongot.index.lucene.query.context.QueryFactoryContext;
 import com.xgen.mongot.index.lucene.query.context.SearchQueryFactoryContext;
+import com.xgen.mongot.index.lucene.query.custom.ComputedDisjunction;
 import com.xgen.mongot.index.lucene.query.util.DisableBulkScorerQuery;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.operators.CompoundClause;
@@ -20,6 +21,7 @@ import java.util.function.Function;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.DisjunctionMaxQuery;
+import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.Query;
 
@@ -41,12 +43,12 @@ public class CompoundQueryFactory {
     this.dynamicFeatureFlagRegistry = dynamicFeatureFlagRegistry;
   }
 
-  public BooleanQuery fromCompound(CompoundOperator operator, SingleQueryContext singleQueryContext)
+  public Query fromCompound(CompoundOperator operator, SingleQueryContext singleQueryContext)
       throws InvalidQueryException, IOException {
     boolean onlyMustNot =
         operator.must().isEmpty() && operator.should().isEmpty() && operator.filter().isEmpty();
     if (onlyMustNot) {
-      return maybeForceDefaultBulkScorerForReqExcl(handleOnlyMustNot(operator, singleQueryContext));
+      return selectBulkScorer(handleOnlyMustNot(operator, singleQueryContext), singleQueryContext);
     }
 
     BooleanQuery.Builder builder = new BooleanQuery.Builder();
@@ -57,8 +59,22 @@ public class CompoundQueryFactory {
     createLuceneQueries(operator.mustNot(), BooleanClause.Occur.MUST_NOT, singleQueryContext)
         .forEach(q -> builder.add(q, BooleanClause.Occur.MUST_NOT));
 
-    return maybeForceDefaultBulkScorerForReqExcl(
-        handleShouldClause(operator, builder, singleQueryContext));
+    return selectBulkScorer(
+        handleShouldClause(operator, builder, singleQueryContext), singleQueryContext);
+  }
+
+  private Query selectBulkScorer(BooleanQuery query, SingleQueryContext context) {
+    // ReqExclBulkScorer probes a prohibition before it asks the required scorer for the
+    // next hit. A fallible prohibition must only be confirmed on a required candidate.
+    if (context.computed().isPresent()
+        && query.clauses().stream()
+            .anyMatch(
+                c ->
+                    c.isProhibited()
+                        && LuceneSearchQueryFactoryDistributor.hasComputedPredicate(c.query()))) {
+      return new DisableBulkScorerQuery(query);
+    }
+    return maybeForceDefaultBulkScorerForReqExcl(query);
   }
 
   /**
@@ -168,7 +184,30 @@ public class CompoundQueryFactory {
 
     List<Query> shouldQueries =
         createLuceneQueries(should, BooleanClause.Occur.SHOULD, singleQueryContext);
-    if (operator.score() instanceof DismaxScore(float tieBreakerScore)
+    if (shouldQueries.size() > 1
+        && singleQueryContext.computed().isPresent()
+        && shouldQueries.stream()
+            .anyMatch(LuceneSearchQueryFactoryDistributor::hasComputedPredicate)) {
+      // WAND may advance a confirmed child iterator during candidate lookahead. Group these
+      // optional clauses before Lucene chooses a scorer, including in TOP_SCORES mode.
+      boolean dismax = operator.score() instanceof DismaxScore;
+      if (!dismax
+          && (long) operator.filter().operators().size()
+                  + operator.must().operators().size()
+                  + operator.mustNot().operators().size()
+                  + shouldQueries.size()
+              > IndexSearcher.getMaxClauseCount()) {
+        throw new IndexSearcher.TooManyClauses();
+      }
+      float tieBreaker = operator.score() instanceof DismaxScore(float tie) ? tie : 1f;
+      builder.add(
+          new ComputedDisjunction(
+              shouldQueries, dismax ? 1 : operator.minimumShouldMatch(), tieBreaker),
+          BooleanClause.Occur.SHOULD);
+      if (!dismax) {
+        builder.setMinimumNumberShouldMatch(Math.min(1, operator.minimumShouldMatch()));
+      }
+    } else if (operator.score() instanceof DismaxScore(float tieBreakerScore)
         && shouldQueries.size() > 1) {
       builder.add(
           new DisjunctionMaxQuery(shouldQueries, tieBreakerScore), BooleanClause.Occur.SHOULD);

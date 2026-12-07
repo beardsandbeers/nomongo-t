@@ -10,6 +10,7 @@ import com.xgen.mongot.index.path.string.UnresolvedStringMultiFieldPath;
 import com.xgen.mongot.index.path.string.UnresolvedStringWildcardPath;
 import com.xgen.mongot.index.query.scores.Score;
 import com.xgen.mongot.util.FieldPath;
+import com.xgen.mongot.util.bson.parser.BsonParseContext;
 import com.xgen.testing.BsonDeserializationTestSuite;
 import com.xgen.testing.BsonDeserializationTestSuite.TestSpec;
 import com.xgen.testing.BsonDeserializationTestSuite.TestSpecWrapper;
@@ -73,7 +74,7 @@ public class OperatorsTest {
 
     // TODO(CLOUDP-327217): Remove this.
     @Test
-    public void testGetAdjacentChildPaths() {
+    public void testGetAdjacentChildPaths() throws Exception {
       Operator operator =
           OperatorBuilder.compound()
               .should(
@@ -120,11 +121,12 @@ public class OperatorsTest {
               FieldPath.parse("a.g"),
               // Embedded document operator will not include the child path "a.h.i".
               FieldPath.parse("a.h"));
-      Assert.assertEquals(expected, Operators.getAdjacentChildPaths(operator));
+      Assert.assertEquals(
+          expected, Operators.getAdjacentChildPaths(operator, BsonParseContext.root()));
     }
 
     @Test
-    public void testGetAllChildPathsUsesScorePaths() {
+    public void testGetAllChildPathsUsesScorePaths() throws Exception {
       Operator operator =
           OperatorBuilder.compound()
               .should(
@@ -145,7 +147,8 @@ public class OperatorsTest {
               .build();
       List<FieldPath> expected =
           List.of(FieldPath.parse("a"), FieldPath.parse("a.b"), FieldPath.parse("a.c"));
-      Assert.assertEquals(expected, Operators.getAdjacentChildPaths(operator));
+      Assert.assertEquals(
+          expected, Operators.getAdjacentChildPaths(operator, BsonParseContext.root()));
     }
   }
 

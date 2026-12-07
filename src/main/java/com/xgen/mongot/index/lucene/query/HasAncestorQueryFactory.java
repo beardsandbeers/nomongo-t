@@ -5,7 +5,6 @@ import com.xgen.mongot.index.lucene.field.FieldName;
 import com.xgen.mongot.index.lucene.field.FieldValue;
 import com.xgen.mongot.index.lucene.query.context.SearchQueryFactoryContext;
 import com.xgen.mongot.index.lucene.query.util.BooleanComposer;
-import com.xgen.mongot.index.lucene.query.util.WrappedToChildBlockJoinQuery;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.operators.HasAncestorOperator;
 import com.xgen.mongot.util.FieldPath;
@@ -84,6 +83,20 @@ public class HasAncestorQueryFactory {
         "hasAncestor requires path '%s' to be indexed as 'embeddedDocuments'",
         operator.ancestorPath());
 
+    var child =
+        singleQueryContext
+            .getEmbeddedRoot()
+            .orElseThrow(
+                () -> new InvalidQueryException("hasAncestor requires an embedded document scope"));
+    InvalidQueryException.validate(
+        this.context
+            .getFieldDefinitionResolver()
+            .indexDefinition
+            .isEmbeddedDescendant(child, operator.ancestorPath()),
+        "Embedded path '%s' is not a structural descendant of '%s'",
+        child,
+        operator.ancestorPath());
+
     // Create QueryContext of HasAncestorOperator's operator querying embedded docs of ancestorPath.
     var hasAncestorContext = singleQueryContext.withEmbeddedRoot(operator.ancestorPath());
 
@@ -100,7 +113,7 @@ public class HasAncestorQueryFactory {
     // Query matching parent documents joining from parent to child documents and
     // fetch documents whose embeddedPath is exact the same as embeddedRoot.
     return BooleanComposer.must(
-        new WrappedToChildBlockJoinQuery(hasAncestorQuery, ancestorBitset),
+        ComputedParentJoin.create(hasAncestorQuery, ancestorBitset, singleQueryContext),
         childFilter(singleQueryContext.getEmbeddedRoot()));
   }
 

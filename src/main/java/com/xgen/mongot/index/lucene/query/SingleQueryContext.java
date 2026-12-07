@@ -18,13 +18,67 @@ class SingleQueryContext {
   private final Optional<FieldPath> operatorPath;
   private final Optional<FieldPath> embeddedRoot;
   private final Optional<TermSelection> termSelection;
+  private final Optional<ComputedBinding> computed;
+  private final boolean allowPredicateRewrite;
+
+  Optional<ComputedBinding> computed() {
+    return this.computed;
+  }
+
+  SingleQueryContext withComputed(Optional<ComputedBinding> fields) {
+    return new SingleQueryContext(
+        this.indexReader,
+        this.queryAssociation,
+        this.operatorPath,
+        this.embeddedRoot,
+        this.termSelection,
+        fields,
+        this.allowPredicateRewrite);
+  }
+
+  boolean allowsPredicateRewrite() {
+    return this.allowPredicateRewrite;
+  }
+
+  /** A sibling's reached error must survive request, leaf and dictionary rewrites. */
+  SingleQueryContext withoutPredicateRewrites() {
+    if (!this.allowPredicateRewrite || this.computed.isEmpty()) {
+      return this;
+    }
+    return new SingleQueryContext(
+        this.indexReader,
+        this.queryAssociation,
+        this.operatorPath,
+        this.embeddedRoot,
+        this.termSelection,
+        this.computed,
+        false);
+  }
+
+  SingleQueryContext atDocumentRoot() {
+    return new SingleQueryContext(
+        this.indexReader,
+        QueryAssociation.NONE,
+        Optional.empty(),
+        Optional.empty(),
+        Optional.empty(),
+        this.computed,
+        this.allowPredicateRewrite);
+  }
 
   SingleQueryContext(
       IndexReader indexReader,
       QueryAssociation queryAssociation,
       Optional<FieldPath> operatorPath,
       Optional<FieldPath> embeddedRoot) {
-    this(indexReader, queryAssociation, operatorPath, embeddedRoot, Optional.empty());
+    this(
+        indexReader,
+        queryAssociation,
+        operatorPath,
+        embeddedRoot,
+        Optional.empty(),
+        Optional.empty(),
+        true);
   }
 
   private SingleQueryContext(
@@ -32,7 +86,11 @@ class SingleQueryContext {
       QueryAssociation queryAssociation,
       Optional<FieldPath> operatorPath,
       Optional<FieldPath> embeddedRoot,
-      Optional<TermSelection> termSelection) {
+      Optional<TermSelection> termSelection,
+      Optional<ComputedBinding> computed,
+      boolean allowPredicateRewrite) {
+    this.allowPredicateRewrite = allowPredicateRewrite;
+    this.computed = computed;
     this.indexReader = indexReader;
     this.queryAssociation = queryAssociation;
     this.operatorPath = operatorPath;
@@ -71,7 +129,9 @@ class SingleQueryContext {
         this.queryAssociation,
         this.operatorPath,
         Optional.of(embeddedRoot),
-        this.termSelection);
+        this.termSelection,
+        this.computed,
+        this.allowPredicateRewrite);
   }
 
   SingleQueryContext withOperatorPath(Optional<FieldPath> operatorPath) {
@@ -80,7 +140,9 @@ class SingleQueryContext {
         this.queryAssociation,
         operatorPath,
         this.embeddedRoot,
-        this.termSelection);
+        this.termSelection,
+        this.computed,
+        this.allowPredicateRewrite);
   }
 
   SingleQueryContext withTermSelection(Optional<TermSelection> termSelection) {
@@ -89,7 +151,9 @@ class SingleQueryContext {
         this.queryAssociation,
         this.operatorPath,
         this.embeddedRoot,
-        termSelection);
+        termSelection,
+        this.computed,
+        this.allowPredicateRewrite);
   }
 
   Optional<TermSelection> getTermSelection() {

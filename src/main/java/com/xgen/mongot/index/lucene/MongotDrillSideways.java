@@ -8,6 +8,7 @@ import com.xgen.mongot.index.definition.FieldTypeDefinition;
 import com.xgen.mongot.index.lucene.facet.TokenFacetsStateCache;
 import com.xgen.mongot.index.lucene.facet.TokenSsdvFacetState;
 import com.xgen.mongot.index.lucene.field.FieldName;
+import com.xgen.mongot.index.query.ComputedFields;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.collectors.FacetCollector;
 import com.xgen.mongot.index.query.collectors.FacetDefinition;
@@ -21,6 +22,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.apache.lucene.facet.DrillDownQuery;
 import org.apache.lucene.facet.DrillSideways;
@@ -219,7 +221,15 @@ public class MongotDrillSideways extends DrillSideways {
       DrillDownQuery query, CollectorManager<?, R> hitCollectorManager)
       throws IOException, InvalidQueryException {
     try (var unused = this.workSharingExecutor.map(WorkSharingExecutor::openScope).orElse(null)) {
-      return super.search(query, hitCollectorManager);
+      try {
+        return super.search(query, hitCollectorManager);
+      } catch (RuntimeException e) {
+        if (e.getCause() instanceof ExecutionException worker
+            && worker.getCause() instanceof ComputedFields.EvaluationException failure) {
+          throw failure;
+        }
+        throw e;
+      }
     } catch (RuntimeException e) {
       CheckedExceptionUtils.propagateCheckedIfType(e, InvalidQueryException.class);
       throw e;

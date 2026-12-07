@@ -373,6 +373,12 @@ public final class CoupledJoinService implements AutoCloseable {
       this.plan.snapshot().disableQueryCache();
     }
 
+    public void validateComputedJoinKeys(SearchQuery query, List<FieldPath> paths)
+        throws InvalidQueryException {
+      this.plan.snapshot().validateComputedJoinKeys(query, paths);
+    }
+
+    @Override
     public List<JoinField> joinFields(FieldPath path) throws InvalidQueryException {
       return this.plan.snapshot().joinFields(path);
     }

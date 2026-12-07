@@ -13,6 +13,7 @@ import com.xgen.mongot.index.lucene.codec.LuceneCodec;
 import com.xgen.mongot.index.lucene.searcher.LuceneSearcherFactory;
 import com.xgen.mongot.index.lucene.searcher.LuceneSearcherManager;
 import com.xgen.mongot.index.lucene.searcher.QueryCacheProvider;
+import com.xgen.mongot.index.query.ComputedFields;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.util.concurrent.Executors;
 import com.xgen.mongot.util.concurrent.NamedExecutorService;
@@ -43,6 +44,7 @@ import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
 import org.junit.After;
+import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.experimental.theories.DataPoints;
@@ -117,6 +119,23 @@ public class LuceneFacetGenericDrillSidewaysSearchManagerTest {
     this.indexWriter.close();
     this.directory.close();
     this.searcherReference.close();
+  }
+
+  @Theory
+  public void computedFacetFailureRetainsItsPublicType(Optional<NamedExecutorService> executor)
+      throws Exception {
+    var failure = new ComputedFields.EvaluationException("array operand");
+    when(this.mockGenericDrillSideways.searchSafe(
+            any(DrillDownQuery.class), any(CollectorManager.class)))
+        .thenThrow(failure);
+    this.facetQueries.put(FACET_1, this.mockLuceneDrillSideways);
+    var manager =
+        new LuceneFacetGenericDrillSidewaysSearchManager(
+            this.testQuery, this.facetQueries, Optional.empty(), Optional.empty(), executor);
+    assertThat(
+            Assert.assertThrows(
+                failure.getClass(), () -> manager.initialSearch(this.searcherReference, 10)))
+        .isSameInstanceAs(failure);
   }
 
   @Test

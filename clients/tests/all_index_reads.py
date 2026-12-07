@@ -17,6 +17,7 @@ from pathlib import Path
 import grpc
 from mongot_standalone import Client, api, decode_bson, encode_bson
 from pymongo import MongoClient
+from search_field_compatibility import check_field_compatibility
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/tests/community"))
@@ -507,6 +508,17 @@ def run(args):
                     lambda: client.get_status(api.GetStatusRequest()).management_ready,
                 )
                 exercise(client, mongo, passed, source, search)
+                check_field_compatibility(
+                    client,
+                    mongo.field_controls.pickups,
+                    wait_for,
+                    computed_fields=args.check_computed_fields,
+                )
+                passed(
+                    "physical root and embedded field controls across native, direct and push-owned reads"
+                )
+                if args.check_computed_fields:
+                    passed("computed fields match materialized controls and remain request-local")
         report["passed"] = True
     finally:
         for container in reversed(containers):
@@ -523,6 +535,11 @@ if __name__ == "__main__":
     parser.add_argument("--package", type=Path, required=True)
     parser.add_argument("--runtime-image", required=True)
     parser.add_argument("--mongodb-image", default="mongo:8.3.17-noble")
+    parser.add_argument(
+        "--check-computed-fields",
+        action="store_true",
+        help="Also compare query-scoped computed fields with materialized controls on a supporting engine.",
+    )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     args.package = args.package.resolve()

@@ -4,6 +4,7 @@ java_library(
     name = "custom",
     srcs = [
         "BitScorer.java",
+        "ComputedDisjunction.java",
         "ExactVectorSearchQuery.java",
         "LeafKnnSearch.java",
         "MongotKnnByteQuery.java",
@@ -30,6 +31,7 @@ java_library(
         "//src/main/java/com/xgen/mongot/util",
         "//src/main/java/com/xgen/mongot/util/bson",
         "//src/main/java/com/xgen/mongot/util/timers",
+        "@maven//:com_google_errorprone_error_prone_annotations",
         "@maven//:com_google_guava_guava",
         "@maven//:org_apache_lucene_lucene_core",
         "@maven//:org_jetbrains_annotations",

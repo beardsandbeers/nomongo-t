@@ -67,10 +67,21 @@ public class HighlightResolver {
       Operator operator,
       Optional<FieldPath> returnScope)
       throws InvalidQueryException {
+    return resolveHighlight(unresolvedHighlight, indexReader, operator, returnScope, path -> true);
+  }
+
+  public Highlight resolveHighlight(
+      UnresolvedHighlight unresolvedHighlight,
+      IndexReader indexReader,
+      Operator operator,
+      Optional<FieldPath> returnScope,
+      Predicate<FieldPath> visible)
+      throws InvalidQueryException {
     List<UnresolvedStringPath> unresolvedPaths = unresolvedHighlight.paths();
 
     Stream<StringPath> resolvedWildcardPaths =
-        resolveWildcardPaths(unresolvedPaths, indexReader, returnScope);
+        resolveWildcardPaths(unresolvedPaths, indexReader, returnScope)
+            .filter(p -> visible.test(p.getBaseFieldPath()));
 
     Stream<StringPath> resolvedNonWildcardPaths =
         resolveNonWildcardPaths(unresolvedPaths, indexReader, returnScope);

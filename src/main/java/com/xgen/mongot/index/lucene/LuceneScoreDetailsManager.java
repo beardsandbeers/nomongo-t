@@ -1,11 +1,13 @@
 package com.xgen.mongot.index.lucene;
 
+import com.google.errorprone.annotations.Var;
 import com.xgen.mongot.index.ScoreDetails;
 import com.xgen.mongot.index.lucene.query.ScoreDetailsWrappedQuery;
 import com.xgen.mongot.index.lucene.query.custom.WrappedKnnQuery;
 import com.xgen.mongot.index.lucene.streaming.StreamingKnnQuery;
 import com.xgen.mongot.index.query.QueryOptimizationFlags;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
@@ -52,33 +54,36 @@ class LuceneScoreDetailsManager {
           .map(hit -> new ScoreDetails(hit.score, "Vector similarity", List.of()))
           .toList();
     }
-    return Arrays.stream(topDocs.scoreDocs)
-        .map(
-            scoreDoc -> {
-              Explanation placeholder =
-                  Explanation.match(scoreDoc.score, this.luceneQuery.toString());
-              try {
-                ScoreDetailsWrappedQuery scoreDetailsWrappedQuery =
-                    ScoreDetailsWrappedQuery.wrap(this.luceneQuery);
-                try {
-                  return Optional.ofNullable(
-                          indexSearcher.explain(scoreDetailsWrappedQuery, scoreDoc.doc))
-                      .orElse(placeholder);
-                } catch (NullPointerException e) {
-                  LOG.atWarn()
-                      .addKeyValue("exceptionMessage", e.getMessage())
-                      .log(
-                          "IndexSearcher.explain raised a NullPointerException when "
-                              + "generating score details.");
-                  return placeholder;
-                }
-              } catch (IOException | UnsupportedOperationException e) {
-                LOG.warn("Could not generate explanation on query.", e);
-                return placeholder;
-              }
-            })
-        .map(LuceneScoreDetailsManager::createScoreDetails)
-        .collect(Collectors.toUnmodifiableList());
+    if (topDocs.scoreDocs.length == 0) {
+      return List.of();
+    }
+    @Var ScoreDetailsWrappedQuery wrapped = null;
+    String description = this.luceneQuery.toString();
+    var results = new ArrayList<ScoreDetails>(topDocs.scoreDocs.length);
+    @Var Query prepared = null;
+    for (var hit : topDocs.scoreDocs) {
+      Explanation placeholder = Explanation.match(hit.score, description);
+      @Var Explanation detail = placeholder;
+      try {
+        if (prepared == null) {
+          if (wrapped == null) {
+            wrapped = ScoreDetailsWrappedQuery.wrap(this.luceneQuery);
+          }
+          prepared = indexSearcher.rewrite(wrapped);
+        }
+        detail = Optional.ofNullable(indexSearcher.explain(prepared, hit.doc)).orElse(placeholder);
+      } catch (NullPointerException e) {
+        LOG.atWarn()
+            .addKeyValue("exceptionMessage", e.getMessage())
+            .log(
+                "IndexSearcher.explain raised a NullPointerException when generating score"
+                    + " details.");
+      } catch (IOException | UnsupportedOperationException e) {
+        LOG.warn("Could not generate explanation on query.", e);
+      }
+      results.add(createScoreDetails(detail));
+    }
+    return List.copyOf(results);
   }
 
   private static ScoreDetails createScoreDetails(Explanation explanation) {
