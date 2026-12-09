@@ -72,6 +72,7 @@ import org.bson.BsonArray;
  */
 public class MultiLuceneSearchIndexReader implements SearchIndexReader {
   private final List<LuceneSearchIndexReader> readers;
+  private final DynamicFeatureFlagRegistry dynamicFeatureFlagRegistry;
   private final boolean shouldCollectMultiPartitionEmptyBatchProducer;
   private final Optional<NamedExecutorService> concurrentSearchExecutor;
 
@@ -87,6 +88,7 @@ public class MultiLuceneSearchIndexReader implements SearchIndexReader {
         readers.size() >= 2,
         "There must be >= 2 underlying readers to construct MultiLuceneSearchIndexReader.");
     this.readers = readers;
+    this.dynamicFeatureFlagRegistry = dynamicFeatureFlagRegistry;
     this.concurrentSearchExecutor = concurrentSearchExecutor;
   }
 
@@ -310,6 +312,18 @@ public class MultiLuceneSearchIndexReader implements SearchIndexReader {
     List<AggregationIntermediateBatchProducer> aggregationBatchProducers =
         java.util.Collections.synchronizedList(new ArrayList<>(this.readers.size()));
 
+    QueryOptimizationFlags partitionFlags;
+    if (query instanceof CollectorQuery collector && collector.hasFacetExclusions()) {
+      var gated =
+          new QueryOptimizationFlags(
+              queryOptimizationFlags.omitSearchDocumentResults(),
+              Optional.of(
+                  this.dynamicFeatureFlagRegistry.snapshotClusterInvariant(
+                      DynamicFeatureFlags.DRILL_SIDEWAYS_FACETING)));
+      partitionFlags = query.computedFields().isPresent() ? gated.forFacetOpening() : gated;
+    } else {
+      partitionFlags = queryOptimizationFlags;
+    }
     try {
       executeOnAllPartitions(
           query,
@@ -319,7 +333,7 @@ public class MultiLuceneSearchIndexReader implements SearchIndexReader {
                   query,
                   queryCursorOptions,
                   batchSizeStrategy,
-                  queryOptimizationFlags,
+                  partitionFlags,
                   searchBatchProducers,
                   extraBatchProducersToClose,
                   facetBatchProducers,

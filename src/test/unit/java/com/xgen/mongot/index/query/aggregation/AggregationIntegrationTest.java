@@ -214,7 +214,7 @@ public class AggregationIntegrationTest extends AggregationTestSupport {
                   }
                 },
                 "count_value": {"$sum": "$count_value"},
-                "_rows": {"$push": {
+                "_rows": {"$push": {"$cond": [{"$ne": [{"$type": {"$getField": {"field": "k1", "input": {"$getField": {"field": "keys", "input": "$_id"}}}}}, "missing"]}, {
                   "k1": {
                     "$getField": {
                       "field": "k1",
@@ -224,7 +224,7 @@ public class AggregationIntegrationTest extends AggregationTestSupport {
                   "count_value": "$count_value",
                   "m0": "$m0",
                   "m1": "$m1"
-                }}
+                }, "$$REMOVE"]}}
               }},
               {"$project": {
                 "_id": "$_id",
@@ -343,7 +343,7 @@ public class AggregationIntegrationTest extends AggregationTestSupport {
                   }
                 },
                 "count_value": {"$sum": "$count_value"},
-                "_rows": {"$push": {
+                "_rows": {"$push": {"$cond": [{"$ne": [{"$type": {"$getField": {"field": "k3", "input": {"$getField": {"field": "keys", "input": "$_id"}}}}}, "missing"]}, {
                   "k3": {
                     "$getField": {
                       "field": "k3",
@@ -353,7 +353,7 @@ public class AggregationIntegrationTest extends AggregationTestSupport {
                   "count_value": "$count_value",
                   "m0": "$m0",
                   "m1": "$m1"
-                }}
+                }, "$$REMOVE"]}}
               }},
               {"$group": {
                 "_id": {
@@ -361,20 +361,20 @@ public class AggregationIntegrationTest extends AggregationTestSupport {
                   "k1": "$_id.k1"
                 },
                 "count_value": {"$sum": "$count_value"},
-                "_rows": {"$push": {
+                "_rows": {"$push": {"$cond": [{"$ne": [{"$type": "$_id.k2"}, "missing"]}, {
                   "k2": "$_id.k2",
                   "count_value": "$count_value",
                   "_leaf_rows": "$_rows"
-                }}
+                }, "$$REMOVE"]}}
               }},
               {"$group": {
                 "_id": "$_id.k0",
                 "count_value": {"$sum": "$count_value"},
-                "_rows": {"$push": {
+                "_rows": {"$push": {"$cond": [{"$ne": [{"$type": "$_id.k1"}, "missing"]}, {
                   "k1": "$_id.k1",
                   "count_value": "$count_value",
                   "_leaf_rows": "$_rows"
-                }}
+                }, "$$REMOVE"]}}
               }},
               {"$project": {
                 "_id": "$_id",
@@ -476,7 +476,7 @@ public class AggregationIntegrationTest extends AggregationTestSupport {
         aliasedIntermediate((TopAggregationSpec) specTree, resultTree.toIntermediateBson());
     List<BsonDocument> pipeline = buildPipeline(specTree);
 
-    assertEquals(4, intermediate.size());
+    assertEquals(5, intermediate.size());
     assertEquals(
         BsonArray.parse(
             """
@@ -494,6 +494,11 @@ public class AggregationIntegrationTest extends AggregationTestSupport {
                 "count": {"$numberLong": "1"},
                 "m0": 15.0,
                 "m1": {"$numberLong": "1"}
+              },
+              {
+                "$meta/group_name": {"parent": "f0"},
+                "$meta/keys": {"k0": "LA"},
+                "count": {"$numberLong": "-1"}
               },
               {
                 "$meta/group_name": "f0",
@@ -530,7 +535,7 @@ public class AggregationIntegrationTest extends AggregationTestSupport {
                     }
                   },
                   "count_value": {"$sum": "$count_value"},
-                  "_rows": {"$push": {
+                  "_rows": {"$push": {"$cond": [{"$ne": [{"$type": {"$getField": {"field": "k1", "input": {"$getField": {"field": "keys", "input": "$_id"}}}}}, "missing"]}, {
                     "k1": {
                       "$getField": {
                         "field": "k1",
@@ -540,7 +545,7 @@ public class AggregationIntegrationTest extends AggregationTestSupport {
                     "count_value": "$count_value",
                     "m0": "$m0",
                     "m1": "$m1"
-                  }}
+                  }, "$$REMOVE"]}}
                 }},
                 {"$project": {
                   "_id": "$_id",

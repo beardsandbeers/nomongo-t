@@ -655,7 +655,12 @@ class LuceneSearchBatchProducer implements BatchProducer {
                           highlights,
                           scoreDetailsForDoc,
                           storedSource,
-                          sortValuesForMongos.map(SearchSortValues::create),
+                          sortValuesForMongos.map(
+                              values ->
+                                  SearchSortValues.create(
+                                      values,
+                                      LuceneSearchBatchProducer.this.firstBatchCursorOptions
+                                          .binaryShardSortKeys())),
                           token,
                           rootDocumentid)
                       .toRawBson()));

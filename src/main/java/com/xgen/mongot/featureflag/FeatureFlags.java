@@ -197,6 +197,13 @@ public class FeatureFlags implements DocumentEncodable {
     return new Builder();
   }
 
+  /** Return an immutable copy with one configured override, preserving edition defaults. */
+  public FeatureFlags withFeature(Feature feature, boolean enabled) {
+    var states = new EnumMap<>(this.featureStates);
+    states.put(feature, enabled ? Feature.State.ENABLED : Feature.State.DISABLED);
+    return new FeatureFlags(states);
+  }
+
   /**
    * Builder for creating custom FeatureFlags configurations.
    *

@@ -30,6 +30,48 @@ public class SearchQueryTest {
   }
 
   @Test
+  public void numericIntervalsUseTheOrderOfTheReferencedField() throws Exception {
+    var flags = new SearchQueryParseOptions(false, false, false, true);
+    for (String interval : List.of("gte:NaN,lte:0.0", "gte:0.0,lte:-0.0")) {
+      var q =
+          BsonDocument.parse(
+              "{computedFields:{v:'$a'},compound:{filter:[{range:{path:'v'," + interval + "}}]}}");
+      assertThat(SearchQuery.fromBson(q, this.queryOptimizationFlags, flags)).isNotNull();
+      for (String paths : List.of("'a'", "['a','v']")) {
+        var physical =
+            BsonDocument.parse(
+                "{computedFields:{v:'$a'},range:{path:" + paths + "," + interval + "}}");
+        assertThrows(
+            BsonParseException.class,
+            () -> SearchQuery.fromBson(physical, this.queryOptimizationFlags, flags));
+      }
+    }
+  }
+
+  @Test
+  public void fromBson_aggregationSiblingWithNestedInlineFacet_rejectsScope() {
+    var document =
+        BsonDocument.parse(
+            """
+            {facet:{facets:{outer:{type:'string',path:'group',
+              facets:{child:{type:'string',path:'items.tag',
+                embeddedDocument:{path:'items',operator:{exists:{path:'items.tag'}}}}}},
+              other:{type:'string',path:'group',aggregations:{n:{type:'count'}}}}}}
+            """);
+
+    var error =
+        assertThrows(
+            BsonParseException.class,
+            () ->
+                SearchQuery.fromBson(
+                    document,
+                    this.queryOptimizationFlags,
+                    new SearchQueryParseOptions(false, true)));
+
+    assertThat(error).hasMessageThat().contains("embeddedDocument");
+  }
+
+  @Test
   public void fromBson_scopedOperatorSort_rejected() {
     BsonDocument document =
         BsonDocument.parse(

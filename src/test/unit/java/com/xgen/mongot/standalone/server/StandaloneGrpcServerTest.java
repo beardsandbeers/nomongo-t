@@ -4307,14 +4307,10 @@ public class StandaloneGrpcServerTest {
 
       assertInvalidFacetOrder(f, "shadowed", facet);
       assertInvalidFacetOrder(f, "shadowed-replay", facet);
-      var groups =
-          facetBuckets(
-              f,
-              "shadowed",
-              "{type:'number',path:'a.b',boundaries:[NaN,0,10],aggregations:{n:{type:'count'}}}");
-      assertThat(groups.stream().map(b -> b.asDocument().getNumber("n").intValue()).toList())
-          .containsExactly(2, 0)
-          .inOrder();
+      String aggregate =
+          "{type:'number',path:'a.b',boundaries:[NaN,0,10],aggregations:{n:{type:'count'}}}";
+      assertInvalidFacetOrder(f, "shadowed", aggregate);
+      assertInvalidFacetOrder(f, "shadowed-replay", aggregate);
     }
   }
 

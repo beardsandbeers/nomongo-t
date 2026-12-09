@@ -9,10 +9,20 @@ public class QueryCursorOptions extends BatchCursorOptions {
   private static final QueryCursorOptions DEFAULT_OPTIONS =
       new QueryCursorOptions(Optional.empty(), Optional.empty(), false);
   private final boolean requireSequenceTokens;
+  private final boolean binaryShardSortKeys;
 
   public QueryCursorOptions(
       Optional<Integer> docsRequested, Optional<Integer> batchSize, boolean requireSequenceTokens) {
+    this(docsRequested, batchSize, requireSequenceTokens, false);
+  }
+
+  private QueryCursorOptions(
+      Optional<Integer> docsRequested,
+      Optional<Integer> batchSize,
+      boolean requireSequenceTokens,
+      boolean binaryShardSortKeys) {
     super(docsRequested, batchSize);
+    this.binaryShardSortKeys = binaryShardSortKeys;
     this.requireSequenceTokens = requireSequenceTokens;
   }
 
@@ -29,6 +39,17 @@ public class QueryCursorOptions extends BatchCursorOptions {
     return this.requireSequenceTokens;
   }
 
+  /** The planner chose v2 for this cursor. GetMore retains the opening representation. */
+  @SuppressWarnings("removal")
+  public QueryCursorOptions withBinaryShardSortKeys() {
+    return new QueryCursorOptions(
+        this.docsRequested, this.batchSize, this.requireSequenceTokens, true);
+  }
+
+  public boolean binaryShardSortKeys() {
+    return this.binaryShardSortKeys;
+  }
+
   @Override
   public boolean equals(Object o) {
     if (this == o) {
@@ -38,11 +59,13 @@ public class QueryCursorOptions extends BatchCursorOptions {
       return false;
     }
     QueryCursorOptions that = (QueryCursorOptions) o;
-    return this.requireSequenceTokens == that.requireSequenceTokens && super.equals(that);
+    return this.requireSequenceTokens == that.requireSequenceTokens
+        && this.binaryShardSortKeys == that.binaryShardSortKeys
+        && super.equals(that);
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(this.requireSequenceTokens, super.hashCode());
+    return Objects.hash(this.requireSequenceTokens, this.binaryShardSortKeys, super.hashCode());
   }
 }

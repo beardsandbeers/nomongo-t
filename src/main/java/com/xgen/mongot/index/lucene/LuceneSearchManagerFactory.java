@@ -10,6 +10,7 @@ import com.xgen.mongot.index.definition.FieldDefinitionResolver;
 import com.xgen.mongot.index.definition.SearchFieldDefinitionResolver;
 import com.xgen.mongot.index.definition.VectorFieldSpecification;
 import com.xgen.mongot.index.definition.quantization.VectorQuantization;
+import com.xgen.mongot.index.lucene.GenericDrillSidewaysFactory.FacetQuery;
 import com.xgen.mongot.index.lucene.LuceneAggregationPlanResolver.AggregationPlan;
 import com.xgen.mongot.index.lucene.LuceneAggregationSearchManager.AggregationQueryInfo;
 import com.xgen.mongot.index.lucene.LuceneFacetCollectorSearchManager.FacetCollectorQueryInfo;
@@ -62,7 +63,8 @@ class LuceneSearchManagerFactory {
       Optional<SequenceToken> searchAfter,
       AggregationPlan aggregationPlan,
       int indexPartitionId,
-      boolean applyLimitOnReduce) {
+      boolean applyLimitOnReduce,
+      boolean omitHits) {
     return new MeteredLuceneSearchManager<>(
         this.metricsUpdater,
         new LuceneAggregationSearchManager(
@@ -74,6 +76,7 @@ class LuceneSearchManagerFactory {
             aggregationPlan,
             indexPartitionId,
             applyLimitOnReduce,
+            omitHits,
             this.metricsUpdater.getSearchAggregationMetricsReporter()));
   }
 
@@ -181,7 +184,7 @@ class LuceneSearchManagerFactory {
   LuceneSearchManager<GenericDrillSidewaysResultFacetCollectorQueryInfo>
       newFacetGenericDrillSidewaysCollectorManager(
           Query query,
-          Map<String, LuceneDrillSideways> facetToDrillSidewaysFacetQueries,
+          Map<String, FacetQuery> facetToDrillSidewaysFacetQueries,
           Optional<Sort> luceneSort,
           Optional<SequenceToken> searchAfter,
           boolean concurrentQuery,

@@ -206,7 +206,7 @@ public class ShardMergePipelineBuilderTest {
                   }
                 },
                 "count_value": {"$sum": "$count_value"},
-                "_rows": {"$push": {
+                "_rows": {"$push": {"$cond": [{"$ne": [{"$type": {"$getField": {"field": "k1", "input": {"$getField": {"field": "keys", "input": "$_id"}}}}}, "missing"]}, {
                   "k1": {
                     "$getField": {
                       "field": "k1",
@@ -215,7 +215,7 @@ public class ShardMergePipelineBuilderTest {
                   },
                   "count_value": "$count_value",
                   "m0": "$m0"
-                }}
+                }, "$$REMOVE"]}}
               }},
               {"$project": {
                 "_id": "$_id",
@@ -267,12 +267,12 @@ public class ShardMergePipelineBuilderTest {
             """
             {"$group": {
               "_id": {
-                "group_name": {
-                  "$getField": {
-                    "field": {"$literal": "$meta/group_name"},
-                    "input": "$$ROOT"
-                  }
-                },
+                "group_name": {"$let": {
+                  "vars": {"tag": {"$getField": {
+                    "field": {"$literal": "$meta/group_name"}, "input": "$$ROOT"
+                  }}},
+                  "in": {"$ifNull": ["$$tag.parent", "$$tag"]}
+                }},
                 "keys": {"$getField": {"field": {"$literal": "$meta/keys"}, "input": "$$ROOT"}}
               },
               "count_value": {"$sum": "$count"},
@@ -280,6 +280,13 @@ public class ShardMergePipelineBuilderTest {
               "m1": {"$max": "$m1"}
             }}
             """);
+    for (String alias : List.of("m0", "m1")) {
+      String op = alias.equals("m0") ? "$min" : "$max";
+      var key =
+          BsonDocument.parse("{'$cond':[{'$eq':[{'$type':'$" + alias + "'},'missing']},null,0]}");
+      key.getArray("$cond").set(2, ShardMergeKey.encode(new BsonString("$" + alias)));
+      expectedGroup.getDocument("$group").getDocument(alias).put(op, key);
+    }
     assertEquals(expectedGroup, pipeline.get(0));
 
     BsonArray expectedByCityArm =
@@ -298,7 +305,7 @@ public class ShardMergePipelineBuilderTest {
                   }
                 },
                 "count_value": {"$sum": "$count_value"},
-                "_rows": {"$push": {
+                "_rows": {"$push": {"$cond": [{"$ne": [{"$type": {"$getField": {"field": "k1", "input": {"$getField": {"field": "keys", "input": "$_id"}}}}}, "missing"]}, {
                   "k1": {
                     "$getField": {
                       "field": "k1",
@@ -308,7 +315,7 @@ public class ShardMergePipelineBuilderTest {
                   "count_value": "$count_value",
                   "m0": "$m0",
                   "m1": "$m1"
-                }}
+                }, "$$REMOVE"]}}
               }},
               {"$project": {
                 "_id": "$_id",
@@ -333,6 +340,31 @@ public class ShardMergePipelineBuilderTest {
               }}
             ]
             """);
+    var metrics =
+        expectedByCityArm
+            .getLast()
+            .asDocument()
+            .getDocument("$project")
+            .getDocument("by_color")
+            .getDocument("buckets")
+            .getDocument("$map")
+            .getDocument("in");
+    for (String name : List.of("cheapest", "priciest")) {
+      String alias = name.equals("cheapest") ? "m0" : "m1";
+      var original =
+          new BsonDocument(
+              "$ifNull",
+              new BsonArray(
+                  List.of(
+                      ShardMergeKey.decode(new BsonString("$$row." + alias)),
+                      org.bson.BsonNull.VALUE)));
+      metrics.put(
+          name,
+          new BsonDocument(
+              "$let",
+              new BsonDocument("vars", new BsonDocument("extreme", original))
+                  .append("in", MinMaxShardMerge.decodeProjection("$$extreme"))));
+    }
     assertEquals(expectedByCityArm, pipeline.get(1).getDocument("$facet").getArray("f0"));
   }
 
@@ -377,7 +409,7 @@ public class ShardMergePipelineBuilderTest {
                   }
                 },
                 "count_value": {"$sum": "$count_value"},
-                "_rows": {"$push": {
+                "_rows": {"$push": {"$cond": [{"$ne": [{"$type": {"$getField": {"field": "k3", "input": {"$getField": {"field": "keys", "input": "$_id"}}}}}, "missing"]}, {
                   "k3": {
                     "$getField": {
                       "field": "k3",
@@ -386,7 +418,7 @@ public class ShardMergePipelineBuilderTest {
                   },
                   "count_value": "$count_value",
                   "m0": "$m0"
-                }}
+                }, "$$REMOVE"]}}
               }},
               {"$group": {
                 "_id": {
@@ -394,20 +426,20 @@ public class ShardMergePipelineBuilderTest {
                   "k1": "$_id.k1"
                 },
                 "count_value": {"$sum": "$count_value"},
-                "_rows": {"$push": {
+                "_rows": {"$push": {"$cond": [{"$ne": [{"$type": "$_id.k2"}, "missing"]}, {
                   "k2": "$_id.k2",
                   "count_value": "$count_value",
                   "_leaf_rows": "$_rows"
-                }}
+                }, "$$REMOVE"]}}
               }},
               {"$group": {
                 "_id": "$_id.k0",
                 "count_value": {"$sum": "$count_value"},
-                "_rows": {"$push": {
+                "_rows": {"$push": {"$cond": [{"$ne": [{"$type": "$_id.k1"}, "missing"]}, {
                   "k1": "$_id.k1",
                   "count_value": "$count_value",
                   "_leaf_rows": "$_rows"
-                }}
+                }, "$$REMOVE"]}}
               }},
               {"$project": {
                 "_id": "$_id",
@@ -498,7 +530,7 @@ public class ShardMergePipelineBuilderTest {
                   }
                 },
                 "count_value": {"$sum": "$count_value"},
-                "_rows": {"$push": {
+                "_rows": {"$push": {"$cond": [{"$ne": [{"$type": {"$getField": {"field": "k1", "input": {"$getField": {"field": "keys", "input": "$_id"}}}}}, "missing"]}, {
                   "k1": {
                     "$getField": {
                       "field": "k1",
@@ -507,12 +539,12 @@ public class ShardMergePipelineBuilderTest {
                   },
                   "count_value": "$count_value",
                   "m0": "$m0"
-                }}
+                }, "$$REMOVE"]}}
               }},
               {"$sort": {"count_value": -1, "_id": 1}},
               {"$limit": 2},
               {"$project": {
-                "_id": "$_id",
+                "_id": {"$let": {"vars": {"entry": {"$first": {"$objectToArray": "$_id"}}}, "in": "$$entry.v"}},
                 "count": {"total": "$count_value"},
                 "by_color": {"buckets": {"$map": {
                   "input": {"$slice": [
@@ -524,7 +556,7 @@ public class ShardMergePipelineBuilderTest {
                   ]},
                   "as": "row",
                   "in": {
-                    "_id": "$$row.k1",
+                    "_id": {"$let": {"vars": {"entry": {"$first": {"$objectToArray": "$$row.k1"}}}, "in": "$$entry.v"}},
                     "sum_price": "$$row.m0"
                   }
                 }}}
@@ -583,7 +615,7 @@ public class ShardMergePipelineBuilderTest {
                   }
                 },
                 "count_value": {"$sum": "$count_value"},
-                "_rows": {"$push": {
+                "_rows": {"$push": {"$cond": [{"$ne": [{"$type": {"$getField": {"field": "k3", "input": {"$getField": {"field": "keys", "input": "$_id"}}}}}, "missing"]}, {
                   "k3": {
                     "$getField": {
                       "field": "k3",
@@ -592,7 +624,7 @@ public class ShardMergePipelineBuilderTest {
                   },
                   "count_value": "$count_value",
                   "m0": "$m0"
-                }}
+                }, "$$REMOVE"]}}
               }},
               {"$group": {
                 "_id": {
@@ -600,25 +632,25 @@ public class ShardMergePipelineBuilderTest {
                   "k1": "$_id.k1"
                 },
                 "count_value": {"$sum": "$count_value"},
-                "_rows": {"$push": {
+                "_rows": {"$push": {"$cond": [{"$ne": [{"$type": "$_id.k2"}, "missing"]}, {
                   "k2": "$_id.k2",
                   "count_value": "$count_value",
                   "_leaf_rows": "$_rows"
-                }}
+                }, "$$REMOVE"]}}
               }},
               {"$group": {
                 "_id": "$_id.k0",
                 "count_value": {"$sum": "$count_value"},
-                "_rows": {"$push": {
+                "_rows": {"$push": {"$cond": [{"$ne": [{"$type": "$_id.k1"}, "missing"]}, {
                   "k1": "$_id.k1",
                   "count_value": "$count_value",
                   "_leaf_rows": "$_rows"
-                }}
+                }, "$$REMOVE"]}}
               }},
               {"$sort": {"count_value": -1, "_id": 1}},
               {"$limit": 5},
               {"$project": {
-                "_id": "$_id",
+                "_id": {"$let": {"vars": {"entry": {"$first": {"$objectToArray": "$_id"}}}, "in": "$$entry.v"}},
                 "count": {"total": "$count_value"},
                 "by_region": {"buckets": {"$map": {
                   "input": {"$slice": [
@@ -630,7 +662,7 @@ public class ShardMergePipelineBuilderTest {
                   ]},
                   "as": "row",
                   "in": {
-                    "_id": "$$row.k1",
+                    "_id": {"$let": {"vars": {"entry": {"$first": {"$objectToArray": "$$row.k1"}}}, "in": "$$entry.v"}},
                     "count": {"total": "$$row.count_value"},
                     "by_city": {"buckets": {"$map": {
                       "input": {"$slice": [
@@ -642,7 +674,7 @@ public class ShardMergePipelineBuilderTest {
                       ]},
                       "as": "leaf",
                       "in": {
-                        "_id": "$$leaf.k2",
+                        "_id": {"$let": {"vars": {"entry": {"$first": {"$objectToArray": "$$leaf.k2"}}}, "in": "$$entry.v"}},
                         "count": {"total": "$$leaf.count_value"},
                         "by_color": {"buckets": {"$map": {
                           "input": {"$slice": [
@@ -654,7 +686,7 @@ public class ShardMergePipelineBuilderTest {
                           ]},
                           "as": "leaf",
                           "in": {
-                            "_id": "$$leaf.k3",
+                            "_id": {"$let": {"vars": {"entry": {"$first": {"$objectToArray": "$$leaf.k3"}}}, "in": "$$entry.v"}},
                             "sum_price": "$$leaf.m0"
                           }
                         }}}
@@ -684,13 +716,13 @@ public class ShardMergePipelineBuilderTest {
         BsonDocument.parse(
             """
             {"$project": {
-              "_id": "$_id",
+              "_id": {"$let": {"vars": {"entry": {"$first": {"$objectToArray": "$_id"}}}, "in": "$$entry.v"}},
               "count": {"total": "$count_value"},
               "by_price": {"buckets": {"$map": {
                 "input": {"$sortArray": {"input": "$_rows", "sortBy": {"k1": 1}}},
                 "as": "row",
                 "in": {
-                  "_id": "$$row.k1",
+                  "_id": {"$let": {"vars": {"entry": {"$first": {"$objectToArray": "$$row.k1"}}}, "in": "$$entry.v"}},
                   "sum_price": "$$row.m0"
                 }
               }}}
@@ -712,7 +744,7 @@ public class ShardMergePipelineBuilderTest {
         BsonDocument.parse(
             """
             {"$project": {
-              "_id": "$_id",
+              "_id": {"$let": {"vars": {"entry": {"$first": {"$objectToArray": "$_id"}}}, "in": "$$entry.v"}},
               "count": {"total": "$count_value"},
               "by_color": {"buckets": {"$map": {
                 "input": {"$slice": [
@@ -724,7 +756,7 @@ public class ShardMergePipelineBuilderTest {
                 ]},
                 "as": "row",
                 "in": {
-                  "_id": "$$row.k1",
+                  "_id": {"$let": {"vars": {"entry": {"$first": {"$objectToArray": "$$row.k1"}}}, "in": "$$entry.v"}},
                   "sum_price": "$$row.m0"
                 }
               }}}
@@ -750,13 +782,13 @@ public class ShardMergePipelineBuilderTest {
         BsonDocument.parse(
             """
             {"$project": {
-              "_id": "$_id",
+              "_id": {"$let": {"vars": {"entry": {"$first": {"$objectToArray": "$_id"}}}, "in": "$$entry.v"}},
               "count": {"total": "$count_value"},
               "by_price": {"buckets": {"$map": {
                 "input": {"$sortArray": {"input": "$_rows", "sortBy": {"k1": 1}}},
                 "as": "row",
                 "in": {
-                  "_id": "$$row.k1",
+                  "_id": {"$let": {"vars": {"entry": {"$first": {"$objectToArray": "$$row.k1"}}}, "in": "$$entry.v"}},
                   "count": {"total": "$$row.count_value"},
                   "by_color": {"buckets": {"$map": {
                     "input": {"$slice": [
@@ -768,7 +800,7 @@ public class ShardMergePipelineBuilderTest {
                     ]},
                     "as": "leaf",
                     "in": {
-                      "_id": "$$leaf.k2",
+                      "_id": {"$let": {"vars": {"entry": {"$first": {"$objectToArray": "$$leaf.k2"}}}, "in": "$$entry.v"}},
                       "sum_price": "$$leaf.m0"
                     }
                   }}}
@@ -806,7 +838,7 @@ public class ShardMergePipelineBuilderTest {
         BsonDocument.parse(
             """
             {"$project": {
-              "_id": "$_id",
+              "_id": {"$let": {"vars": {"entry": {"$first": {"$objectToArray": "$_id"}}}, "in": "$$entry.v"}},
               "count": {"total": "$count_value"},
               "by_price": {"buckets": {"$map": {
                 "input": {"$map": {
@@ -817,7 +849,7 @@ public class ShardMergePipelineBuilderTest {
                       "in": {"$mergeObjects": [
                         "$$row",
                         {"__boundarySortRank": {"$cond": [
-                          {"$eq": ["$$row.k1", "other"]},
+                          {"$eq": [{"$let": {"vars": {"entry": {"$first": {"$objectToArray": "$$row.k1"}}}, "in": "$$entry.v"}}, "other"]},
                           1,
                           0
                         ]}}
@@ -834,7 +866,7 @@ public class ShardMergePipelineBuilderTest {
                 }},
                 "as": "row",
                 "in": {
-                  "_id": "$$row.k1",
+                  "_id": {"$let": {"vars": {"entry": {"$first": {"$objectToArray": "$$row.k1"}}}, "in": "$$entry.v"}},
                   "count": {"total": "$$row.count_value"},
                   "by_color": {"buckets": {"$map": {
                     "input": {"$slice": [
@@ -846,7 +878,7 @@ public class ShardMergePipelineBuilderTest {
                     ]},
                     "as": "leaf",
                     "in": {
-                      "_id": "$$leaf.k2",
+                      "_id": {"$let": {"vars": {"entry": {"$first": {"$objectToArray": "$$leaf.k2"}}}, "in": "$$entry.v"}},
                       "sum_price": "$$leaf.m0"
                     }
                   }}}

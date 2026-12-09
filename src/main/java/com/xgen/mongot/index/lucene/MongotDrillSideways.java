@@ -85,6 +85,46 @@ public class MongotDrillSideways extends DrillSideways {
     this.maybeTokenFacetsStateCache = maybeTokenFacetsStateCache;
   }
 
+  // Lucene indexes MultiFacets by field path. The same field can have several named projections,
+  // each with its own match population, ranges, and counts.
+  private record Projection(Facets facets, long population) {}
+
+  private static final class ProjectedFacets extends MultiFacets {
+    private final Map<String, Projection> byName;
+
+    ProjectedFacets(Map<String, Facets> byPath, Map<String, Projection> byName) {
+      super(byPath);
+      this.byName = byName;
+    }
+  }
+
+  static Facets facetsForDimension(DrillSidewaysResult result, String dimension) {
+    return result.facets instanceof ProjectedFacets projected
+        ? projected.byName.get(dimension).facets()
+        : result.facets;
+  }
+
+  static long defaultBucketPopulation(DrillSidewaysResult result, String dimension) {
+    if (result.facets instanceof ProjectedFacets projected) {
+      return projected.byName.get(dimension).population();
+    }
+    // A native Lucene result carries its per-dimension match sets directly.
+    if (result.drillSidewaysDims != null) {
+      for (int i = 0; i < result.drillSidewaysDims.length; i++) {
+        if (result.drillSidewaysDims[i].equals(dimension)) {
+          return population(result.drillSidewaysFacetsCollector[i]);
+        }
+      }
+    }
+    throw new IllegalStateException("Missing drill-sideways matches for facet " + dimension);
+  }
+
+  private static long population(FacetsCollector matches) {
+    return matches.getMatchingDocs().stream()
+        .mapToLong(FacetsCollector.MatchingDocs::totalHits)
+        .sum();
+  }
+
   @Override
   protected Facets buildFacetsResult(
       @Nullable FacetsCollector ignoredDrillDowns,
@@ -92,12 +132,20 @@ public class MongotDrillSideways extends DrillSideways {
       String[] drillSidewaysDims)
       throws IOException {
     // This represents all the facets we want counts over
-    Map<String, Facets> dimToDrillSidewaysFacets = new HashMap<>();
+    Map<String, Facets> byPath = new HashMap<>();
+    Map<String, Projection> byName = new HashMap<>();
 
     List<String> emptyStateLuceneFieldNames = new ArrayList<>();
     for (int i = 0; i < drillSideways.length; i++) {
       String dim = drillSidewaysDims[i];
       FacetDefinition facetDefinition = this.collector.facetDefinitions().get(dim);
+      Map<String, Facets> dimToDrillSidewaysFacets = new HashMap<>(1);
+      long population =
+          facetDefinition instanceof FacetDefinition.BoundaryFacetDefinition<?> boundary
+                  && boundary.defaultBucketName().isPresent()
+              ? population(drillSideways[i])
+              : 0;
+
       try {
         switch (facetDefinition) {
           case FacetDefinition.StringFacetDefinition stringFacetDefinition -> {
@@ -138,6 +186,8 @@ public class MongotDrillSideways extends DrillSideways {
                     this.facetContext, boundary, this.returnScope, drillSideways[i]));
           }
         }
+        byPath.putAll(dimToDrillSidewaysFacets);
+        byName.put(dim, new Projection(new MultiFacets(dimToDrillSidewaysFacets), population));
       } catch (InvalidQueryException e) {
         // This Runtime exception is actually caught in the public MongotDrillSideways.searchSafe()
         // method and the unwrapped checked exception is rethrown.
@@ -149,7 +199,20 @@ public class MongotDrillSideways extends DrillSideways {
       FLOGGER.atInfo().atMostEvery(1, TimeUnit.HOURS).log(
           "TokenSsdvFacetState is empty for LuceneFieldName: %s", emptyStateLuceneFieldNames);
     }
-    return new MultiFacets(dimToDrillSidewaysFacets);
+    return new ProjectedFacets(byPath, byName);
+  }
+
+  DrillSidewaysResult facetResult(String dimension, FacetsCollector matches)
+      throws IOException, InvalidQueryException {
+    var collectors = new FacetsCollector[] {matches};
+    var dimensions = new String[] {dimension};
+    try {
+      return new DrillSidewaysResult(
+          buildFacetsResult(null, collectors, dimensions), null, null, null, null);
+    } catch (RuntimeException e) {
+      CheckedExceptionUtils.propagateCheckedIfType(e, InvalidQueryException.class);
+      throw e;
+    }
   }
 
   @VisibleForTesting

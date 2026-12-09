@@ -53,6 +53,15 @@ public class SortUtilTest {
   }
 
   @Test
+  public void comparesIndexedStringsInUnicodeCodePointOrder() {
+    assertCompare(
+        -1,
+        new BsonString("x\uE000"),
+        new BsonString("x\uD800\uDC00"),
+        NullEmptySortPosition.LOWEST);
+  }
+
+  @Test
   public void compareNullWhenNullEmptySortPositionLowest() {
     assertCompare(
         -1, BsonNull.VALUE, new BsonDouble(Double.NEGATIVE_INFINITY), NullEmptySortPosition.LOWEST);

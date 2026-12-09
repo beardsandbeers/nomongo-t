@@ -17,11 +17,13 @@ import com.xgen.mongot.index.definition.NumericFieldDefinition;
 import com.xgen.mongot.index.definition.NumericFieldOptions;
 import com.xgen.mongot.index.definition.SearchFieldDefinitionResolver;
 import com.xgen.mongot.index.definition.SearchIndexCapabilities;
+import com.xgen.mongot.index.definition.StringFacetFieldDefinition;
 import com.xgen.mongot.index.lucene.field.FieldName;
 import com.xgen.mongot.index.lucene.util.LuceneDoubleConversionUtils;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.ReturnScope;
 import com.xgen.mongot.index.query.aggregation.NumericBucketOrdinals;
+import com.xgen.mongot.index.query.collectors.AggregationFacetDefinition;
 import com.xgen.mongot.index.query.collectors.FacetCollector;
 import com.xgen.mongot.index.query.collectors.FacetDefinition;
 import com.xgen.mongot.index.query.operators.EmbeddedDocumentScope;
@@ -85,10 +87,10 @@ public class LuceneFacetContext {
 
   /**
    * Returns a field definition that can be faceted on, either {@link
-   * com.xgen.mongot.index.definition.TokenFieldDefinition} or {@link
-   * com.xgen.mongot.index.definition.StringFacetFieldDefinition}. Defaults to StringFacet when both
-   * are present. The ability to facet over `token` was introduced later, so users that have both
-   * fields defined will expect `StringFacet` to be used for faceting.
+   * com.xgen.mongot.index.definition.TokenFieldDefinition} or {@link StringFacetFieldDefinition}.
+   * Defaults to StringFacet when both are present. The ability to facet over `token` was introduced
+   * later, so users that have both fields defined will expect `StringFacet` to be used for
+   * faceting.
    *
    * @param stringFacetDefinition the stringFacet definition from user's query
    * @return FacetableStringFieldDefinition from the Lucene index definition
@@ -212,6 +214,45 @@ public class LuceneFacetContext {
           new NumericBucketOrdinals(FieldPath.parse(numeric.path()), root, numeric.boundaries()));
     }
     return Optional.empty();
+  }
+
+  Optional<NumericBucketOrdinals> aggregationBoundaryOrdinals(
+      FacetDefinition.BoundaryFacetDefinition<?> facet,
+      Optional<FieldPath> scope,
+      FieldName.TypeField aggregationType) {
+    try {
+      var primary = getBoundaryFacetFieldType(facet, scope);
+      var columns = boundaryBucketOrdinals(facet, scope, primary);
+      if (columns.isPresent() || primary == aggregationType) {
+        return columns;
+      }
+      // A dual number mapping with different options writes both columns. The
+      // ordinary facet reads the legacy column, including its own boundary encoding.
+      return Optional.of(
+          new NumericBucketOrdinals(
+              List.of(boundaryColumn(facet, FieldPath.parse(facet.path()), primary, false))));
+    } catch (InvalidQueryException e) {
+      // LuceneAggregationPlanResolver unwraps checked errors from the registry callback.
+      throw new IllegalStateException(e.getMessage(), e);
+    }
+  }
+
+  void validateAggregationGroup(AggregationFacetDefinition facet, Optional<FieldPath> scope)
+      throws InvalidQueryException {
+    validateDefinition(facet.group(), scope);
+    if (facet.group() instanceof FacetDefinition.StringFacetDefinition string
+        && getStringFacetFieldDefinition(string, scope) instanceof StringFacetFieldDefinition) {
+      // Legacy labels omit empty strings and use a different truncation limit even
+      // when a co-indexed token has the identity normalizer.
+      throw new InvalidQueryException(
+          "Cannot aggregate on field \""
+              + facet.path()
+              + "\" because it uses a legacy stringFacet mapping. Search aggregation requires a"
+              + " token field.");
+    }
+    for (var child : facet.facets().values()) {
+      validateAggregationGroup(child, scope);
+    }
   }
 
   Optional<NumericBucketOrdinals> boundaryBucketOrdinals(
@@ -435,8 +476,10 @@ public class LuceneFacetContext {
     return switch (number.getBsonType()) {
       case INT32, INT64 ->
           v2Types.contains(typeField)
-              ? LuceneDoubleConversionUtils.toMqlIndexedLong(number.longValue())
-              : LuceneDoubleConversionUtils.toIndexedLong(number.longValue());
+              ? LuceneDoubleConversionUtils.toMqlSortableLong(
+                  LuceneDoubleConversionUtils.ceilingDouble(number.longValue()))
+              : LuceneDoubleConversionUtils.toLong(
+                  LuceneDoubleConversionUtils.ceilingDouble(number.longValue()));
       case DOUBLE ->
           v2Types.contains(typeField)
               ? LuceneDoubleConversionUtils.toMqlSortableLong(number.asDouble().getValue())
@@ -475,7 +518,7 @@ public class LuceneFacetContext {
                 .representation()
             == NumericFieldOptions.Representation.INT64
         && value.isDouble()
-        && value.asDouble().getValue() > Long.MAX_VALUE;
+        && value.asDouble().getValue() >= 0x1.0p63;
   }
 
   private <T> Optional<T> getFacetField(

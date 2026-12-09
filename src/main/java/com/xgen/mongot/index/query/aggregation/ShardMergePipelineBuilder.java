@@ -126,6 +126,12 @@ public final class ShardMergePipelineBuilder {
     /** User-facing top-level facet branch name in the response. */
     final String userFacetName;
 
+    boolean binaryGroupKeys;
+
+    BsonValue publicKey(BsonValue key) {
+      return this.binaryGroupKeys ? ShardMergeKey.decode(key) : key;
+    }
+
     PathMergeConfig(String userFacetName) {
       this.userFacetName = userFacetName;
     }
@@ -175,6 +181,7 @@ public final class ShardMergePipelineBuilder {
   }
 
   // Stage 1: $group — metric field accumulators from leaf specs
+  private final BsonDocument metricSortKeys = new BsonDocument();
   private final BsonDocument metricAccumulators = new BsonDocument();
 
   // Stage 2: $facet — per-path sub-pipelines from top-level specs
@@ -230,12 +237,17 @@ public final class ShardMergePipelineBuilder {
     return this.sortDirections;
   }
 
+  void prepareSortKey(String wireKey) {
+    String alias = wirePartialAlias(wireKey);
+    this.metricSortKeys.put(alias, ShardMergeKey.encodeComponents(new BsonString("$" + alias)));
+  }
+
   private String requireCurrentFacetAlias() {
     return this.currentFacetAlias.orElseThrow(
         () -> new IllegalStateException("beginPath() must be called first"));
   }
 
-  private String wirePartialAlias(String wirePartial) {
+  String wirePartialAlias(String wirePartial) {
     return this.aliasPlan.wirePartialAlias(wirePartial);
   }
 
@@ -290,12 +302,16 @@ public final class ShardMergePipelineBuilder {
 
   /** Called by leaf metric specs — adds accumulator to Stage 1 $group. */
   public void addMetricAccumulator(String wireField, BsonDocument expr) {
-    String facetAlias = requireCurrentFacetAlias();
-    String alias = wirePartialAlias(wireField);
-    this.metricAccumulators.append(
-        alias,
+    addAliasedMetricAccumulator(
+        wireField,
         ShardMergeAliasExpressions.rewriteWireRefs(expr, this.aliasPlan.wirePartialToAliasMap())
             .asDocument());
+  }
+
+  void addAliasedMetricAccumulator(String wireField, BsonDocument expr) {
+    String facetAlias = requireCurrentFacetAlias();
+    String alias = wirePartialAlias(wireField);
+    this.metricAccumulators.append(alias, expr);
     this.pathConfigs.get(facetAlias).accumulatorFields.add(alias);
   }
 
@@ -330,16 +346,37 @@ public final class ShardMergePipelineBuilder {
    */
   public List<BsonDocument> build(String countType) {
     // Stage1: $group
+    @Var
+    BsonValue branch =
+        IntermediateAggregationMetaField.rootFieldExpression(
+            IntermediateAggregationMetaField.GROUP_NAME);
+    if (this.pathConfigs.values().stream().anyMatch(path -> path.groupLevels.size() > 1)) {
+      // Parent adjustments carry an object tag. Legacy planners ignore it; this planner groups
+      // the adjustment under its facet and key prefix, alongside the legacy leaf counts.
+      branch =
+          new BsonDocument(
+              "$let",
+              new BsonDocument("vars", new BsonDocument("tag", branch))
+                  .append(
+                      "in",
+                      new BsonDocument(
+                          "$ifNull",
+                          new BsonArray(
+                              List.of(
+                                  new BsonString(
+                                      "$$tag." + IntermediateAggregationMetaField.PARENT_TAG_FIELD),
+                                  new BsonString("$$tag"))))));
+    }
+    boolean binaryKeys =
+        this.pathConfigs.values().stream().anyMatch(path -> !path.termsLevelLimits.isEmpty());
+    BsonDocument keys =
+        IntermediateAggregationMetaField.rootFieldExpression(IntermediateAggregationMetaField.KEYS);
     BsonDocument groupId =
         new BsonDocument()
-            .append(
-                IntermediateAggregationMetaField.ID_GROUP_NAME,
-                IntermediateAggregationMetaField.rootFieldExpression(
-                    IntermediateAggregationMetaField.GROUP_NAME))
+            .append(IntermediateAggregationMetaField.ID_GROUP_NAME, branch)
             .append(
                 IntermediateAggregationMetaField.ID_KEYS,
-                IntermediateAggregationMetaField.rootFieldExpression(
-                    IntermediateAggregationMetaField.KEYS));
+                binaryKeys ? ShardMergeKey.encodeComponents(keys) : keys);
     BsonDocument groupBody =
         new BsonDocument()
             .append("_id", groupId)
@@ -360,13 +397,14 @@ public final class ShardMergePipelineBuilder {
       PathMergeConfig config = entry.getValue();
       BsonArray arm = this.facetPipelines.get(facetAlias).asArray();
 
+      config.binaryGroupKeys = binaryKeys;
       int depth = config.groupLevels.size();
       if (depth >= 2) {
         for (int stage = 0; stage < depth - 1; stage++) {
           arm.add(buildNestedGroupStage(config, stage));
         }
         if (isBoundaryLevel(config, 0)) {
-          appendGroupedBoundarySortStage(arm, boundaryDefaultKey(config, 0));
+          appendGroupedBoundarySortStage(arm, boundaryDefaultKey(config, 0), config);
         } else {
           appendNestedTermsTopNStages(arm, config, 0);
         }
@@ -377,7 +415,7 @@ public final class ShardMergePipelineBuilder {
             "single-level facet arm %s requires leaf metric projections",
             config.userFacetName);
         if (isBoundaryLevel(config, 0)) {
-          appendFlatBoundarySortStage(arm, 0, boundaryDefaultKey(config, 0));
+          appendFlatBoundarySortStage(arm, 0, boundaryDefaultKey(config, 0), config);
         } else {
           appendFlatTermsTopNStages(arm, config);
         }
@@ -430,10 +468,14 @@ public final class ShardMergePipelineBuilder {
             userFacetName, new BsonDocument("buckets", new BsonDocument("$map", mapExpr)));
       }
     }
-    replaceWithBody.append("facet", facetBody);
+    replaceWithBody.append("facet", literalObject(facetBody));
     BsonDocument replaceWithStage = new BsonDocument("$replaceWith", replaceWithBody);
 
-    return List.of(groupStage, facetStage, replaceWithStage);
+    if (this.metricSortKeys.isEmpty()) {
+      return List.of(groupStage, facetStage, replaceWithStage);
+    }
+    return List.of(
+        new BsonDocument("$set", this.metricSortKeys), groupStage, facetStage, replaceWithStage);
   }
 
   private static boolean usesDirectFacetReference(PathMergeConfig config) {
@@ -459,7 +501,7 @@ public final class ShardMergePipelineBuilder {
       for (String field : config.accumulatorFields) {
         pushDoc.append(field, new BsonString("$" + field));
       }
-      return groupStage(groupId, pushDoc);
+      return groupStage(groupId, pushDoc, pushDoc.get(GroupingKeyAliases.alias(depth - 1)));
     }
 
     int prefixEnd = depth - 2 - stageIndex;
@@ -470,16 +512,15 @@ public final class ShardMergePipelineBuilder {
             .append(pushedAlias, new BsonString("$_id." + pushedAlias))
             .append(COUNT_VALUE_FIELD, new BsonString("$" + COUNT_VALUE_FIELD))
             .append("_leaf_rows", new BsonString("$_rows"));
-    return groupStage(groupId, pushDoc);
+    return groupStage(groupId, pushDoc, pushDoc.get(pushedAlias));
   }
 
   /** Strategy B: {@code $project} nested child branch buckets from grouped rows. */
   private static BsonDocument buildNestedProjectStage(PathMergeConfig config) {
     BsonValue bucketsExpr = buildBucketsAtLevel(config, 0, new BsonString("$_rows"), "row");
-    return new BsonDocument(
-        "$project",
+    return projectPublicFields(
         new BsonDocument()
-            .append("_id", new BsonString("$_id"))
+            .append("_id", config.publicKey(new BsonString("$_id")))
             .append(
                 IntermediateAggregationMetaField.BUCKET_DOC_COUNT,
                 new BsonDocument(
@@ -515,14 +556,14 @@ public final class ShardMergePipelineBuilder {
 
     BsonDocument rowBody =
         new BsonDocument()
-            .append("_id", new BsonString("$$" + rowVar + "." + rowAlias))
+            .append("_id", config.publicKey(new BsonString("$$" + rowVar + "." + rowAlias)))
             .append(
                 IntermediateAggregationMetaField.BUCKET_DOC_COUNT,
                 new BsonDocument(
                     IntermediateAggregationMetaField.BUCKET_DOC_COUNT_TYPE,
                     new BsonString("$$" + rowVar + "." + COUNT_VALUE_FIELD)))
             .append(childBranch, new BsonDocument("buckets", innerBuckets));
-    return mapExpr(mapInput, rowVar, rowBody);
+    return mapExpr(mapInput, rowVar, literalObject(rowBody));
   }
 
   private static boolean isBoundaryLevel(PathMergeConfig config, int levelIndex) {
@@ -531,7 +572,7 @@ public final class ShardMergePipelineBuilder {
 
   /** Sort flat leaf boundary buckets by request order before {@code $project}. */
   private static void appendFlatBoundarySortStage(
-      BsonArray arm, int levelIndex, Optional<BsonValue> defaultKey) {
+      BsonArray arm, int levelIndex, Optional<BsonValue> defaultKey, PathMergeConfig config) {
     String keyAlias = GroupingKeyAliases.alias(levelIndex);
     if (defaultKey.isEmpty()) {
       arm.add(buildFlatBoundarySortStage(keyAlias));
@@ -543,7 +584,8 @@ public final class ShardMergePipelineBuilder {
             "$addFields",
             new BsonDocument(
                 BOUNDARY_SORT_RANK_FIELD,
-                boundaryDefaultRankExpr(new BsonString("$" + keyField), defaultKey.get()))));
+                boundaryDefaultRankExpr(
+                    config.publicKey(new BsonString("$" + keyField)), defaultKey.get()))));
     arm.add(
         new BsonDocument(
             "$sort",
@@ -558,7 +600,7 @@ public final class ShardMergePipelineBuilder {
    * innermost facet-arm {@code $group}, {@code _id} is the outer boundary key.
    */
   private static void appendGroupedBoundarySortStage(
-      BsonArray arm, Optional<BsonValue> defaultKey) {
+      BsonArray arm, Optional<BsonValue> defaultKey, PathMergeConfig config) {
     if (defaultKey.isEmpty()) {
       arm.add(new BsonDocument("$sort", new BsonDocument("_id", new BsonInt32(1))));
       return;
@@ -568,7 +610,8 @@ public final class ShardMergePipelineBuilder {
             "$addFields",
             new BsonDocument(
                 BOUNDARY_SORT_RANK_FIELD,
-                boundaryDefaultRankExpr(new BsonString("$_id"), defaultKey.get()))));
+                boundaryDefaultRankExpr(
+                    config.publicKey(new BsonString("$_id")), defaultKey.get()))));
     arm.add(
         new BsonDocument(
             "$sort",
@@ -622,15 +665,51 @@ public final class ShardMergePipelineBuilder {
         new BsonDocument()
             .append(
                 "_id",
-                IntermediateAggregationMetaField.idKeyExpression(
-                    GroupingKeyAliases.alias(0), "$_id"));
+                config.publicKey(
+                    IntermediateAggregationMetaField.idKeyExpression(
+                        GroupingKeyAliases.alias(0), "$_id")));
     for (Map.Entry<String, BsonValue> metric : config.metricProjections.entrySet()) {
       projectBody.append(metric.getKey(), scopeToRoot(metric.getValue()));
     }
-    return new BsonDocument("$project", projectBody);
+    return projectPublicFields(projectBody);
   }
 
-  private static BsonDocument groupStage(BsonValue groupId, BsonDocument pushDoc) {
+  // Projection and expression-object syntax interpret dots and leading dollars. Build a BSON
+  // document from literal key/value pairs when a public key requires it.
+  private static BsonDocument literalObject(BsonDocument fields) {
+    if (fields.keySet().stream()
+        .noneMatch(key -> key.isEmpty() || key.startsWith("$") || key.contains("."))) {
+      return fields;
+    }
+    BsonArray pairs = new BsonArray();
+    fields.forEach(
+        (name, value) ->
+            pairs.add(
+                new BsonDocument("k", new BsonDocument("$literal", new BsonString(name)))
+                    .append("v", value)));
+    return new BsonDocument("$arrayToObject", new BsonArray(List.of(pairs)));
+  }
+
+  private static BsonDocument projectPublicFields(BsonDocument fields) {
+    BsonDocument object = literalObject(fields);
+    return object == fields
+        ? new BsonDocument("$project", fields)
+        : new BsonDocument("$replaceWith", object);
+  }
+
+  private static BsonDocument groupStage(BsonValue groupId, BsonDocument pushDoc, BsonValue key) {
+    // Adjustments for this or a higher level change the count, but have no child key.
+    BsonDocument child =
+        new BsonDocument(
+            "$cond",
+            new BsonArray(
+                List.of(
+                    new BsonDocument(
+                        "$ne",
+                        new BsonArray(
+                            List.of(new BsonDocument("$type", key), new BsonString("missing")))),
+                    pushDoc,
+                    new BsonString("$$REMOVE"))));
     return new BsonDocument(
         "$group",
         new BsonDocument()
@@ -638,7 +717,7 @@ public final class ShardMergePipelineBuilder {
             .append(
                 COUNT_VALUE_FIELD,
                 new BsonDocument("$sum", new BsonString("$" + COUNT_VALUE_FIELD)))
-            .append("_rows", new BsonDocument("$push", pushDoc)));
+            .append("_rows", new BsonDocument("$push", child)));
   }
 
   /**
@@ -650,7 +729,7 @@ public final class ShardMergePipelineBuilder {
       PathMergeConfig config, int keyIndex, BsonValue input) {
     if (isBoundaryLevel(config, keyIndex)) {
       return boundarySortArrayExpr(
-          input, GroupingKeyAliases.alias(keyIndex), boundaryDefaultKey(config, keyIndex));
+          input, GroupingKeyAliases.alias(keyIndex), boundaryDefaultKey(config, keyIndex), config);
     }
     return maybeTermsTopN(config, keyIndex, input);
   }
@@ -688,7 +767,7 @@ public final class ShardMergePipelineBuilder {
   }
 
   private static BsonValue boundarySortArrayExpr(
-      BsonValue input, String keyAlias, Optional<BsonValue> defaultKey) {
+      BsonValue input, String keyAlias, Optional<BsonValue> defaultKey, PathMergeConfig config) {
     if (defaultKey.isEmpty()) {
       return new BsonDocument(
           "$sortArray",
@@ -712,7 +791,7 @@ public final class ShardMergePipelineBuilder {
                                 new BsonDocument(
                                     BOUNDARY_SORT_RANK_FIELD,
                                     boundaryDefaultRankExpr(
-                                        new BsonString("$$row." + keyAlias),
+                                        config.publicKey(new BsonString("$$row." + keyAlias)),
                                         defaultKey.get())))))));
     BsonValue sorted =
         new BsonDocument(
@@ -741,7 +820,15 @@ public final class ShardMergePipelineBuilder {
         "$cond",
         new BsonArray(
             List.of(
-                new BsonDocument("$eq", new BsonArray(List.of(keyExpr, defaultKey))),
+                new BsonDocument(
+                    "$eq",
+                    new BsonArray(
+                        List.of(
+                            keyExpr,
+                            defaultKey.isString()
+                                    && defaultKey.asString().getValue().startsWith("$")
+                                ? new BsonDocument("$literal", defaultKey)
+                                : defaultKey))),
                 new BsonInt32(1),
                 new BsonInt32(0))));
   }
@@ -768,11 +855,13 @@ public final class ShardMergePipelineBuilder {
     BsonDocument rowBody =
         new BsonDocument()
             .append(
-                "_id", new BsonString("$$" + rowVar + "." + GroupingKeyAliases.alias(keyIndex)));
+                "_id",
+                config.publicKey(
+                    new BsonString("$$" + rowVar + "." + GroupingKeyAliases.alias(keyIndex))));
     for (Map.Entry<String, BsonValue> metric : config.metricProjections.entrySet()) {
       rowBody.append(metric.getKey(), scopeToVar(metric.getValue(), rowVar));
     }
-    return rowBody;
+    return literalObject(rowBody);
   }
 
   /** {@code _id} for the innermost facet-arm {@code $group} over flat Stage-1 rows. */

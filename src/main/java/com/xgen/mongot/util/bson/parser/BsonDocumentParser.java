@@ -22,10 +22,27 @@ public class BsonDocumentParser implements DocumentParser {
   private final Set<String> witnessedFields;
 
   BsonDocumentParser(BsonParseContext context, BsonDocument wrapped, boolean allowUnknownFields) {
+    this(context, wrapped, allowUnknownFields, new HashSet<>());
+  }
+
+  private BsonDocumentParser(
+      BsonParseContext context,
+      BsonDocument wrapped,
+      boolean allowUnknownFields,
+      Set<String> witnessedFields) {
     this.context = context;
     this.wrapped = wrapped;
     this.allowUnknownFields = allowUnknownFields;
-    this.witnessedFields = new HashSet<>();
+    this.witnessedFields = witnessedFields;
+  }
+
+  /** Continue parsing the same document, preserving fields consumed before binding expressions. */
+  public BsonDocumentParser withExpressionFields(Set<String> names) {
+    return new BsonDocumentParser(
+        this.context.withExpressionFields(names),
+        this.wrapped,
+        this.allowUnknownFields,
+        this.witnessedFields);
   }
 
   public static class Builder {

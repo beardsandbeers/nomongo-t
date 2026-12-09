@@ -2,7 +2,10 @@ package com.xgen.mongot.index.lucene.query;
 
 import com.xgen.mongot.index.lucene.query.MoreLikeThisQueryFactory.TermSelection;
 import com.xgen.mongot.index.query.ReturnScope;
+import com.xgen.mongot.index.query.operators.Operator;
+import com.xgen.mongot.index.synonym.SynonymRegistry;
 import com.xgen.mongot.util.FieldPath;
+import java.util.Map;
 import java.util.Optional;
 import org.apache.lucene.index.IndexReader;
 
@@ -20,6 +23,45 @@ class SingleQueryContext {
   private final Optional<TermSelection> termSelection;
   private final Optional<ComputedBinding> computed;
   private final boolean allowPredicateRewrite;
+  private final Optional<Map<Operator, Optional<FieldPath>>> sourcePaths;
+
+  SingleQueryContext withSourcePaths(Map<Operator, Optional<FieldPath>> paths) {
+    return new SingleQueryContext(
+        this.indexReader,
+        this.queryAssociation,
+        this.operatorPath,
+        this.embeddedRoot,
+        this.termSelection,
+        this.computed,
+        this.allowPredicateRewrite,
+        this.synonyms,
+        Optional.of(paths));
+  }
+
+  boolean hasAuthoredPaths() {
+    return this.sourcePaths.isPresent();
+  }
+
+  Optional<FieldPath> authoredPath(Operator operator) {
+    return this.sourcePaths.isPresent()
+        ? this.sourcePaths.get().getOrDefault(operator, Optional.empty())
+        : this.operatorPath;
+  }
+
+  final Optional<SynonymRegistry.Lookup> synonyms;
+
+  SingleQueryContext withSynonyms(Optional<SynonymRegistry.Lookup> lookup) {
+    return new SingleQueryContext(
+        this.indexReader,
+        this.queryAssociation,
+        this.operatorPath,
+        this.embeddedRoot,
+        this.termSelection,
+        this.computed,
+        this.allowPredicateRewrite,
+        lookup,
+        this.sourcePaths);
+  }
 
   Optional<ComputedBinding> computed() {
     return this.computed;
@@ -33,7 +75,9 @@ class SingleQueryContext {
         this.embeddedRoot,
         this.termSelection,
         fields,
-        this.allowPredicateRewrite);
+        this.allowPredicateRewrite,
+        this.synonyms,
+        this.sourcePaths);
   }
 
   boolean allowsPredicateRewrite() {
@@ -52,7 +96,9 @@ class SingleQueryContext {
         this.embeddedRoot,
         this.termSelection,
         this.computed,
-        false);
+        false,
+        this.synonyms,
+        this.sourcePaths);
   }
 
   SingleQueryContext atDocumentRoot() {
@@ -63,7 +109,9 @@ class SingleQueryContext {
         Optional.empty(),
         Optional.empty(),
         this.computed,
-        this.allowPredicateRewrite);
+        this.allowPredicateRewrite,
+        this.synonyms,
+        this.sourcePaths);
   }
 
   SingleQueryContext(
@@ -78,7 +126,9 @@ class SingleQueryContext {
         embeddedRoot,
         Optional.empty(),
         Optional.empty(),
-        true);
+        true,
+        Optional.empty(),
+        Optional.empty());
   }
 
   private SingleQueryContext(
@@ -88,7 +138,11 @@ class SingleQueryContext {
       Optional<FieldPath> embeddedRoot,
       Optional<TermSelection> termSelection,
       Optional<ComputedBinding> computed,
-      boolean allowPredicateRewrite) {
+      boolean allowPredicateRewrite,
+      Optional<SynonymRegistry.Lookup> synonyms,
+      Optional<Map<Operator, Optional<FieldPath>>> sourcePaths) {
+    this.sourcePaths = sourcePaths;
+    this.synonyms = synonyms;
     this.allowPredicateRewrite = allowPredicateRewrite;
     this.computed = computed;
     this.indexReader = indexReader;
@@ -131,7 +185,9 @@ class SingleQueryContext {
         Optional.of(embeddedRoot),
         this.termSelection,
         this.computed,
-        this.allowPredicateRewrite);
+        this.allowPredicateRewrite,
+        this.synonyms,
+        this.sourcePaths);
   }
 
   SingleQueryContext withOperatorPath(Optional<FieldPath> operatorPath) {
@@ -142,7 +198,9 @@ class SingleQueryContext {
         this.embeddedRoot,
         this.termSelection,
         this.computed,
-        this.allowPredicateRewrite);
+        this.allowPredicateRewrite,
+        this.synonyms,
+        this.sourcePaths);
   }
 
   SingleQueryContext withTermSelection(Optional<TermSelection> termSelection) {
@@ -153,7 +211,9 @@ class SingleQueryContext {
         this.embeddedRoot,
         termSelection,
         this.computed,
-        this.allowPredicateRewrite);
+        this.allowPredicateRewrite,
+        this.synonyms,
+        this.sourcePaths);
   }
 
   Optional<TermSelection> getTermSelection() {

@@ -59,7 +59,6 @@ public class LuceneFacetDrillSidewaysMetaBatchProducerFactory {
                 typeToFacetToDefinition.get(FacetDefinition.Type.NUMBER),
                 facetContext,
                 facetToDrillSidewaysResultConverter,
-                topDocs.totalHits.value(),
                 returnScope));
 
         bucketProducers.addAll(
@@ -67,7 +66,6 @@ public class LuceneFacetDrillSidewaysMetaBatchProducerFactory {
                 typeToFacetToDefinition.get(FacetDefinition.Type.DATE),
                 facetContext,
                 facetToDrillSidewaysResultConverter,
-                topDocs.totalHits.value(),
                 returnScope));
 
         bucketProducers.addAll(
@@ -91,7 +89,6 @@ public class LuceneFacetDrillSidewaysMetaBatchProducerFactory {
       Map<String, FacetDefinition> facetToDefinition,
       LuceneFacetContext facetContext,
       Function<String, Optional<DrillSidewaysResult>> facetToDrillSidewaysResultConverter,
-      long totalHits,
       Optional<FieldPath> returnScope)
       throws IOException, InvalidQueryException {
     return CheckedStream.from(
@@ -103,14 +100,17 @@ public class LuceneFacetDrillSidewaysMetaBatchProducerFactory {
                 entry -> {
                   var facetDefinition =
                       ((FacetDefinition.BoundaryFacetDefinition<?>) entry.getValue());
+                  var projected =
+                      facetToDrillSidewaysResultConverter.apply(entry.getKey()).orElseThrow();
                   FacetResult facetResult =
                       getBoundaryFacetResult(
-                          facetDefinition,
-                          facetContext,
-                          facetToDrillSidewaysResultConverter.apply(entry.getKey()).get(),
-                          returnScope);
+                          facetDefinition, facetContext, projected, entry.getKey(), returnScope);
+                  long population =
+                      facetDefinition.defaultBucketName().isPresent()
+                          ? MongotDrillSideways.defaultBucketPopulation(projected, entry.getKey())
+                          : 0;
                   return LuceneBoundaryFacetMetaBucketProducer.create(
-                      facetResult, entry.getKey(), facetDefinition, totalHits);
+                      facetResult, entry.getKey(), facetDefinition, population);
                 });
   }
 
@@ -118,10 +118,12 @@ public class LuceneFacetDrillSidewaysMetaBatchProducerFactory {
       FacetDefinition.BoundaryFacetDefinition<?> boundaryDefinition,
       LuceneFacetContext facetContext,
       DrillSidewaysResult drillSidewaysResult,
+      String facetName,
       Optional<FieldPath> returnScope)
       throws IOException, InvalidQueryException {
     String path = facetContext.getBoundaryFacetPath(boundaryDefinition, returnScope);
-    return drillSidewaysResult.facets.getAllChildren(path);
+    return MongotDrillSideways.facetsForDimension(drillSidewaysResult, facetName)
+        .getAllChildren(path);
   }
 
   private static List<LuceneMetaBucketProducer> getStringBucketProducers(
@@ -164,7 +166,9 @@ public class LuceneFacetDrillSidewaysMetaBatchProducerFactory {
       if (result.isPresent()) {
         producers.add(
             LuceneStringFacetMetaBucketProducer.create(
-                result.get().facets.getAllChildren(entry.getValue().path()), entry.getKey()));
+                MongotDrillSideways.facetsForDimension(result.get(), entry.getKey())
+                    .getAllChildren(entry.getValue().path()),
+                entry.getKey()));
       }
     }
     return producers;
@@ -195,7 +199,8 @@ public class LuceneFacetDrillSidewaysMetaBatchProducerFactory {
       if (drillSidewaysResult.isEmpty()) {
         continue;
       }
-      Facets facetCounts = drillSidewaysResult.get().facets;
+      Facets facetCounts =
+          MongotDrillSideways.facetsForDimension(drillSidewaysResult.get(), entry.getKey());
       Optional<FacetResult> facetResult = Optional.ofNullable(facetCounts.getAllChildren(path));
       int queriedCardinality = facetResult.map(fr -> fr.labelValues.length).orElse(0);
       explainer.ifPresent(
@@ -244,7 +249,8 @@ public class LuceneFacetDrillSidewaysMetaBatchProducerFactory {
       if (fieldState.isEmpty()) {
         continue;
       }
-      Facets facetCounts = maybeDrillSidewaysResult.get().facets;
+      Facets facetCounts =
+          MongotDrillSideways.facetsForDimension(maybeDrillSidewaysResult.get(), entry.getKey());
 
       Optional<FacetResult> facetResult =
           Optional.ofNullable(facetCounts.getAllChildren(lucenePath));

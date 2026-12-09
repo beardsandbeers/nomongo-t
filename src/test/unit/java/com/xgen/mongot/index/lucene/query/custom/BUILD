@@ -24,6 +24,7 @@ _TEST_DEPS = [
 java_test_suite(
     name = "custom",
     srcs = [
+        "ComputedDisjunctionTest.java",
         "ExactVectorSearchQueryTest.java",
         "MongotKnnFloatQueryTest.java",
         "MongotKnnQueryMetricsTest.java",

@@ -29,6 +29,26 @@ public sealed interface NumericPoint extends Point, Comparable<NumericPoint>
    */
   long getLongValueRepresentation();
 
+  /** True when a stored integer can equal this operand without rounding or saturation. */
+  default boolean hasExactLongRepresentation() {
+    return switch (this) {
+      case LongPoint ignored -> true;
+      case DoublePoint point ->
+          point.value() >= -0x1.0p63
+              && point.value() < 0x1.0p63
+              && point.value() == Math.rint(point.value());
+    };
+  }
+
+  default boolean hasExactDoubleRepresentation() {
+    return switch (this) {
+      case DoublePoint ignored -> true;
+      case LongPoint point ->
+          com.xgen.mongot.util.NumericUtils.compareLongDouble(point.value(), (double) point.value())
+              == 0;
+    };
+  }
+
   @Override
   default Point.Type getType() {
     return Point.Type.NUMBER;

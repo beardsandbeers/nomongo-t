@@ -6,7 +6,6 @@ import java.util.Objects;
 import java.util.Optional;
 import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.LeafReader;
-import org.apache.lucene.search.DoubleValues;
 
 /** Lucene doc-values field and representation for a resolved numeric aggregation metric path. */
 public record ResolvedNumericMetricField(
@@ -22,7 +21,11 @@ public record ResolvedNumericMetricField(
    * Sum and average consume a document only when exactly one numeric value exists across its
    * columns.
    */
-  DoubleValues singleValues(LeafReader reader) throws IOException {
+  interface SingleValues {
+    boolean addTo(int doc, CompensatedSum.Buckets sums, int bucketOrd) throws IOException;
+  }
+
+  SingleValues singleValues(LeafReader reader) throws IOException {
     var primary = DocValues.getSortedNumeric(reader, this.luceneFieldName);
     var other =
         this.alternateFieldName.isPresent()
@@ -32,31 +35,25 @@ public record ResolvedNumericMetricField(
         this.representation == NumericFieldOptions.Representation.DOUBLE
             ? NumericFieldOptions.Representation.INT64
             : NumericFieldOptions.Representation.DOUBLE;
-    return new DoubleValues() {
-      private double value;
-
-      @Override
-      public boolean advanceExact(int doc) throws IOException {
-        boolean hasPrimary = primary.advanceExact(doc);
-        boolean hasOther = other != null && other.advanceExact(doc);
-        if (hasPrimary == hasOther) {
-          return false;
-        }
-        var values = hasPrimary ? primary : Objects.requireNonNull(other);
-        if (values.docValueCount() != 1) {
-          return false;
-        }
-        this.value =
-            NumericMetricValues.decode(
-                values.nextValue(),
-                hasPrimary ? ResolvedNumericMetricField.this.representation : otherRepresentation);
-        return true;
+    return (doc, sums, bucketOrd) -> {
+      boolean hasPrimary = primary.advanceExact(doc);
+      boolean hasOther = other != null && other.advanceExact(doc);
+      if (hasPrimary == hasOther) {
+        return false;
       }
-
-      @Override
-      public double doubleValue() {
-        return this.value;
+      var values = hasPrimary ? primary : Objects.requireNonNull(other);
+      if (values.docValueCount() != 1) {
+        return false;
       }
+      long encoded = values.nextValue();
+      var representation = hasPrimary ? this.representation : otherRepresentation;
+      CompensatedSum previous = sums.get(bucketOrd);
+      sums.set(
+          bucketOrd,
+          representation == NumericFieldOptions.Representation.INT64
+              ? previous.add(encoded)
+              : previous.add(NumericMetricValues.decode(encoded, representation)));
+      return true;
     };
   }
 }

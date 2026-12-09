@@ -9,6 +9,7 @@ import com.xgen.mongot.util.bson.parser.DocumentParser;
 import com.xgen.mongot.util.bson.parser.Field;
 import java.util.Map;
 import java.util.Optional;
+import java.util.stream.Stream;
 import org.bson.BsonDocument;
 
 /**
@@ -119,6 +120,17 @@ public record AggregationFacetDefinition(
             .unwrap()
             .orElseGet(Map::of);
 
+    if (aggregations.containsKey("_id") || facets.containsKey("_id")) {
+      return parser
+          .getContext()
+          .handleSemanticError("Bucket field '_id' is reserved for its grouping key");
+    }
+    if (facets.containsKey("count")) {
+      return parser
+          .getContext()
+          .handleSemanticError("Nested facet name 'count' is reserved for the bucket count");
+    }
+
     if (!aggregations.isEmpty() && !facets.isEmpty()) {
       return parser
           .getContext()
@@ -141,6 +153,12 @@ public record AggregationFacetDefinition(
     }
 
     return new AggregationFacetDefinition(group, path, aggregations, facets);
+  }
+
+  Stream<AggregationFacetDefinition> subtree() {
+    return Stream.concat(
+        Stream.of(this),
+        this.facets.values().stream().flatMap(AggregationFacetDefinition::subtree));
   }
 
   /** A node with a nested {@code facets} map is an intermediate grouping node, not a leaf. */

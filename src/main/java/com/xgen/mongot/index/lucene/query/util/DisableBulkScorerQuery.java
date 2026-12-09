@@ -30,8 +30,19 @@ import org.jetbrains.annotations.Nullable;
 public final class DisableBulkScorerQuery extends Query {
 
   private final Query query;
+  private final boolean sortedComputedHits;
 
   public DisableBulkScorerQuery(Query query) {
+    this(query, false);
+  }
+
+  /** Starts the sorted hit collector and winner replay with the same lead cost. */
+  public static DisableBulkScorerQuery forSortedComputedHits(Query query) {
+    return new DisableBulkScorerQuery(query, true);
+  }
+
+  private DisableBulkScorerQuery(Query query, boolean sortedComputedHits) {
+    this.sortedComputedHits = sortedComputedHits;
     this.query = Objects.requireNonNull(query, "query");
   }
 
@@ -44,7 +55,7 @@ public final class DisableBulkScorerQuery extends Query {
   public Query rewrite(IndexSearcher indexSearcher) throws IOException {
     Query rewritten = this.query.rewrite(indexSearcher);
     if (this.query != rewritten) {
-      return new DisableBulkScorerQuery(rewritten);
+      return new DisableBulkScorerQuery(rewritten, this.sortedComputedHits);
     }
     return this;
   }
@@ -52,7 +63,12 @@ public final class DisableBulkScorerQuery extends Query {
   @Override
   public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost)
       throws IOException {
-    Weight inner = this.query.createWeight(searcher, scoreMode, boost);
+    // A field-only collector can discard optional scoring clauses. Winner replay needs scores.
+    Weight inner =
+        this.query.createWeight(
+            searcher,
+            this.sortedComputedHits && scoreMode.needsScores() ? ScoreMode.COMPLETE : scoreMode,
+            boost);
     return new FilterWeight(inner) {
       @Override
       @Nullable
@@ -60,6 +76,11 @@ public final class DisableBulkScorerQuery extends Query {
         ScorerSupplier delegate = super.scorerSupplier(context);
         if (delegate == null) {
           return null;
+        }
+        if (sortedComputedHits) {
+          // populateScores uses get(1) to seek individual winners. Start both passes with the
+          // collection lead. Inner conjunctions still narrow it to their actual cost.
+          return new Weight.DefaultScorerSupplier(delegate.get(Long.MAX_VALUE));
         }
         return new ScorerSupplier() {
           @Override
@@ -98,11 +119,13 @@ public final class DisableBulkScorerQuery extends Query {
 
   @Override
   public boolean equals(Object obj) {
-    return sameClassAs(obj) && this.query.equals(((DisableBulkScorerQuery) obj).query);
+    return obj instanceof DisableBulkScorerQuery other
+        && this.sortedComputedHits == other.sortedComputedHits
+        && this.query.equals(other.query);
   }
 
   @Override
   public int hashCode() {
-    return 31 * classHash() + this.query.hashCode();
+    return 31 * classHash() + this.query.hashCode() + (this.sortedComputedHits ? 1 : 0);
   }
 }

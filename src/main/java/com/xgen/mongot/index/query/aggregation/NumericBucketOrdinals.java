@@ -3,7 +3,6 @@ package com.xgen.mongot.index.query.aggregation;
 import com.google.common.primitives.ImmutableLongArray;
 import com.google.errorprone.annotations.Var;
 import com.xgen.mongot.index.lucene.field.FieldName.TypeField;
-import com.xgen.mongot.index.lucene.query.pushdown.MqlComparator;
 import com.xgen.mongot.index.lucene.util.LuceneDoubleConversionUtils;
 import com.xgen.mongot.util.FieldPath;
 import java.io.IOException;
@@ -14,7 +13,6 @@ import org.apache.lucene.facet.MultiLongValuesSource;
 import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SortedNumericDocValues;
-import org.bson.BsonDouble;
 import org.bson.BsonNumber;
 
 /**
@@ -42,11 +40,10 @@ public final class NumericBucketOrdinals extends MultiLongValuesSource {
         if (type == TypeField.NUMBER_DOUBLE_V2 || type == TypeField.NUMBER_DOUBLE_FACET) {
           // Encode the first representable double at or above the BSON boundary. A cast
           // alone can round large int64 boundaries down into the preceding bucket.
-          double rounded = boundary.doubleValue();
           double ceiling =
-              !boundary.isDouble() && MqlComparator.compare(new BsonDouble(rounded), boundary) < 0
-                  ? Math.nextUp(rounded)
-                  : rounded;
+              boundary.isDouble()
+                  ? boundary.doubleValue()
+                  : LuceneDoubleConversionUtils.ceilingDouble(boundary.longValue());
           edges.add(
               type == TypeField.NUMBER_DOUBLE_V2
                   ? LuceneDoubleConversionUtils.toMqlSortableLong(ceiling)

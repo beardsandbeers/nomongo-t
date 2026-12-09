@@ -167,8 +167,7 @@ public class LuceneOperatorSearchManagerTest {
             .scoreDocs;
     TestUtils.assertHasDocIds(getMoreDocs, 1, 0);
 
-    // check all docs have scores
-    TestUtils.assertHasValidScores(initialScoreDocs);
+    TestUtils.assertHasValidScores(getMoreDocs);
   }
 
   @Test

@@ -52,6 +52,14 @@ public class LuceneDoubleConversionUtils {
     return toMqlSortableLong((double) value);
   }
 
+  /** First representable double at or above an integer range boundary. */
+  public static double ceilingDouble(long boundary) {
+    double rounded = (double) boundary;
+    // At 2^63, converting back to long would saturate. The rounded value is already above
+    // every long in that case.
+    return rounded < 0x1.0p63 && (long) rounded < boundary ? Math.nextUp(rounded) : rounded;
+  }
+
   /** The inverse of {@link #toMqlSortableLong(double)} */
   public static double fromMqlSortableLong(long value) {
     if (value == NAN_SENTINEL) {

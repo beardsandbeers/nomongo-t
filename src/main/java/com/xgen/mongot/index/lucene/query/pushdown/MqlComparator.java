@@ -162,6 +162,18 @@ public class MqlComparator {
     return Arrays.compareUnsigned(leftData, rightData);
   }
 
+  /** Unicode scalar order, equivalently unsigned UTF-8 byte order for BSON strings. */
+  public static int compareStrings(String left, String right) {
+    int end = Math.min(left.length(), right.length());
+    for (int i = 0; i < end; ) {
+      int a = left.codePointAt(i);
+      int b = right.codePointAt(i);
+      if (a != b) return Integer.compare(a, b);
+      i += Character.charCount(a);
+    }
+    return Integer.compare(left.length(), right.length());
+  }
+
   public static int compare(BsonNumber left, BsonNumber right) {
     return switch (left.getBsonType()) {
       case INT64 ->
@@ -192,16 +204,10 @@ public class MqlComparator {
       case DECIMAL128 ->
           MqlNumberUtils.compare(
               left.asDecimal128().decimal128Value(), ((BsonNumber) right).decimal128Value());
-      case STRING ->
-          left.asString()
-              .getValue()
-              .compareTo(
-                  right.isString() ? right.asString().getValue() : right.asSymbol().getSymbol());
-      case SYMBOL ->
-          left.asSymbol()
-              .getSymbol()
-              .compareTo(
-                  right.isString() ? right.asString().getValue() : right.asSymbol().getSymbol());
+      case STRING, SYMBOL ->
+          compareStrings(
+              left.isString() ? left.asString().getValue() : left.asSymbol().getSymbol(),
+              right.isString() ? right.asString().getValue() : right.asSymbol().getSymbol());
       case DATE_TIME -> Long.compare(left.asDateTime().getValue(), right.asDateTime().getValue());
       case BINARY -> compare(left.asBinary(), right.asBinary());
       case OBJECT_ID -> left.asObjectId().compareTo(right.asObjectId());

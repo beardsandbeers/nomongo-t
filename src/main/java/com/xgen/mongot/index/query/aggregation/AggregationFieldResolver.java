@@ -11,6 +11,10 @@ import com.xgen.mongot.util.FieldPath;
  */
 public interface AggregationFieldResolver {
 
+  default java.util.Optional<FieldPath> returnScope() {
+    return java.util.Optional.empty();
+  }
+
   default boolean usesExactNumericOrder(FieldPath path) {
     return false;
   }

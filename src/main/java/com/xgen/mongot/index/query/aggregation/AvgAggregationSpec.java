@@ -2,7 +2,11 @@ package com.xgen.mongot.index.query.aggregation;
 
 import com.xgen.mongot.util.FieldPath;
 import java.io.IOException;
+import java.util.List;
+import org.bson.BsonArray;
 import org.bson.BsonDocument;
+import org.bson.BsonInt32;
+import org.bson.BsonNull;
 import org.bson.BsonString;
 
 /** Production leaf spec for the {@code avg} aggregation operator. */
@@ -31,22 +35,18 @@ public final class AvgAggregationSpec extends OperatorAggregationSpec {
 
   @Override
   public void buildShardMergePipeline(ShardMergePipelineBuilder builder) {
-    builder.addMetricAccumulator(
-        "avg_sum_" + this.name, new BsonDocument("$sum", new BsonString("$avg_sum_" + this.name)));
-    builder.addMetricAccumulator(
-        "avg_count_" + this.name,
-        new BsonDocument("$sum", new BsonString("$avg_count_" + this.name)));
-    // $divide is invalid when merged count is 0; return null to match MongoDB $avg.
+    String sum = AvgAggregationResult.wireSumPartialName(this.name);
+    String count = AvgAggregationResult.wireCountPartialName(this.name);
+    builder.addMetricAccumulator(sum, new BsonDocument("$sum", new BsonString("$" + sum)));
+    builder.addMetricAccumulator(count, new BsonDocument("$sum", new BsonString("$" + count)));
+    var countRef = new BsonString("$$b." + count);
+    var empty = new BsonDocument("$eq", new BsonArray(List.of(countRef, new BsonInt32(0))));
+    var average =
+        new BsonDocument("$divide", new BsonArray(List.of(new BsonString("$$b." + sum), countRef)));
     builder.addMetricProjection(
         this.name,
-        BsonDocument.parse(
-            """
-            {"$cond": {
-              "if": {"$eq": ["$$b.avg_count_%s", 0]},
-              "then": null,
-              "else": {"$divide": ["$$b.avg_sum_%s", "$$b.avg_count_%s"]}
-            }}
-            """
-                .formatted(this.name, this.name, this.name)));
+        new BsonDocument(
+            "$cond",
+            new BsonDocument("if", empty).append("then", BsonNull.VALUE).append("else", average)));
   }
 }

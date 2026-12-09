@@ -5,6 +5,7 @@ import com.xgen.mongot.index.ScoreDetails;
 import com.xgen.mongot.index.lucene.query.ScoreDetailsWrappedQuery;
 import com.xgen.mongot.index.lucene.query.custom.WrappedKnnQuery;
 import com.xgen.mongot.index.lucene.streaming.StreamingKnnQuery;
+import com.xgen.mongot.index.query.ComputedFields;
 import com.xgen.mongot.index.query.QueryOptimizationFlags;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -72,6 +73,11 @@ class LuceneScoreDetailsManager {
           prepared = indexSearcher.rewrite(wrapped);
         }
         detail = Optional.ofNullable(indexSearcher.explain(prepared, hit.doc)).orElse(placeholder);
+      } catch (ComputedFields.EvaluationException e) {
+        // Explaining a filter in isolation can choose a different scorer and evaluate an
+        // optional expression that collection skipped. The collector already scored this hit.
+        detail =
+            Explanation.match(hit.score, "Collected score (computed clause details unavailable)");
       } catch (NullPointerException e) {
         LOG.atWarn()
             .addKeyValue("exceptionMessage", e.getMessage())

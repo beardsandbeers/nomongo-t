@@ -19,6 +19,7 @@ import org.bson.BsonBinaryReader;
 import org.bson.BsonBoolean;
 import org.bson.BsonDocument;
 import org.bson.BsonInt32;
+import org.bson.BsonNull;
 import org.bson.BsonType;
 import org.bson.BsonUndefined;
 import org.bson.BsonValue;
@@ -189,13 +190,14 @@ public final class ComputedFields {
       if (!array && !names.add(reader.readName())) {
         throw invalid("duplicate expression or declaration name");
       }
-      if (type == BsonType.JAVASCRIPT_WITH_SCOPE) {
-        throw invalid("unsupported literal " + type);
-      }
-      if (type == BsonType.ARRAY || type == BsonType.DOCUMENT) {
-        scanContainer(reader, type == BsonType.ARRAY, depth + 1, count);
-      } else {
-        reader.skipValue();
+      // Containers hold expression syntax. Reject impossible literal tags before the
+      // document codec can allocate their payload (including in an unselected branch).
+      switch (type) {
+        case ARRAY, DOCUMENT -> scanContainer(reader, type == BsonType.ARRAY, depth + 1, count);
+        case INT32, INT64, DOUBLE, DATE_TIME, BOOLEAN, NULL, STRING -> reader.skipValue();
+        case DECIMAL128 -> throw invalid("Decimal128 literals are unsupported");
+        case JAVASCRIPT_WITH_SCOPE -> throw invalid("unsupported literal " + type);
+        default -> throw invalid("expected a scalar or one expression operator");
       }
     }
     if (array) {
@@ -241,10 +243,15 @@ public final class ComputedFields {
     String op = doc.getFirstKey();
     var operands = doc.get(op);
     return switch (op) {
-      case "$multiply", "$divide" -> Kind.NUMBER;
+      case "$multiply", "$divide" ->
+          operands.asArray().stream()
+                  .anyMatch(child -> infer(child, definitions, known) == Kind.NULLISH)
+              ? Kind.NULLISH
+              : Kind.NUMBER;
       case "$subtract" -> {
         var a = infer(operands.asArray().getFirst(), definitions, known);
         var b = infer(operands.asArray().getLast(), definitions, known);
+        if (a == Kind.NULLISH || b == Kind.NULLISH) yield Kind.NULLISH;
         yield a == Kind.NUMBER || b == Kind.DATE
             ? Kind.NUMBER
             : a == Kind.DATE && b == Kind.NUMBER ? Kind.DATE : Kind.UNKNOWN;
@@ -513,13 +520,26 @@ public final class ComputedFields {
           }
         }
         return BsonBoolean.valueOf(conjunction);
-      case "$add", "$multiply":
-        @Var BsonValue acc = new BsonInt32(op.equals("$add") ? 0 : 1);
+      case "$multiply":
+        var product = new ComputedNumbers.Product();
         for (var child : args) {
-          acc = ComputedNumbers.arithmetic(op, acc, child.evaluate(read));
-          if (acc.isNull()) {
-            break;
-          }
+          var value = child.evaluate(read);
+          if (value == MISSING || value.isNull()) return BsonNull.VALUE;
+          product.multiply(value);
+        }
+        return product.result();
+      case "$add":
+        @Var BsonValue acc = new BsonInt32(0);
+        @Var boolean allInt32 = true;
+        for (var child : args) {
+          var value = child.evaluate(read);
+          allInt32 &= value.isInt32();
+          acc = ComputedNumbers.arithmetic(op, acc, value);
+          if (acc.isNull()) return acc;
+        }
+        if (allInt32 && acc.isInt64()) {
+          long sum = acc.asInt64().getValue();
+          if (sum == (int) sum) return new BsonInt32((int) sum);
         }
         return acc;
       case "$subtract", "$divide":

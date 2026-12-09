@@ -16,6 +16,7 @@ import com.xgen.mongot.index.query.operators.value.NonNullValue;
 import com.xgen.mongot.index.query.operators.value.NumericValue;
 import com.xgen.mongot.index.query.operators.value.StringValue;
 import com.xgen.mongot.index.query.operators.value.UuidValue;
+import com.xgen.mongot.index.query.points.NumericPoint;
 import com.xgen.mongot.util.CheckedStream;
 import com.xgen.mongot.util.FieldPath;
 import java.io.IOException;
@@ -156,10 +157,16 @@ class InQueryFactory {
       List<NumericValue> values, List<FieldPath> paths, SingleQueryContext singleQueryContext) {
 
     long[] longs =
-        values.stream().mapToLong(p -> p.asNumber().point().getLongValueRepresentation()).toArray();
+        values.stream()
+            .map(NumericValue::point)
+            .filter(NumericPoint::hasExactLongRepresentation)
+            .mapToLong(NumericPoint::getLongValueRepresentation)
+            .toArray();
     long[] doubles =
         values.stream()
-            .mapToLong(p -> p.asNumber().point().getDoubleValueRepresentation())
+            .map(NumericValue::point)
+            .filter(NumericPoint::hasExactDoubleRepresentation)
+            .mapToLong(NumericPoint::getDoubleValueRepresentation)
             .toArray();
     Optional<FieldPath> embeddedRoot = singleQueryContext.getEmbeddedRoot();
 

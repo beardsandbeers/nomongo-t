@@ -47,6 +47,7 @@ import com.xgen.mongot.metrics.MetricsFactory;
 import com.xgen.mongot.searchenvoy.grpc.SearchEnvoyMetadata;
 import com.xgen.mongot.server.command.Command;
 import com.xgen.mongot.server.command.CommandFactory;
+import com.xgen.mongot.server.command.search.definition.PlanShardedSearchCommandResponseDefinition.ShardedSearchPlan;
 import com.xgen.mongot.server.command.search.definition.request.CursorOptionsDefinition;
 import com.xgen.mongot.server.command.search.definition.request.ExplainDefinition;
 import com.xgen.mongot.server.command.search.definition.request.OptimizationFlagsDefinition;
@@ -401,7 +402,11 @@ public class SearchCommand implements Command {
           InvalidQueryException,
           IOException,
           InterruptedException {
-    checkState(intermediateVersion == 1, "Only protocolVersion 1 is currently implemented.");
+    checkState(
+        intermediateVersion == ShardedSearchPlan.LEGACY_PROTOCOL_VERSION
+            || intermediateVersion == ShardedSearchPlan.BINARY_SORT_PROTOCOL_VERSION,
+        "Unsupported sharded search protocol version: %s",
+        intermediateVersion);
 
     try (var guard = Tracing.simpleSpanGuard("SearchCommand.getIntermediateBatch")) {
       Timer.Sample sample = Timer.start();
@@ -413,7 +418,9 @@ public class SearchCommand implements Command {
               this.definition.viewName(),
               queryDefinition,
               intermediateVersion,
-              queryCursorOptions,
+              intermediateVersion == ShardedSearchPlan.BINARY_SORT_PROTOCOL_VERSION
+                  ? queryCursorOptions.withBinaryShardSortKeys()
+                  : queryCursorOptions,
               queryOptimizationFlags,
               this.searchEnvoyMetadata);
       this.createdCursorIds.add(cursorInfo.searchCursorId);

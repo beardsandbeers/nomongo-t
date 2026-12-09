@@ -196,7 +196,7 @@ public class RangeBoundsMergeVectorQueryTest {
                                     .add(longRangeQueries(2, Long.MAX_VALUE), Occur.SHOULD)
                                     .add(
                                         doubleRangeQueries(
-                                            Math.nextUp(1.0), 1.0 * Double.MAX_VALUE),
+                                            Math.nextUp(1.0), Double.POSITIVE_INFINITY),
                                         Occur.SHOULD)
                                     .build()),
                             Occur.MUST)
@@ -206,7 +206,7 @@ public class RangeBoundsMergeVectorQueryTest {
                                     .add(longRangeQueries(Long.MIN_VALUE, 10), Occur.SHOULD)
                                     .add(
                                         doubleRangeQueries(
-                                            -1.0 * Double.MAX_VALUE, Math.nextDown(10.5)),
+                                            Double.NEGATIVE_INFINITY, Math.nextDown(10.5)),
                                         Occur.SHOULD)
                                     .build()),
                             Occur.MUST)
@@ -233,7 +233,7 @@ public class RangeBoundsMergeVectorQueryTest {
                     new ConstantScoreQuery(
                         new Builder()
                             .add(longRangeQueries(5, Long.MAX_VALUE), Occur.SHOULD)
-                            .add(doubleRangeQueries(5.0, 1.0 * Double.MAX_VALUE), Occur.SHOULD)
+                            .add(doubleRangeQueries(5.0, Double.POSITIVE_INFINITY), Occur.SHOULD)
                             .build()),
                     Occur.MUST)
                 .build());
@@ -256,7 +256,7 @@ public class RangeBoundsMergeVectorQueryTest {
                         new Builder()
                             .add(longRangeQueries(1, Long.MAX_VALUE), Occur.SHOULD)
                             .add(
-                                doubleRangeQueries(Math.nextUp(0.0), 1.0 * Double.MAX_VALUE),
+                                doubleRangeQueries(Math.nextUp(0.0), Double.POSITIVE_INFINITY),
                                 Occur.SHOULD)
                             .build()),
                     Occur.MUST)
@@ -264,7 +264,7 @@ public class RangeBoundsMergeVectorQueryTest {
                     new ConstantScoreQuery(
                         new Builder()
                             .add(longRangeQueries(5, Long.MAX_VALUE), Occur.SHOULD)
-                            .add(doubleRangeQueries(5.0, 1.0 * Double.MAX_VALUE), Occur.SHOULD)
+                            .add(doubleRangeQueries(5.0, Double.POSITIVE_INFINITY), Occur.SHOULD)
                             .build()),
                     Occur.MUST)
                 .build());
@@ -404,14 +404,14 @@ public class RangeBoundsMergeVectorQueryTest {
             new ConstantScoreQuery(
                 new Builder()
                     .add(longRangeQueries(longLow, Long.MAX_VALUE), Occur.SHOULD)
-                    .add(doubleRangeQueries(doubleLow, 1.0 * Double.MAX_VALUE), Occur.SHOULD)
+                    .add(doubleRangeQueries(doubleLow, Double.POSITIVE_INFINITY), Occur.SHOULD)
                     .build()),
             Occur.MUST)
         .add(
             new ConstantScoreQuery(
                 new Builder()
                     .add(longRangeQueries(Long.MIN_VALUE, longHigh), Occur.SHOULD)
-                    .add(doubleRangeQueries(-1.0 * Double.MAX_VALUE, doubleHigh), Occur.SHOULD)
+                    .add(doubleRangeQueries(Double.NEGATIVE_INFINITY, doubleHigh), Occur.SHOULD)
                     .build()),
             Occur.MUST)
         .build();

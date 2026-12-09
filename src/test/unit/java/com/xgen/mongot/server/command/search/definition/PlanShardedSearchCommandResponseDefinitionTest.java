@@ -79,9 +79,13 @@ public class PlanShardedSearchCommandResponseDefinitionTest {
     }
 
     @Test
-    public void testCurrentProtocolVersion() {
+    public void testProtocolVersions() {
       Assert.assertEquals(
-          1, PlanShardedSearchCommandResponseDefinition.ShardedSearchPlan.CURRENT_PROTOCOL_VERSION);
+          1, PlanShardedSearchCommandResponseDefinition.ShardedSearchPlan.LEGACY_PROTOCOL_VERSION);
+      Assert.assertEquals(
+          2,
+          PlanShardedSearchCommandResponseDefinition.ShardedSearchPlan
+              .BINARY_SORT_PROTOCOL_VERSION);
     }
   }
 }

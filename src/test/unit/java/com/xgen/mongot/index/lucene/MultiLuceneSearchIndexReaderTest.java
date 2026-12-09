@@ -7,8 +7,6 @@ import static com.xgen.testing.mongot.mock.index.SearchIndex.NUM_PARTITIONS;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyBoolean;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -21,9 +19,11 @@ import com.xgen.mongot.cursor.CursorConfig;
 import com.xgen.mongot.cursor.batch.BatchCursorOptions;
 import com.xgen.mongot.cursor.batch.BatchSizeStrategy;
 import com.xgen.mongot.cursor.batch.BatchSizeStrategySelector;
+import com.xgen.mongot.cursor.batch.ConstantBatchSizeStrategy;
 import com.xgen.mongot.cursor.batch.QueryCursorOptions;
 import com.xgen.mongot.featureflag.Feature;
 import com.xgen.mongot.featureflag.FeatureFlags;
+import com.xgen.mongot.featureflag.dynamic.DynamicFeatureFlagConfig;
 import com.xgen.mongot.featureflag.dynamic.DynamicFeatureFlagRegistry;
 import com.xgen.mongot.featureflag.dynamic.DynamicFeatureFlags;
 import com.xgen.mongot.index.BatchProducer;
@@ -42,6 +42,7 @@ import com.xgen.mongot.index.SearchIndexReader;
 import com.xgen.mongot.index.SearchIndexReader.SearchProducerAndMetaProducer;
 import com.xgen.mongot.index.SearchIndexReader.SearchProducerAndMetaResults;
 import com.xgen.mongot.index.definition.FieldDefinition;
+import com.xgen.mongot.index.definition.SearchIndexDefinition;
 import com.xgen.mongot.index.definition.SearchIndexDefinitionGeneration;
 import com.xgen.mongot.index.lucene.directory.IndexDirectoryFactory;
 import com.xgen.mongot.index.lucene.directory.IndexDirectoryHelper;
@@ -56,6 +57,8 @@ import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.OperatorQuery;
 import com.xgen.mongot.index.query.QueryOptimizationFlags;
 import com.xgen.mongot.index.query.SearchQuery;
+import com.xgen.mongot.index.query.SearchQueryParseOptions;
+import com.xgen.mongot.index.query.aggregation.SearchAggregationBootstrap;
 import com.xgen.mongot.index.query.operators.CompoundOperator;
 import com.xgen.mongot.index.query.operators.Operator;
 import com.xgen.mongot.index.query.points.DatePoint;
@@ -105,14 +108,17 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import org.apache.lucene.index.TieredMergePolicy;
 import org.apache.lucene.util.ThreadInterruptedException;
 import org.bson.BsonArray;
+import org.bson.BsonBoolean;
 import org.bson.BsonDateTime;
 import org.bson.BsonDocument;
 import org.bson.BsonInt32;
 import org.bson.BsonNumber;
+import org.bson.BsonString;
 import org.bson.RawBsonDocument;
 import org.bson.types.ObjectId;
 import org.junit.After;
@@ -217,27 +223,27 @@ public class MultiLuceneSearchIndexReaderTest {
   }
 
   private static DynamicFeatureFlagRegistry drillSidewaysEnabledRegistry() {
-    DynamicFeatureFlagRegistry registry = mock(DynamicFeatureFlagRegistry.class);
-
-    // Everything else: return default
-    Mockito.when(registry.evaluateClusterInvariant(any(), anyBoolean()))
-        .thenAnswer(invocation -> invocation.getArgument(1));
-
-    // Always enable drill-sideways, regardless of default
-    Mockito.when(
-            registry.evaluateClusterInvariant(
-                eq(DynamicFeatureFlags.DRILL_SIDEWAYS_FACETING.getName()), anyBoolean()))
-        .thenReturn(true);
-    Mockito.when(
-            registry.evaluateClusterInvariant(
-                eq(DynamicFeatureFlags.COLLECT_MULTI_PARTITION_EMPTY_SEARCH_PRODUCER.getName()),
-                anyBoolean()))
-        .thenReturn(true);
-
+    var registry = DynamicFeatureFlagRegistry.communityDefault();
+    registry.updateDynamicFeatureFlags(
+        List.of(
+            enabledFlag(DynamicFeatureFlags.DRILL_SIDEWAYS_FACETING),
+            enabledFlag(DynamicFeatureFlags.COLLECT_MULTI_PARTITION_EMPTY_SEARCH_PRODUCER)));
     return registry;
   }
 
-  private static InitializedSearchIndex createSearchIndex(
+  private static DynamicFeatureFlagConfig enabledFlag(DynamicFeatureFlags flag) {
+    return new DynamicFeatureFlagConfig(
+        flag.getName(),
+        DynamicFeatureFlagConfig.Phase.ENABLED,
+        List.of(),
+        List.of(),
+        100,
+        DynamicFeatureFlagConfig.Scope.MONGOT_CLUSTER);
+  }
+
+  private final DynamicFeatureFlagRegistry facetRegistry = drillSidewaysEnabledRegistry();
+
+  private InitializedSearchIndex createSearchIndex(
       SearchIndexDefinitionGeneration defGeneration,
       NamedExecutorService concurrentSearchExecutor,
       FeatureFlags featureFlags)
@@ -283,7 +289,7 @@ public class MultiLuceneSearchIndexReaderTest {
         mock(IndexDirectoryHelper.class),
         Optional.empty(),
         featureFlags,
-        drillSidewaysEnabledRegistry(),
+        this.facetRegistry,
         () -> false);
   }
 
@@ -462,6 +468,792 @@ public class MultiLuceneSearchIndexReaderTest {
     assertEquals(numDocs, this.searchIndexWithPartitions.getWriter().getNumDocs());
     assertEquals(numDocs, queryIndexWithPartitions(queryType).size());
     checkResultsAreIdenticalWithAndWithoutPartition(queryType);
+  }
+
+  @Test
+  public void emptyProjectionCountsOnlyDocumentsInTheRequestedScope() throws Exception {
+    var definition =
+        MOCK_DYNAMIC_MULTI_FACET_INDEX_PARTITION_DEFINITION_GENERATION
+            .getIndexDefinition()
+            .toBson();
+    definition.put(
+        "mappings",
+        BsonDocument.parse(
+            """
+            {fields:{v:{type:'number'},items:{type:'embeddedDocuments',storedSource:true,
+                    fields:{units:{type:'number'},tag:{type:'token'}}}}}
+            """));
+    definition.put("indexFeatureVersion", new BsonInt32(4));
+    definition.put("storedSource", BsonBoolean.TRUE);
+    var flags =
+        FeatureFlags.withDefaults().enable(Feature.NEW_EMBEDDED_SEARCH_CAPABILITIES).build();
+    for (int partitions : List.of(1, 2)) {
+      definition.put("numPartitions", new BsonInt32(partitions));
+      try (var index =
+          createSearchIndex(
+              IndexGeneration.mockDefinitionGeneration(SearchIndexDefinition.fromBson(definition)),
+              this.concurrentSearchExecutor,
+              flags)) {
+        for (String row :
+            List.of(
+                "{_id:1,v:1,items:[{units:1},{units:1}]}",
+                "{_id:2,items:[{tag:'missing'}]}",
+                "{_id:3}")) {
+          var document = BsonUtils.documentToRaw(BsonDocument.parse(row));
+          index
+              .getWriter()
+              .updateIndex(
+                  DocumentEvent.createInsert(
+                      DocumentMetadata.fromOriginalDocument(Optional.of(document)), document));
+        }
+        index.getReader().refresh();
+        for (boolean child : List.of(false, true)) {
+          String path = child ? "items.units" : "v";
+          var definitionForPath =
+              BsonDocument.parse("{type:'number',path:'%s',boundaries:[0,2]}".formatted(path));
+          var bins = definitionForPath.clone().append("default", new BsonString("outside"));
+          var definitions = new BsonDocument("bins", bins).append("also", definitionForPath);
+          for (boolean computed : List.of(false, true)) {
+            String virtualPath = child ? "items.gate" : "gate";
+            String selectedPath = computed ? virtualPath : path;
+            for (String exclusions : List.of("'bins'", "['bins','also']")) {
+              var predicate =
+                  BsonDocument.parse(
+                      "{equals:{path:'%s',value:-1,doesNotAffect:%s}}"
+                          .formatted(selectedPath, exclusions));
+              var stage =
+                  new BsonDocument(
+                      "facet",
+                      new BsonDocument("operator", predicate).append("facets", definitions));
+              if (computed) {
+                stage.put(
+                    "computedFields", new BsonDocument(virtualPath, new BsonString("$" + path)));
+              }
+              if (child) {
+                stage.put("returnScope", BsonDocument.parse("{path:'items'}"));
+                stage.put("returnStoredSource", BsonBoolean.TRUE);
+              }
+              var parsed =
+                  SearchQuery.fromBson(
+                      stage,
+                      QueryOptimizationFlags.DEFAULT_OPTIONS,
+                      new SearchQueryParseOptions(false, false, true, true));
+              var result = query(index, parsed);
+              try (var hits = result.searchBatchProducer) {
+                assertEquals(0L, result.metaResults.count().getTotalOrLower().longValue());
+                var buckets = result.metaResults.facet().orElseThrow().get("bins").buckets();
+                assertEquals(stage.toJson(), child ? 2L : 1L, buckets.getFirst().getCount());
+                assertEquals(new BsonString("outside"), buckets.getLast().getId());
+                assertEquals(child ? 1L : 2L, buckets.getLast().getCount());
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  public void aggregationGroupsUseTheReturnedChildColumns() throws Exception {
+    SearchAggregationBootstrap.installRegistry();
+    var definition =
+        MOCK_DYNAMIC_MULTI_FACET_INDEX_PARTITION_DEFINITION_GENERATION
+            .getIndexDefinition()
+            .toBson();
+    var children = BsonDocument.parse("{units:{type:'number'},tag:{type:'token'}}");
+    var embedded =
+        new BsonDocument("type", new BsonString("embeddedDocuments"))
+            .append("storedSource", BsonBoolean.TRUE)
+            .append("fields", children);
+    var root = new BsonDocument("type", new BsonString("document")).append("fields", children);
+    definition.put("indexFeatureVersion", new BsonInt32(4));
+    definition.put("storedSource", BsonBoolean.TRUE);
+    var flags =
+        FeatureFlags.withDefaults()
+            .enable(Feature.NEW_EMBEDDED_SEARCH_CAPABILITIES)
+            .enable(Feature.FACETING_OVER_TOKEN_FIELDS)
+            .enable(Feature.SEARCH_AGGREGATION)
+            .build();
+    for (var mapping : List.of(embedded, new BsonArray(List.of(embedded, root)))) {
+      definition.put("mappings", new BsonDocument("fields", new BsonDocument("items", mapping)));
+      for (int partitions : List.of(1, 2)) {
+        definition.put("numPartitions", new BsonInt32(partitions));
+        try (var index =
+            createSearchIndex(
+                IndexGeneration.mockDefinitionGeneration(
+                    SearchIndexDefinition.fromBson(definition)),
+                this.concurrentSearchExecutor,
+                flags)) {
+          for (String row :
+              List.of(
+                  "{_id:1,items:[{units:1,tag:'a'},{units:4,tag:'b'}]}",
+                  "{_id:2,items:[{units:1,tag:'a'}]}",
+                  "{_id:3,items:[{units:4,tag:'b'},{units:4,tag:'b'}]}")) {
+            var document = BsonUtils.documentToRaw(BsonDocument.parse(row));
+            index
+                .getWriter()
+                .updateIndex(
+                    DocumentEvent.createInsert(
+                        DocumentMetadata.fromOriginalDocument(Optional.of(document)), document));
+          }
+          index.getReader().refresh();
+          for (boolean computed : List.of(false, true)) {
+            var stage =
+                BsonDocument.parse(
+                    """
+                    {returnScope:{path:'items'},returnStoredSource:true,count:{type:'total'},
+                     facet:{operator:{range:{path:'%s',gte:1}},facets:{
+                       bins:{type:'number',path:'items.units',boundaries:[0,2,6]},
+                       tags:{type:'string',path:'items.tag',aggregations:{n:{type:'count'}}}}}}
+                    """
+                        .formatted(computed ? "items.identity" : "items.units"));
+            if (computed) {
+              stage.put("computedFields", BsonDocument.parse("{'items.identity':'$items.units'}"));
+            }
+            var parsed =
+                SearchQuery.fromBson(
+                    stage,
+                    QueryOptimizationFlags.DEFAULT_OPTIONS,
+                    new SearchQueryParseOptions(false, true, true, true));
+            var result = query(index, parsed);
+            try (var hits = result.searchBatchProducer) {
+              assertEquals(5L, result.metaResults.count().getTotal().orElseThrow().longValue());
+              var groups =
+                  result.metaResults.aggregation().orElseThrow().toStandaloneBson().asDocument();
+              var bins = groups.getDocument("bins").getArray("buckets");
+              assertEquals(
+                  List.of(2L, 3L),
+                  bins.stream()
+                      .map(value -> value.asDocument().getNumber("count").longValue())
+                      .toList());
+              var tags = groups.getDocument("tags").getArray("buckets");
+              assertEquals(
+                  List.of("b", "a"),
+                  tags.stream()
+                      .map(value -> value.asDocument().getString("_id").getValue())
+                      .toList());
+              assertEquals(
+                  List.of(3L, 2L),
+                  tags.stream()
+                      .map(value -> value.asDocument().getNumber("n").longValue())
+                      .toList());
+              assertEquals(5, getResults(1, hits).size());
+            }
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  public void aggregationSiblingHonorsTheNumericMappingAndTheDrillSidewaysGate() throws Exception {
+    SearchAggregationBootstrap.installRegistry();
+    var definition =
+        MOCK_DYNAMIC_MULTI_FACET_INDEX_PARTITION_DEFINITION_GENERATION
+            .getIndexDefinition()
+            .toBson();
+    definition.put(
+        "mappings",
+        BsonDocument.parse(
+            """
+            {fields:{v:[{type:'numberFacet',representation:'double'},{type:'number',representation:'int64'}],
+            legacy:{type:'stringFacet'}, dual:[{type:'stringFacet'},{type:'token'}]}}
+            """));
+    var flags =
+        FeatureFlags.withDefaults()
+            .enable(Feature.FACETING_OVER_TOKEN_FIELDS)
+            .enable(Feature.SEARCH_AGGREGATION)
+            .build();
+    for (int partitions : List.of(1, 2)) {
+      definition.put("numPartitions", new BsonInt32(partitions));
+      try (var index =
+          createSearchIndex(
+              IndexGeneration.mockDefinitionGeneration(SearchIndexDefinition.fromBson(definition)),
+              this.concurrentSearchExecutor,
+              flags)) {
+        for (String row :
+            List.of(
+                "{_id:1,v:1.2,legacy:'A',dual:'A'}",
+                "{_id:2,v:1.7,legacy:'B',dual:'B'}",
+                "{_id:3,v:2.2,legacy:'C',dual:'C'}")) {
+          var document = BsonUtils.documentToRaw(BsonDocument.parse(row));
+          index
+              .getWriter()
+              .updateIndex(
+                  DocumentEvent.createInsert(
+                      DocumentMetadata.fromOriginalDocument(Optional.of(document)), document));
+        }
+        index.getReader().refresh();
+        var stage =
+            BsonDocument.parse(
+                """
+                {facet:{operator:{exists:{path:'v'}},facets:{
+                  bins:{type:'number',path:'v',boundaries:[0,1.5,4]},
+                  other:{type:'number',path:'v',boundaries:[0,4],aggregations:{n:{type:'count'}}}}}}
+                """);
+        var options = new SearchQueryParseOptions(false, true, true, true);
+        var result =
+            query(
+                index,
+                SearchQuery.fromBson(stage, QueryOptimizationFlags.DEFAULT_OPTIONS, options));
+        try (var hits = result.searchBatchProducer) {
+          var bins =
+              result
+                  .metaResults
+                  .aggregation()
+                  .orElseThrow()
+                  .toStandaloneBson()
+                  .asDocument()
+                  .getDocument("bins")
+                  .getArray("buckets");
+          assertEquals(
+              List.of(1L, 2L),
+              bins.stream()
+                  .map(value -> value.asDocument().getNumber("count").longValue())
+                  .toList());
+        }
+        for (String path : List.of("legacy", "dual", "unmapped")) {
+          var unsupported = stage.clone();
+          unsupported
+              .getDocument("facet")
+              .getDocument("facets")
+              .put("bins", BsonDocument.parse("{type:'string',path:'%s'}".formatted(path)));
+          var failure =
+              Assert.assertThrows(
+                  InvalidQueryException.class,
+                  () ->
+                      query(
+                          index,
+                          SearchQuery.fromBson(
+                              unsupported, QueryOptimizationFlags.DEFAULT_OPTIONS, options)));
+          assertTrue(
+              failure.getMessage(),
+              failure
+                  .getMessage()
+                  .contains(path.equals("unmapped") ? "not indexed" : "legacy stringFacet"));
+        }
+        stage
+            .getDocument("facet")
+            .put(
+                "operator", BsonDocument.parse("{equals:{path:'v',value:1,doesNotAffect:'bins'}}"));
+        var gated = SearchQuery.fromBson(stage, QueryOptimizationFlags.DEFAULT_OPTIONS, options);
+        this.facetRegistry.updateDynamicFeatureFlags(
+            List.of(enabledFlag(DynamicFeatureFlags.DRILL_SIDEWAYS_FACETING)));
+        var failure = Assert.assertThrows(InvalidQueryException.class, () -> query(index, gated));
+        assertTrue(failure.getMessage(), failure.getMessage().contains("doesNotAffect"));
+        this.facetRegistry.updateDynamicFeatureFlags(List.of());
+        var unchanged = query(index, gated);
+        try (var hits = unchanged.searchBatchProducer) {
+          assertEquals(2L, unchanged.metaResults.count().getTotalOrLower().longValue());
+        }
+      }
+    }
+  }
+
+  @Test
+  public void genericFacetOpeningAndOneHitRefillsUseTheirOwnPredicates() throws Exception {
+    for (int id = 0; id < 8; id++) {
+      addDocument(
+          new BsonDocument("_id", new BsonInt32(id))
+              .append("v", new BsonInt32(id % 2))
+              .append("position", new BsonInt32(id)));
+    }
+    var stage =
+        BsonDocument.parse(
+            """
+            {computedFields:{gate:1},sort:{position:-1},count:{type:'total'},
+             facet:{operator:{compound:{filter:[{equals:{path:'v',value:1,doesNotAffect:'bins'}},{equals:{path:'gate',value:1}}]}},
+                    facets:{bins:{type:'number',path:'v',boundaries:[0,1,2]}}}}
+            """);
+    var parsed =
+        SearchQuery.fromBson(
+            stage,
+            QueryOptimizationFlags.DEFAULT_OPTIONS,
+            new SearchQueryParseOptions(false, false, true, true));
+    for (var index : List.of(this.searchIndexNoPartition, this.searchIndexWithPartitions)) {
+      index.getReader().refresh();
+      var result =
+          index
+              .getReader()
+              .query(
+                  parsed,
+                  QueryCursorOptions.empty(),
+                  new ConstantBatchSizeStrategy(1),
+                  QueryOptimizationFlags.DEFAULT_OPTIONS);
+      try (var hits = result.searchBatchProducer) {
+        assertEquals(4L, result.metaResults.count().getTotal().orElseThrow().longValue());
+        assertEquals(
+            List.of(4L, 4L),
+            result.metaResults.facet().orElseThrow().get("bins").buckets().stream()
+                .map(FacetBucket::getCount)
+                .toList());
+        assertEquals(
+            List.of(7, 5, 3, 1),
+            getResults(1, hits).stream().map(doc -> doc.getInt32("_id").getValue()).toList());
+      }
+    }
+  }
+
+  @Test
+  public void query_outputAliasAndEmptyCompoundExclusions_preserveSelectedHitsAndFacetCounts()
+      throws Exception {
+    for (String row : List.of("{_id:1,v:1}", "{_id:2,v:2}", "{_id:3,v:[1,2]}", "{_id:4}")) {
+      addDocument(BsonDocument.parse(row));
+    }
+    var stage =
+        BsonDocument.parse(
+            """
+            {computedFields:{gate:1}, sort:{_id:1}, count:{type:'total'},
+             facet:{operator:{compound:{doesNotAffect:[], filter:[
+               {compound:{doesNotAffect:[],filter:[{compound:{doesNotAffect:'f',
+                 filter:[{equals:{path:'v',value:1}}]}}]}},
+               {range:{path:'_id',gte:1}},
+               {equals:{path:'gate',value:1}}],
+               must:[{equals:{path:'v',value:2,score:{constant:{value:7}},doesNotAffect:'f'}}]}},
+             facets:{f:{type:'number',path:'v',boundaries:[0,2,5],default:'outside'},
+                     alias:{type:'number',path:'v',boundaries:[0,2,5],default:'outside'},
+                     positions:{type:'number',path:'_id',boundaries:[0,5]}}}}
+            """);
+    var parsed =
+        SearchQuery.fromBson(
+            stage,
+            QueryOptimizationFlags.DEFAULT_OPTIONS,
+            new SearchQueryParseOptions(false, false, true, true));
+
+    for (var index : List.of(this.searchIndexNoPartition, this.searchIndexWithPartitions)) {
+      index.getReader().refresh();
+      var result =
+          index
+              .getReader()
+              .query(
+                  parsed,
+                  new QueryCursorOptions(Optional.empty(), Optional.empty(), true),
+                  new ConstantBatchSizeStrategy(1),
+                  QueryOptimizationFlags.DEFAULT_OPTIONS);
+      try (var hits = result.searchBatchProducer) {
+        assertEquals(3L, result.metaResults.count().getTotal().orElseThrow().longValue());
+        var facets = result.metaResults.facet().orElseThrow();
+        assertEquals(3L, facets.get("positions").buckets().getFirst().getCount());
+        assertEquals(
+            List.of(2L, 2L, 1L),
+            facets.get("f").buckets().stream().map(FacetBucket::getCount).toList());
+        assertEquals(
+            4L,
+            facets.get("alias").buckets().stream()
+                .filter(b -> b.getId().isNumber())
+                .mapToLong(FacetBucket::getCount)
+                .sum());
+        var documents = getResults(1, hits);
+        assertEquals(
+            List.of(1, 2, 3),
+            documents.stream().map(doc -> doc.getInt32("_id").getValue()).toList());
+        assertEquals(
+            List.of(0.0, 7.0, 7.0),
+            documents.stream().map(doc -> doc.getDouble("$searchScore").getValue()).toList());
+        for (String tokenField : List.of("searchAfter", "searchBefore")) {
+          boolean forward = tokenField.equals("searchAfter");
+          var page = stage.clone();
+          page.put(
+              tokenField,
+              (forward ? documents.getFirst() : documents.getLast())
+                  .getString("$searchSequenceToken"));
+          var nextQuery =
+              SearchQuery.fromBson(
+                  page,
+                  QueryOptimizationFlags.DEFAULT_OPTIONS,
+                  new SearchQueryParseOptions(false, false, true, true));
+          var next =
+              index
+                  .getReader()
+                  .query(
+                      nextQuery,
+                      QueryCursorOptions.empty(),
+                      new ConstantBatchSizeStrategy(1),
+                      QueryOptimizationFlags.DEFAULT_OPTIONS);
+          try (var pageHits = next.searchBatchProducer) {
+            assertEquals(
+                forward ? List.of(2, 3) : List.of(2, 1),
+                getResults(1, pageHits).stream()
+                    .map(doc -> doc.getInt32("_id").getValue())
+                    .toList());
+          }
+        }
+        var meta =
+            index
+                .getReader()
+                .query(
+                    parsed,
+                    QueryCursorOptions.empty(),
+                    new ConstantBatchSizeStrategy(1),
+                    new QueryOptimizationFlags(true));
+        try (var omitted = meta.searchBatchProducer) {
+          assertEquals(result.metaResults.count(), meta.metaResults.count());
+          assertEquals(result.metaResults.facet(), meta.metaResults.facet());
+        }
+      }
+    }
+  }
+
+  @Test
+  public void facetProjectionKeepsUnrelatedFiltersAndMixedPathCompounds() throws Exception {
+    for (String row : List.of("{_id:1,v:1}", "{_id:2,v:2}", "{_id:3,v:[1,2]}", "{_id:4}")) {
+      addDocument(BsonDocument.parse(row));
+    }
+    for (boolean mixed : List.of(false, true)) {
+      for (boolean reordered : List.of(false, true)) {
+        var stage =
+            BsonDocument.parse(
+                """
+                {computedFields:{g:1},count:{type:'total'}, facet:{operator:{compound:{filter:[],
+                should:[{equals:{path:'_id',value:99,doesNotAffect:'p'}}]}},
+                facets:{f:{type:'number',path:'v',boundaries:[0,2,5],default:'outside'},
+                        p:{type:'number',path:'_id',boundaries:[0,5]}}}}
+                """);
+        var selected =
+            BsonDocument.parse(
+                "{compound:{doesNotAffect:'f',filter:[{equals:{path:'v',value:1}}]}}");
+        if (mixed) {
+          selected
+              .getDocument("compound")
+              .getArray("filter")
+              .add(BsonDocument.parse("{equals:{path:'_id',value:1}}"));
+        }
+        var residual = BsonDocument.parse("{range:{path:'_id',gte:1}}");
+        var filters =
+            stage
+                .getDocument("facet")
+                .getDocument("operator")
+                .getDocument("compound")
+                .getArray("filter");
+        filters.addAll(reordered ? List.of(selected, residual) : List.of(residual, selected));
+        filters.add(BsonDocument.parse("{equals:{path:'g',value:1}}"));
+        var parsed =
+            SearchQuery.fromBson(
+                stage,
+                QueryOptimizationFlags.DEFAULT_OPTIONS,
+                new SearchQueryParseOptions(false, false, true, true));
+        for (var index : List.of(this.searchIndexNoPartition, this.searchIndexWithPartitions)) {
+          index.getReader().refresh();
+          var result = query(index, parsed);
+          try (var hits = result.searchBatchProducer) {
+            assertEquals(
+                mixed ? 1L : 2L, result.metaResults.count().getTotal().orElseThrow().longValue());
+            var buckets = result.metaResults.facet().orElseThrow().get("f").buckets();
+            assertEquals(mixed ? 1L : 2L, buckets.getFirst().getCount());
+            assertEquals(
+                mixed ? 0L : 2L,
+                buckets.stream()
+                    .filter(b -> b.getId().equals(new BsonInt32(2)))
+                    .mapToLong(FacetBucket::getCount)
+                    .sum());
+            assertEquals(
+                mixed ? 0L : 1L,
+                buckets.stream()
+                    .filter(b -> b.getId().equals(new BsonString("outside")))
+                    .mapToLong(FacetBucket::getCount)
+                    .sum());
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  public void independentSelectionsOnTheSamePathKeepTheirOwnExemptions() throws Exception {
+    for (String row : List.of("{_id:1,v:1}", "{_id:2,v:2}", "{_id:3,v:[1,2]}", "{_id:4}")) {
+      addDocument(BsonDocument.parse(row));
+    }
+    for (String exclusions : List.of("['a','b','a']", "['b','a']")) {
+      var stage =
+          BsonDocument.parse(
+              """
+              {computedFields:{gate:1},count:{type:'total'},facet:{operator:{compound:{filter:[
+                {compound:{doesNotAffect:%s, filter:[{exists:{path:'v'}}]}},
+                {compound:{doesNotAffect:['b','c'], mustNot:[{exists:{path:'v'}}]}},
+                {equals:{path:'gate',value:1}}]}},facets:{
+                  a:{type:'number',path:'v',boundaries:[0,3],default:'outside'},
+                  b:{type:'number',path:'v',boundaries:[0,3],default:'outside'},
+                  c:{type:'number',path:'v',boundaries:[0,3],default:'outside'}}}}
+              """
+                  .formatted(exclusions));
+      var parsed =
+          SearchQuery.fromBson(
+              stage,
+              QueryOptimizationFlags.DEFAULT_OPTIONS,
+              new SearchQueryParseOptions(false, false, true, true));
+      for (var index : List.of(this.searchIndexNoPartition, this.searchIndexWithPartitions)) {
+        index.getReader().refresh();
+        var result = query(index, parsed);
+        try (var hits = result.searchBatchProducer) {
+          assertEquals(0L, result.metaResults.count().getTotal().orElseThrow().longValue());
+          assertTrue(getResults(1, hits).isEmpty());
+          var facets = result.metaResults.facet().orElseThrow();
+          for (var name : List.of("a", "b", "c")) {
+            var buckets = facets.get(name).buckets();
+            assertEquals(
+                name.equals("a") ? 0L : 3L,
+                buckets.stream()
+                    .filter(bucket -> bucket.getId().isNumber())
+                    .mapToLong(FacetBucket::getCount)
+                    .sum());
+            assertEquals(
+                name.equals("c") ? 0L : 1L,
+                buckets.stream()
+                    .filter(bucket -> bucket.getId().equals(new BsonString("outside")))
+                    .mapToLong(FacetBucket::getCount)
+                    .sum());
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  public void multiSelectKeepsResidualsFacetCountsAndSortedRefills() throws Exception {
+    for (int id = 0; id < 8; id++) {
+      addDocument(BsonDocument.parse("{_id:%d,v:%d,position:%d}".formatted(id, id % 3, id)));
+    }
+    var stage =
+        BsonDocument.parse(
+            """
+            {computedFields:{gate:1},sort:{position:-1},scoreDetails:true,count:{type:'total'},
+             facet:{operator:{compound:{filter:[
+               {compound:{filter:[{equals:{path:'v',value:1,doesNotAffect:'bins'}}]}},
+               {equals:{path:'gate',value:1}},{compound:{should:[{range:{path:'position',gte:2}},{range:{path:'position',lte:6}}],
+                          minimumShouldMatch:2}}],must:[{equals:{path:'v',value:2,score:{constant:{value:7}},doesNotAffect:'bins'}}]}},
+               facets:{bins:{type:'number',path:'v',boundaries:[0,1,2,3]},
+                       positions:{type:'number',path:'position',boundaries:[0,8]}}}}
+            """);
+    var parsed =
+        SearchQuery.fromBson(
+            stage,
+            QueryOptimizationFlags.DEFAULT_OPTIONS,
+            new SearchQueryParseOptions(false, false, true, true));
+    for (var index : List.of(this.searchIndexNoPartition, this.searchIndexWithPartitions)) {
+      index.getReader().refresh();
+      var result =
+          index
+              .getReader()
+              .query(
+                  parsed,
+                  QueryCursorOptions.empty(),
+                  new ConstantBatchSizeStrategy(1),
+                  QueryOptimizationFlags.DEFAULT_OPTIONS);
+      try (var hits = result.searchBatchProducer) {
+        assertEquals(3L, result.metaResults.count().getTotal().orElseThrow().longValue());
+        var facets = result.metaResults.facet().orElseThrow();
+        assertEquals(3L, facets.get("positions").buckets().getFirst().getCount());
+        assertEquals(
+            List.of(2L, 1L, 2L),
+            facets.get("bins").buckets().stream().map(FacetBucket::getCount).toList());
+        var documents = getResults(1, hits);
+        assertEquals(
+            List.of(7.0, 0.0, 7.0),
+            documents.stream().map(doc -> doc.getDouble("$searchScore").getValue()).toList());
+        assertTrue(documents.stream().allMatch(doc -> doc.containsKey("$searchScoreDetails")));
+        assertEquals(
+            List.of(5, 4, 2),
+            documents.stream().map(doc -> doc.getInt32("_id").getValue()).toList());
+      }
+    }
+  }
+
+  @Test
+  public void multiSelectInsideShouldOrMustNotKeepsItsOwnConjunction() throws Exception {
+    for (String row : List.of("{_id:0,v:1}", "{_id:1,v:2}", "{_id:2,v:[1,2]}", "{_id:3}")) {
+      addDocument(BsonDocument.parse(row));
+    }
+    for (String occurrence : List.of("mustNot", "should")) {
+      var stage =
+          BsonDocument.parse(
+              """
+              {computedFields:{gate:1},sort:{_id:1},count:{type:'total'},
+               facet:{operator:{compound:{filter:[{equals:{path:'gate',value:1}}],
+                 %s:[{compound:{filter:[{equals:{path:'v',value:1,doesNotAffect:'bins'}},
+                                        {equals:{path:'v',value:2,doesNotAffect:'bins'}}]}}]%s}},
+                 facets:{bins:{type:'number',path:'v',boundaries:[0,3],default:'missing'},
+                         ids:{type:'number',path:'_id',boundaries:[0,4]}}}}
+              """
+                  .formatted(
+                      occurrence, occurrence.equals("should") ? ", minimumShouldMatch:1" : ""));
+      var parsed =
+          SearchQuery.fromBson(
+              stage,
+              QueryOptimizationFlags.DEFAULT_OPTIONS,
+              new SearchQueryParseOptions(false, false, true, true));
+      var expected = occurrence.equals("should") ? List.of(2) : List.of(0, 1, 3);
+      for (var index : List.of(this.searchIndexNoPartition, this.searchIndexWithPartitions)) {
+        index.getReader().refresh();
+        var result = query(index, parsed);
+        try (var hits = result.searchBatchProducer) {
+          assertEquals(
+              expected,
+              getResults(1, hits).stream().map(doc -> doc.getInt32("_id").getValue()).toList());
+          var facets = result.metaResults.facet().orElseThrow();
+          assertEquals(expected.size(), facets.get("ids").buckets().getFirst().getCount());
+          assertEquals(
+              List.of(3L, 1L),
+              facets.get("bins").buckets().stream().map(FacetBucket::getCount).toList());
+        }
+      }
+    }
+  }
+
+  @Test
+  public void distinctExclusionsKeepEachFacetPopulation() throws Exception {
+    for (String row :
+        List.of(
+            "{_id:0,v:1,w:1,z:1}",
+            "{_id:1,w:1,z:1}",
+            "{_id:2,v:1,z:1}",
+            "{_id:3,v:1,w:1}",
+            "{_id:4}",
+            "{_id:5,v:1,w:1,z:1}")) {
+      addDocument(BsonDocument.parse(row));
+    }
+    var stage =
+        BsonDocument.parse(
+            """
+            {computedFields:{gate:1},facet:{operator:{compound:{filter:[
+              {equals:{path:'v',value:1,doesNotAffect:'fv'}},{equals:{path:'gate',value:1}}],must:[{equals:{path:'w',value:1,doesNotAffect:'fw'}},
+              {equals:{path:'z',value:1,doesNotAffect:'fz'}}],should:[{range:{path:'_id',lte:3}}],minimumShouldMatch:1}},
+              facets:{fv:{type:'number',path:'v',boundaries:[0,2],default:'missing'},
+                      fw:{type:'number',path:'w',boundaries:[0,2],default:'missing'},
+                      fz:{type:'number',path:'z',boundaries:[0,2],default:'missing'},
+                      ids:{type:'number',path:'_id',boundaries:[0,5]}}}}
+            """);
+    var parsed =
+        SearchQuery.fromBson(
+            stage,
+            QueryOptimizationFlags.DEFAULT_OPTIONS,
+            new SearchQueryParseOptions(false, false, true, true));
+    for (var index : List.of(this.searchIndexNoPartition, this.searchIndexWithPartitions)) {
+      index.getReader().refresh();
+      for (boolean omit : List.of(false, true)) {
+        var result =
+            index
+                .getReader()
+                .query(
+                    parsed,
+                    QueryCursorOptions.empty(),
+                    new ConstantBatchSizeStrategy(1),
+                    new QueryOptimizationFlags(omit));
+        try (var hits = result.searchBatchProducer) {
+          assertEquals(1L, result.metaResults.count().getTotalOrLower().longValue());
+          var facets = result.metaResults.facet().orElseThrow();
+          assertEquals(1L, facets.get("ids").buckets().getFirst().getCount());
+          for (String name : List.of("fv", "fw", "fz")) {
+            assertEquals(
+                List.of(1L, 1L),
+                facets.get(name).buckets().stream().map(FacetBucket::getCount).toList());
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  public void registryRefreshBetweenPartitionsAffectsOnlyTheNextOpening() throws Exception {
+    var specification =
+        BsonDocument.parse(
+            """
+            {facet:{operator:{equals:{path:'v',value:-1,doesNotAffect:'bins'}},
+            facets:{bins:{type:'number',path:'v',boundaries:[0,2]}}}}
+            """);
+    for (int id = 0; id < 30; id++) {
+      addDocument(BsonDocument.parse("{_id:" + id + ", v:1}"));
+    }
+    this.searchIndexWithPartitions.getReader().refresh();
+    var underlying =
+        (MultiLuceneSearchIndexReader)
+            ((MeteredSearchIndexReader) this.searchIndexWithPartitions.getReader()).unwrap();
+    for (boolean concurrent : List.of(false, true)) {
+      specification.put("concurrent", BsonBoolean.valueOf(concurrent));
+      var query = (CollectorQuery) SearchQuery.fromBson(specification);
+      var partitions = new ArrayList<>(getUnderlyingReaders(underlying));
+      var first = spy(partitions.getFirst());
+      partitions.set(0, first);
+      var enabled = List.of(enabledFlag(DynamicFeatureFlags.DRILL_SIDEWAYS_FACETING));
+      this.facetRegistry.updateDynamicFeatureFlags(enabled);
+      var openings = new AtomicInteger();
+      Mockito.doAnswer(
+              call -> {
+                var refreshed =
+                    openings.incrementAndGet() % 2 == 0
+                        ? enabled
+                        : List.<DynamicFeatureFlagConfig>of();
+                // On the serial path refresh between the first and second partitions. On the
+                // concurrent
+                // path refresh before the first reader opens, after the parent has dispatched the
+                // work.
+                if (concurrent) {
+                  this.facetRegistry.updateDynamicFeatureFlags(refreshed);
+                  return call.callRealMethod();
+                }
+                var result = call.callRealMethod();
+                this.facetRegistry.updateDynamicFeatureFlags(refreshed);
+                return result;
+              })
+          .when(first)
+          .intermediateQuery(any(), any(), any(), any());
+      var reader =
+          new MultiLuceneSearchIndexReader(
+              partitions, this.facetRegistry, Optional.of(this.concurrentSearchExecutor));
+      var options = QueryCursorOptions.empty();
+      for (int expected : List.of(30, 0, 30)) {
+        var result =
+            reader.query(
+                query,
+                options,
+                BatchSizeStrategySelector.forQuery(query, options),
+                QueryOptimizationFlags.DEFAULT_OPTIONS);
+        try (var producer = result.searchBatchProducer) {
+          assertEquals(0L, result.metaResults.count().getTotalOrLower().longValue());
+          assertEquals(
+              expected,
+              result.metaResults.facet().orElseThrow().get("bins").buckets().getFirst().getCount());
+        }
+      }
+    }
+  }
+
+  @Test
+  public void groupedFacetExplainEmitsDistinctAuthoredPaths() throws Exception {
+    addDocument(BsonDocument.parse("{_id:1,v:1}"));
+    addDocument(BsonDocument.parse("{_id:2,v:2}"));
+    this.searchIndexNoPartition.getReader().refresh();
+    var stage =
+        BsonDocument.parse(
+            """
+            {computedFields:{gate:1},facet:{operator:{compound:{must:[{compound:{
+              filter:[{equals:{path:'v',value:1,doesNotAffect:'f'}},
+                      {equals:{path:'v',value:2,doesNotAffect:'f'}},
+                      {equals:{path:'gate',value:1}}],
+              must:[{exists:{path:'v'}},{exists:{path:'v'}}]}}]}},
+              facets:{f:{type:'number',path:'v',boundaries:[0,3]}}}}
+            """);
+    var parsed =
+        SearchQuery.fromBson(
+            stage,
+            QueryOptimizationFlags.DEFAULT_OPTIONS,
+            new SearchQueryParseOptions(false, false, true, true));
+    try (var tracing =
+        Explain.setup(Optional.of(Explain.Verbosity.EXECUTION_STATS), Optional.of(1))) {
+      var result = query(this.searchIndexNoPartition, parsed);
+      try (var hits = result.searchBatchProducer) {
+        assertEquals(2L, result.metaResults.count().getTotalOrLower().longValue());
+        String output = Explain.collect().orElseThrow().toBson().toJson();
+        for (String path :
+            List.of(
+                "compound.must",
+                "compound.must.compound.filter[0]",
+                "compound.must.compound.filter[1]",
+                "compound.must.compound.must[0]",
+                "compound.must.compound.must[1]")) {
+          assertTrue(path + " in " + output, output.contains("\"" + path + "\""));
+        }
+      }
+    }
   }
 
   @Test

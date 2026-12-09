@@ -6,6 +6,7 @@ import com.xgen.mongot.index.query.aggregation.AggregationRegistry;
 import com.xgen.mongot.index.query.aggregation.TopAggregationSpec;
 import com.xgen.mongot.index.query.collectors.AggregationCollector;
 import com.xgen.mongot.index.query.collectors.AggregationSpecBuilder;
+import com.xgen.mongot.util.FieldPath;
 import java.util.Optional;
 
 /**
@@ -28,15 +29,25 @@ public final class LuceneAggregationPlanResolver {
   public static AggregationPlan resolveAggregationPlan(
       LuceneFacetContext facetContext,
       AggregationCollector aggregationCollector,
-      boolean returnStoredSource)
+      boolean returnStoredSource,
+      Optional<FieldPath> scope)
       throws InvalidQueryException {
     LuceneAggregationContextFieldResolver contextFieldResolver =
-        new LuceneAggregationContextFieldResolver(facetContext);
-    TopAggregationSpec rootSpec =
-        AggregationSpecBuilder.toTopLevelSpec(
-            aggregationCollector,
-            AggregationRegistry.getInstance(),
-            Optional.of(boundaryFieldResolver(facetContext)));
+        new LuceneAggregationContextFieldResolver(facetContext, scope);
+    TopAggregationSpec rootSpec;
+    try {
+      rootSpec =
+          AggregationSpecBuilder.toTopLevelSpec(
+              aggregationCollector,
+              AggregationRegistry.getInstance(),
+              Optional.of(new FacetContextBoundaryResolver(facetContext, scope)));
+    } catch (IllegalStateException failure) {
+      // The registry's resolver callback cannot declare checked mapping errors.
+      if (failure.getCause() instanceof InvalidQueryException invalid) {
+        throw invalid;
+      }
+      throw failure;
+    }
     AggregationFieldResolver fieldResolver =
         contextFieldResolver.withResolvedFields(rootSpec, returnStoredSource);
     return new AggregationPlan(rootSpec, fieldResolver);
@@ -44,6 +55,6 @@ public final class LuceneAggregationPlanResolver {
 
   static AggregationSpecBuilder.BoundaryFieldResolver boundaryFieldResolver(
       LuceneFacetContext facetContext) {
-    return new FacetContextBoundaryResolver(facetContext);
+    return new FacetContextBoundaryResolver(facetContext, Optional.empty());
   }
 }

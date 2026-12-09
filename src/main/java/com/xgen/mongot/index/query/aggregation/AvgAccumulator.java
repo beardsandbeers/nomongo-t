@@ -9,13 +9,13 @@ import java.util.Optional;
 /** Lucene leaf accumulator for the {@code avg} aggregation operator. */
 final class AvgAccumulator extends Accumulator {
   private final ResolvedNumericMetricField metricField;
-  private final DoubleArray sums;
+  private final CompensatedSum.Buckets sums;
   private final LongArray counts;
 
   AvgAccumulator(String name, ResolvedNumericMetricField metricField, AggregationContext context) {
     super(name, List.of(), context);
     this.metricField = metricField;
-    this.sums = new DoubleArray(8, context.getHeapAccountant()::add);
+    this.sums = new CompensatedSum.Buckets(context.getHeapAccountant()::add);
     this.counts = new LongArray(8, context.getHeapAccountant()::add);
     declareMetric(Optional.of(metricField.luceneFieldName()));
   }
@@ -32,12 +32,11 @@ final class AvgAccumulator extends Accumulator {
           return;
         }
         // Metric field is multi-valued or missing: only single-valued docs contribute.
-        if (!values.advanceExact(doc)) {
+        int bucketOrd = Math.toIntExact(owningBucketOrd);
+        if (!values.addTo(doc, AvgAccumulator.this.sums, bucketOrd)) {
           return;
         }
-        int bucketOrd = Math.toIntExact(owningBucketOrd);
-        double value = values.doubleValue();
-        AvgAccumulator.this.sums.increment(bucketOrd, value);
+
         AvgAccumulator.this.counts.increment(bucketOrd, 1L);
       }
     };
@@ -52,7 +51,7 @@ final class AvgAccumulator extends Accumulator {
   @Override
   public void mergeStateFrom(Accumulator other) {
     AvgAccumulator that = Check.instanceOf(other, AvgAccumulator.class);
-    this.sums.add(that.sums);
+    this.sums.merge(that.sums);
     this.counts.add(that.counts);
   }
 
@@ -61,7 +60,7 @@ final class AvgAccumulator extends Accumulator {
     List<AggregationResult> results = new ArrayList<>();
     for (int i = 0; i < ordsToCollect.size(); i++) {
       int bucketOrd = (int) ordsToCollect.get(i);
-      double sum = bucketOrd < this.sums.size() ? this.sums.get(bucketOrd) : 0.0;
+      CompensatedSum sum = this.sums.get(bucketOrd);
       long count = bucketOrd < this.counts.size() ? this.counts.get(bucketOrd) : 0L;
       results.add(new AvgAggregationResult(this.name, sum, count));
     }

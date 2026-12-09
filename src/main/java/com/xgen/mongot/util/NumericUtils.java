@@ -9,15 +9,19 @@ package com.xgen.mongot.util;
 public class NumericUtils {
 
   public static int compareDoubleLong(double a, long b) {
-    // TODO(CLOUDP-280897): This method is inaccurate for high magnitude long values
-    //  see https://github.com/mongodb/mongo/blob/master/src/mongo/base/compare_numbers.h#L77-L100
-    return a < b ? -1 : a > b ? 1 : 0;
+    return -compareLongDouble(b, a);
   }
 
   public static int compareLongDouble(long a, double b) {
-    // TODO(CLOUDP-280897): This method is inaccurate for high magnitude long values:
-    //  see https://github.com/mongodb/mongo/blob/master/src/mongo/base/compare_numbers.h#L77-L100
-    return a < b ? -1 : a > b ? 1 : 0;
+    // Native V1 validation treats a mixed NaN comparison as equal. Set membership handles
+    // representability separately.
+    if (Double.isNaN(b)) return 0;
+    if (b >= 0x1.0p63) return -1;
+    if (b < -0x1.0p63) return 1;
+    long truncated = (long) b;
+    int order = Long.compare(a, truncated);
+    if (order != 0 || b == (double) truncated) return order;
+    return b > 0 ? -1 : 1;
   }
 
   public static int compareLongLong(long a, long b) {

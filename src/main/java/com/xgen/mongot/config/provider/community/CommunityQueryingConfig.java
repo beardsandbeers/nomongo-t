@@ -12,10 +12,18 @@ import org.bson.BsonDocument;
 import picocli.CommandLine;
 
 /** The {@code querying} block of the Community mongot config file. */
-public record CommunityQueryingConfig(Optional<LuceneConfig> luceneConfig)
+public record CommunityQueryingConfig(
+    Optional<LuceneConfig> luceneConfig, Optional<Boolean> binaryShardSortKeys)
     implements DocumentEncodable {
 
   static class Fields {
+    static final Field.Optional<Boolean> BINARY_SHARD_SORT_KEYS =
+        Field.builder("binaryShardSortKeys")
+            .booleanField()
+            .edition(DeploymentEnvironment.COMMUNITY)
+            .optional()
+            .noDefault();
+
     public static final Field.Optional<LuceneConfig> LUCENE_CONFIG =
         Field.builder("lucene")
             .classField(LuceneConfig::fromBson)
@@ -30,18 +38,31 @@ public record CommunityQueryingConfig(Optional<LuceneConfig> luceneConfig)
     public LuceneConfig.LuceneConfigCliOptionRegistry luceneConfigCliOptionRegistry =
         new LuceneConfig.LuceneConfigCliOptionRegistry();
 
+    @CommandLine.Option(
+        names = "--queryingBinaryShardSortKeys",
+        description =
+            "Use binary shard sort keys; disable on planners to request protocol v1 during a"
+                + " rolling upgrade")
+    public Optional<Boolean> binaryShardSortKeys = Optional.empty();
+
     public CommunityQueryingConfigCliOptionRegistry() {
+      addBooleanLeafValue(Fields.BINARY_SHARD_SORT_KEYS, () -> this.binaryShardSortKeys);
       addChildRegistry(Fields.LUCENE_CONFIG, this.luceneConfigCliOptionRegistry);
     }
   }
 
   public static CommunityQueryingConfig fromBson(DocumentParser parser) throws BsonParseException {
-    return new CommunityQueryingConfig(parser.getField(Fields.LUCENE_CONFIG).unwrap());
+    return new CommunityQueryingConfig(
+        parser.getField(Fields.LUCENE_CONFIG).unwrap(),
+        parser.getField(Fields.BINARY_SHARD_SORT_KEYS).unwrap());
   }
 
   @Override
   public BsonDocument toBson() {
-    return BsonDocumentBuilder.builder().field(Fields.LUCENE_CONFIG, this.luceneConfig).build();
+    return BsonDocumentBuilder.builder()
+        .field(Fields.LUCENE_CONFIG, this.luceneConfig)
+        .field(Fields.BINARY_SHARD_SORT_KEYS, this.binaryShardSortKeys)
+        .build();
   }
 
   public record LuceneConfig(Optional<Integer> maxClauseLimit, Optional<Double> floorSegmentMB)

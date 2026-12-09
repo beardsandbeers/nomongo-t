@@ -245,6 +245,202 @@ public class ComputedPredicateTest {
   }
 
   @Test
+  public void createWeight_thresholdUsesLeafSuppliersAndResumesConfirmation() throws Exception {
+    try (var dir = new ByteBuffersDirectory();
+        var writer =
+            new IndexWriter(dir, new IndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE))) {
+      writer.addDocument(document("other", "{units:1}"));
+      writer.addDocument(document("first", "{units:2}"));
+      writer.commit();
+      writer.addDocument(document("second", "{units:3}"));
+      writer.addDocument(document("first", "{units:4}"));
+      try (var reader = DirectoryReader.open(writer)) {
+        var searcher = new IndexSearcher(reader);
+        searcher.setQueryCache(null);
+        var visits = new ArrayList<Integer>();
+        var expression =
+            new ComputedPredicate(
+                binding("{v:'$units'}", false, false),
+                "v",
+                new MatchAllDocsQuery(),
+                v -> visits.add(v.asNumber().intValue()));
+        var first = new ConstantScoreQuery(new TermQuery(new Term("state", "first")));
+        var second = new ConstantScoreQuery(new TermQuery(new Term("state", "second")));
+        var clauses = List.<Query>of(first, second, expression);
+        var weight =
+            searcher.createWeight(
+                new ComputedDisjunction(clauses, 2, 1f, true), ScoreMode.COMPLETE, 1f);
+        var scorer = weight.scorer(reader.leaves().getFirst());
+        var phase = scorer.twoPhaseIterator();
+        assertThat(phase.approximation().nextDoc()).isEqualTo(1);
+        assertThat(visits).isEmpty();
+        assertThat(phase.matches()).isTrue();
+        assertThat(phase.matches()).isTrue();
+        assertThat(scorer.score()).isEqualTo(2f);
+        assertThat(visits).containsExactly(2);
+
+        var lastScorer = weight.scorer(reader.leaves().getLast());
+        var lastPhase = lastScorer.twoPhaseIterator();
+        assertThat(lastPhase.approximation().advance(0)).isEqualTo(0);
+        assertThat(lastPhase.matches()).isTrue();
+        assertThat(lastScorer.score()).isEqualTo(2f);
+        assertThat(lastScorer.iterator().nextDoc()).isEqualTo(1);
+        assertThat(lastScorer.score()).isEqualTo(2f);
+        assertThat(visits).containsExactly(2, 3, 4).inOrder();
+
+        var single = new ComputedDisjunction(List.of(second, expression), 1, 1f, true);
+        var only =
+            searcher
+                .createWeight(single, ScoreMode.COMPLETE, 1f)
+                .scorer(reader.leaves().getFirst());
+        assertThat(only.iterator().advance(1)).isEqualTo(1);
+        assertThat(only.score()).isEqualTo(1f);
+        var impossible = new ComputedDisjunction(clauses, 3, 1f, true);
+        assertThat(
+                searcher
+                    .createWeight(impossible, ScoreMode.COMPLETE, 1f)
+                    .scorerSupplier(reader.leaves().getFirst()))
+            .isNull();
+      }
+    }
+  }
+
+  @Test
+  public void score_sparseCandidates_preservesStableOrderAndDuplicateContributions()
+      throws Exception {
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      writer.addDocument(document("rare", "{units:1}"));
+      writer.addDocument(document("common", "{units:2}"));
+      try (var reader = DirectoryReader.open(writer)) {
+        var searcher = new IndexSearcher(reader);
+        var fields = binding("{v:'$units'}", false, false);
+        var visits = new ArrayList<String>();
+        var first =
+            new ComputedPredicate(fields, "v", new MatchAllDocsQuery(), v -> visits.add("first"));
+        var second =
+            new ComputedPredicate(fields, "v", new MatchAllDocsQuery(), v -> visits.add("second"));
+        var rare = new TermQuery(new Term("state", "rare"));
+        var clauses = List.<Query>of(rare, rare, first, rare, rare, second, first);
+        var group = new ComputedDisjunction(clauses, 1, 0.25f);
+        var scorer =
+            searcher.createWeight(group, ScoreMode.COMPLETE, 1f).scorer(reader.leaves().getFirst());
+        var confirmation = scorer.twoPhaseIterator();
+        assertThat(confirmation.approximation().advance(1)).isEqualTo(1);
+        assertThat(visits).isEmpty();
+        assertThat(confirmation.matches()).isTrue();
+        assertThat(visits).containsExactly("first");
+        assertThat(scorer.score()).isEqualTo(1.5f);
+        assertThat(scorer.score()).isEqualTo(1.5f);
+        assertThat(visits).containsExactly("first", "second", "first").inOrder();
+      }
+    }
+  }
+
+  @Test
+  public void explain_noScoreUsesOriginalOccurrencesAcrossLeavesAndBoundsDetails()
+      throws Exception {
+    try (var dir = new ByteBuffersDirectory();
+        var writer =
+            new IndexWriter(dir, new IndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE))) {
+      writer.addDocument(document("first", "{units:1}"));
+      writer.commit();
+      writer.addDocument(document("second", "{units:2}"));
+      try (var reader = DirectoryReader.open(writer)) {
+        var searcher = new IndexSearcher(reader);
+        searcher.setQueryCache(null);
+        var visits = new ArrayList<Integer>();
+        var expression =
+            new ComputedPredicate(
+                binding("{v:'$units'}", false, false),
+                "v",
+                new MatchAllDocsQuery(),
+                v -> visits.add(v.asNumber().intValue()));
+        var clauses = new ArrayList<Query>();
+        clauses.add(new TermQuery(new Term("state", "first")));
+        for (int i = 0; i < 10; i++) {
+          clauses.add(expression);
+        }
+        var group = new ComputedDisjunction(clauses, 10, 1f, true);
+        var weight = searcher.createWeight(group, ScoreMode.COMPLETE_NO_SCORES, 1f);
+        for (var leaf : reader.leaves()) {
+          visits.clear();
+          var explanation = weight.explain(leaf, 0);
+          assertThat(explanation.getValue().floatValue()).isEqualTo(0f);
+          assertThat(visits).hasSize(leaf.ord == 0 ? 9 : 10);
+          var details = explanation.getDetails();
+          assertThat(details).hasLength(9);
+          for (int i = 0; i < 8; i++) {
+            assertThat(details[i].getDescription())
+                .isEqualTo("confirmed should[" + (i + leaf.ord) + "]");
+          }
+          assertThat(details[8].getDescription()).isEqualTo("2 additional confirmed clauses");
+        }
+      }
+    }
+  }
+
+  @Test
+  public void score_changingCandidateDensityResumesInStableOrderAfterAMiss() throws Exception {
+    int width = 257;
+    var occupancies = List.of(width, 1, 36, 37, 128, 5, 8, 256, 32);
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      for (int positioned : occupancies) {
+        var doc = document("lot", "{units:1}");
+        for (int i = width - positioned; i < width; i++) {
+          doc.add(new StringField("tag", Integer.toString(i), Field.Store.NO));
+        }
+        writer.addDocument(doc);
+      }
+      try (var reader = DirectoryReader.open(writer)) {
+        var searcher = new IndexSearcher(reader);
+        searcher.setQueryCache(null);
+        var visits = new ArrayList<Integer>();
+        var clauses = new ArrayList<Query>();
+        var fields = binding("{v:'$units'}", false, false);
+        for (int i = 0; i < width; i++) {
+          int ordinal = i;
+          clauses.add(
+              new ComputedPredicate(
+                  fields,
+                  "v",
+                  new TermQuery(new Term("tag", Integer.toString(i))),
+                  value -> {
+                    visits.add(ordinal);
+                    return ordinal % 4 != 0;
+                  }));
+        }
+        var weight =
+            searcher.createWeight(new ComputedDisjunction(clauses, 1, 1f), ScoreMode.COMPLETE, 1f);
+        var scorer = weight.scorer(reader.leaves().getFirst());
+        var phase = scorer.twoPhaseIterator();
+        for (int doc = 0; doc < occupancies.size(); doc++) {
+          visits.clear();
+          int start = width - occupancies.get(doc);
+          assertThat(phase.approximation().advance(doc)).isEqualTo(doc);
+          assertThat(visits).isEmpty();
+          var expected = new ArrayList<Integer>();
+          for (int i = start; i < width; i++) {
+            expected.add(i);
+            if (i % 4 != 0) break;
+          }
+          boolean hit = expected.getLast() % 4 != 0;
+          assertThat(phase.matches()).isEqualTo(hit);
+          assertThat(phase.matches()).isEqualTo(hit);
+          assertThat(visits).containsExactlyElementsIn(expected).inOrder();
+          if (hit) {
+            for (int i = expected.getLast() + 1; i < width; i++) expected.add(i);
+            assertThat(scorer.score())
+                .isEqualTo((float) expected.stream().filter(i -> i % 4 != 0).count());
+            assertThat(visits).containsExactlyElementsIn(expected).inOrder();
+          }
+        }
+      }
+    }
+  }
+
+  @Test
   public void scoreDetailsOnlyConfirmEligibleDocuments() throws Exception {
     try (var dir = new ByteBuffersDirectory();
         var writer = new IndexWriter(dir, new IndexWriterConfig())) {
@@ -759,6 +955,32 @@ public class ComputedPredicateTest {
                 .toJson();
         assertThat(thresholdPlan).contains(path.toString());
         assertThat(thresholdPlan).contains("minimumShouldMatch");
+
+        var fallible =
+            new ComputedPredicate(
+                binding("{bad:{$divide:[1,0]}}", false, false),
+                "bad",
+                new MatchAllDocsQuery(),
+                v -> true);
+        var nested =
+            new ComputedDisjunction(
+                List.of(new TermQuery(new Term("state", "lot")), fallible), 1, 1f);
+        var group = new ComputedDisjunction(List.of(new MatchNoDocsQuery(), nested), 1, 1f);
+        var filtered =
+            new BooleanQuery.Builder()
+                .add(query, BooleanClause.Occur.MUST)
+                .add(new WrappedQuery(group, Optional.of(path)), BooleanClause.Occur.FILTER)
+                .build();
+        var pageOne = searcher.search(filtered, 1).scoreDocs[0];
+        var pageTwo = searcher.searchAfter(pageOne, filtered, 1).scoreDocs[0];
+        assertThat(pageTwo.doc).isNotEqualTo(pageOne.doc);
+        var explained = ScoreDetailsWrappedQuery.wrap(filtered);
+        for (var hit : List.of(pageOne, pageTwo)) {
+          var detail = searcher.explain(explained, hit.doc);
+          assertThat(detail.getValue().floatValue()).isEqualTo(hit.score);
+          assertThat(detail.toString()).contains("confirmed should[1]");
+          assertThat(detail.toString()).doesNotContain("confirmed should[0]");
+        }
       }
     }
   }

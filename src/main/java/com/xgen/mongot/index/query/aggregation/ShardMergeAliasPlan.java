@@ -66,8 +66,20 @@ public final class ShardMergeAliasPlan {
       for (Map.Entry<String, BsonValue> entry : source.entrySet()) {
         String field = entry.getKey();
         if (IntermediateAggregationMetaField.GROUP_NAME.equals(field)) {
-          String userFacet = entry.getValue().asString().getValue();
-          doc.append(field, new BsonString(facetAlias(userFacet)));
+          BsonValue tag = entry.getValue();
+          if (tag.isDocument()) {
+            String name =
+                tag.asDocument()
+                    .getString(IntermediateAggregationMetaField.PARENT_TAG_FIELD)
+                    .getValue();
+            doc.append(
+                field,
+                new BsonDocument(
+                    IntermediateAggregationMetaField.PARENT_TAG_FIELD,
+                    new BsonString(facetAlias(name))));
+          } else {
+            doc.append(field, new BsonString(facetAlias(tag.asString().getValue())));
+          }
         } else {
           String alias = this.wirePartialToAlias.get(field);
           doc.append(alias != null ? alias : field, entry.getValue());

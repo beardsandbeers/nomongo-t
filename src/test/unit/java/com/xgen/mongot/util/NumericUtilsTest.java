@@ -18,10 +18,15 @@ public class NumericUtilsTest {
     // MQL treats -0.0 = 0.0 in sort, eq, and range queries.
     assertEquals(-1, NumericUtils.compareDoubleDouble(-0.0, 0.0));
     assertEquals(1, NumericUtils.compareDoubleDouble(0.0, -0.0));
+  }
 
-    // Loss of precision is expected in current implementation, but not in MQL
-    assertEquals(0, NumericUtils.compareLongDouble(1L << 61, (1L << 61) + 1.0));
-    assertEquals(0, NumericUtils.compareDoubleLong((1L << 61) + 1.0, 1L << 61));
+  @Test
+  public void mixedComparisonsPreserveInt64Precision() {
+    long base = 1L << 53;
+    assertEquals(1, NumericUtils.compareLongDouble(base + 1, (double) base));
+    assertEquals(1, NumericUtils.compareDoubleLong((double) -base, -base - 1));
+    assertEquals(-1, NumericUtils.compareLongDouble(Long.MAX_VALUE, 0x1.0p63));
+    assertEquals(0, NumericUtils.compareDoubleLong(-0x1.0p63, Long.MIN_VALUE));
   }
 
   @Test

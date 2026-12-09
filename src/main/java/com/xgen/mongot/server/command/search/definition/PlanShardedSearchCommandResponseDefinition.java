@@ -47,18 +47,26 @@ public class PlanShardedSearchCommandResponseDefinition implements DocumentEncod
           Field.builder("protocolVersion")
               .intField()
               .optional()
-              .withDefault(CURRENT_PROTOCOL_VERSION);
+              .withDefault(LEGACY_PROTOCOL_VERSION);
     }
 
-    public static final int CURRENT_PROTOCOL_VERSION = 1;
+    public static final int LEGACY_PROTOCOL_VERSION = 1;
+    public static final int BINARY_SORT_PROTOCOL_VERSION = 2;
 
     public static final BsonDocument DEFAULT_SORT_SPEC =
         new BsonDocument().append("$searchScore", new BsonInt32(-1));
 
     public final List<BsonDocument> metaPipeline;
     public final BsonDocument sortSpec;
+    public final int protocolVersion;
 
     public ShardedSearchPlan(List<BsonDocument> metaPipeline, BsonDocument sortSpec) {
+      this(metaPipeline, sortSpec, LEGACY_PROTOCOL_VERSION);
+    }
+
+    public ShardedSearchPlan(
+        List<BsonDocument> metaPipeline, BsonDocument sortSpec, int protocolVersion) {
+      this.protocolVersion = protocolVersion;
       this.metaPipeline = metaPipeline;
       this.sortSpec = sortSpec;
     }
@@ -68,7 +76,7 @@ public class PlanShardedSearchCommandResponseDefinition implements DocumentEncod
       return BsonDocumentBuilder.builder()
           .field(Fields.META_PIPELINE, this.metaPipeline)
           .field(Fields.SORT_SPEC, this.sortSpec)
-          .field(ShardedSearchPlan.Fields.PROTOCOL_VERSION, CURRENT_PROTOCOL_VERSION)
+          .field(Fields.PROTOCOL_VERSION, this.protocolVersion)
           .build();
     }
 
@@ -81,13 +89,14 @@ public class PlanShardedSearchCommandResponseDefinition implements DocumentEncod
         return false;
       }
       ShardedSearchPlan that = (ShardedSearchPlan) o;
-      return Objects.equals(this.metaPipeline, that.metaPipeline)
+      return this.protocolVersion == that.protocolVersion
+          && Objects.equals(this.metaPipeline, that.metaPipeline)
           && Objects.equals(this.sortSpec, that.sortSpec);
     }
 
     @Override
     public int hashCode() {
-      return Objects.hash(this.metaPipeline, this.sortSpec);
+      return Objects.hash(this.metaPipeline, this.sortSpec, this.protocolVersion);
     }
   }
 }

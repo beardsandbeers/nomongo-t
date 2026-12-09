@@ -11,6 +11,7 @@ import com.xgen.mongot.index.FacetInfo;
 import com.xgen.mongot.index.IntermediateFacetBucket;
 import com.xgen.mongot.index.MetaResults;
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
+import com.xgen.mongot.index.lucene.query.pushdown.MqlComparator;
 import com.xgen.mongot.index.query.collectors.FacetDefinition;
 import com.xgen.mongot.index.query.counts.Count;
 import com.xgen.mongot.util.Bytes;
@@ -64,25 +65,12 @@ public class FacetMergingBatchProducer implements BatchProducer {
     return new FacetMergingBatchProducer(mergedResult, batchProducers);
   }
 
-  // Sorts the string facet first by count in descending order, then by string key in ascending
-  // order.
-  static class StringFacetCountComparator implements Comparator<Map.Entry<BsonValue, Long>> {
-    @Override
-    public int compare(Map.Entry<BsonValue, Long> a, Map.Entry<BsonValue, Long> b) {
-      int valueCompare = Long.compare(b.getValue(), a.getValue());
-      if (valueCompare != 0) {
-        return valueCompare;
-      }
-      return a.getKey().asString().getValue().compareTo(b.getKey().asString().getValue());
-    }
-  }
-
-  // Sorts the string facet by string key in ascending order.
-  static class StringFacetKeyComparator implements Comparator<Map.Entry<BsonValue, Long>> {
-    @Override
-    public int compare(Map.Entry<BsonValue, Long> a, Map.Entry<BsonValue, Long> b) {
-      return a.getKey().asString().getValue().compareTo(b.getKey().asString().getValue());
-    }
+  // For BSON strings, Unicode code point order matches Lucene's unsigned UTF-8 ordinal order.
+  // Compare directly so sorting a high-cardinality facet need not encode strings per comparison.
+  private static int compareStringKeys(
+      Map.Entry<BsonValue, Long> left, Map.Entry<BsonValue, Long> right) {
+    return MqlComparator.compareStrings(
+        left.getKey().asString().getValue(), right.getKey().asString().getValue());
   }
 
   private static class MergedResult {
@@ -152,7 +140,7 @@ public class FacetMergingBatchProducer implements BatchProducer {
          * only, which is needed by mongos merging results from multiple shards. In this process, we
          * potentially return _all_ string facet buckets.
          */
-        entryStream = entryStream.sorted(new StringFacetKeyComparator());
+        entryStream = entryStream.sorted(FacetMergingBatchProducer::compareStringKeys);
       }
       // We output the facet values in the same order of inputs.
       entryStream.forEach(
@@ -234,7 +222,9 @@ public class FacetMergingBatchProducer implements BatchProducer {
         // in non-intermediate queries.
         entryStream =
             entryStream
-                .sorted(new StringFacetCountComparator())
+                .sorted(
+                    Map.Entry.<BsonValue, Long>comparingByValue(Comparator.reverseOrder())
+                        .thenComparing(FacetMergingBatchProducer::compareStringKeys))
                 .limit(stringFacetDefinition.numBuckets());
       }
       List<FacetBucket> buckets =

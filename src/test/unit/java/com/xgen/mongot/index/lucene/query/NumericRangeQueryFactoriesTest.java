@@ -186,6 +186,14 @@ public class NumericRangeQueryFactoriesTest {
     return truncatedNumber + delta;
   }
 
+  private static double doubleBound(long value, boolean inclusive, boolean isUpper) {
+    double rounded = (double) value;
+    int order = new java.math.BigDecimal(rounded).compareTo(java.math.BigDecimal.valueOf(value));
+    if (isUpper && (order > 0 || (!inclusive && order == 0))) return Math.nextDown(rounded);
+    if (!isUpper && (order < 0 || (!inclusive && order == 0))) return Math.nextUp(rounded);
+    return rounded;
+  }
+
   private static double doubleBound(double value, boolean inclusive, boolean isUpper) {
     if (inclusive) {
       return value;
@@ -341,6 +349,50 @@ public class NumericRangeQueryFactoriesTest {
   }
 
   @Test
+  public void mixedBoundPrecisionUsesTheStoredColumnValue() throws Exception {
+    long base = 1L << 53;
+    var integer = new org.apache.lucene.document.Document();
+    integer.add(
+        new org.apache.lucene.document.LongField(
+            "$type:int64/quantity", base + 1, org.apache.lucene.document.Field.Store.NO));
+    writer.addDocument(integer);
+    var floating = new org.apache.lucene.document.Document();
+    floating.add(
+        new org.apache.lucene.document.LongField(
+            "$type:double/quantity",
+            LuceneDoubleConversionUtils.toLong((double) base),
+            org.apache.lucene.document.Field.Store.NO));
+    writer.addDocument(floating);
+    try (var reader = DirectoryReader.open(writer)) {
+      var searcher = new org.apache.lucene.search.IndexSearcher(reader);
+      var factory = createFactory();
+      var strict =
+          OperatorBuilder.range()
+              .path(PATH_QUANTITY)
+              .numericBounds(
+                  Optional.of(new DoublePoint(base)),
+                  Optional.of(new DoublePoint(base + 2)),
+                  false,
+                  false)
+              .build();
+      var exact =
+          OperatorBuilder.range()
+              .path(PATH_QUANTITY)
+              .numericBounds(
+                  Optional.of(new LongPoint(base + 1)),
+                  Optional.of(new LongPoint(base + 1)),
+                  true,
+                  true)
+              .build();
+      for (var operator : List.of(strict, exact)) {
+        var query = factory.createQuery(operator, reader, QueryOptimizationFlags.DEFAULT_OPTIONS);
+        assertThat(searcher.count(query)).isEqualTo(1);
+        assertThat(searcher.search(query, 2).scoreDocs[0].doc).isEqualTo(0);
+      }
+    }
+  }
+
+  @Test
   public void testMinLong() throws Exception {
     List.of(
             NumericTestCase.fromBounds(
@@ -385,7 +437,7 @@ public class NumericRangeQueryFactoriesTest {
             new BooleanQuery.Builder()
                 .add(createLongLuceneRangeQueries("quantity", Long.MIN_VALUE, 1L), Occur.SHOULD)
                 .add(
-                    createDoubleLuceneRangeQueries("quantity", -1.0 * Double.MAX_VALUE, 1.0),
+                    createDoubleLuceneRangeQueries("quantity", Double.NEGATIVE_INFINITY, 1.0),
                     Occur.SHOULD)
                 .build());
 
@@ -410,7 +462,7 @@ public class NumericRangeQueryFactoriesTest {
                 .add(createLongLuceneRangeQueries("quantity", Long.MIN_VALUE, 0L), Occur.SHOULD)
                 .add(
                     createDoubleLuceneRangeQueries(
-                        "quantity", -1.0 * Double.MAX_VALUE, Math.nextDown(1.0)),
+                        "quantity", Double.NEGATIVE_INFINITY, Math.nextDown(1.0)),
                     Occur.SHOULD)
                 .build());
 
@@ -435,7 +487,7 @@ public class NumericRangeQueryFactoriesTest {
                 .add(createLongLuceneRangeQueries("quantity", 2346L, Long.MAX_VALUE), Occur.SHOULD)
                 .add(
                     createDoubleLuceneRangeQueries(
-                        "quantity", 2345.0 + Math.ulp(2345.0), Double.MAX_VALUE),
+                        "quantity", 2345.0 + Math.ulp(2345.0), Double.POSITIVE_INFINITY),
                     Occur.SHOULD)
                 .build());
 
@@ -522,7 +574,6 @@ public class NumericRangeQueryFactoriesTest {
 
   @Test
   public void testNaN() throws Exception {
-    // TODO(CLOUDP-213403): fix range queries for non-finite values.
     RangeOperator definition =
         OperatorBuilder.range()
             .path(PATH_QUANTITY)
@@ -536,11 +587,13 @@ public class NumericRangeQueryFactoriesTest {
     Query expected =
         new ConstantScoreQuery(
             new BooleanQuery.Builder()
-                .add(createLongLuceneRangeQueries("quantity", 0L, 0L), BooleanClause.Occur.SHOULD)
                 .add(
                     new MatchNoDocsQuery(
-                        "[NaN, NaN] bounds are outside representable range of double"),
-                    BooleanClause.Occur.SHOULD)
+                        "[NaN, NaN] bounds are outside representable range of long"),
+                    Occur.SHOULD)
+                .add(
+                    createDoubleLuceneRangeQueries("quantity", Double.NaN, Double.NaN),
+                    Occur.SHOULD)
                 .build());
 
     LuceneSearchQueryFactoryDistributor factory = createFactory();
@@ -733,7 +786,6 @@ public class NumericRangeQueryFactoriesTest {
 
   @Test
   public void testInfinity() throws Exception {
-    // TODO(CLOUDP-213403): fix range queries for non-finite values.
     RangeOperator definition =
         OperatorBuilder.range()
             .path(PATH_QUANTITY)
@@ -752,8 +804,8 @@ public class NumericRangeQueryFactoriesTest {
                         "[Infinity, Infinity] bounds are outside representable range of long"),
                     Occur.SHOULD)
                 .add(
-                    new MatchNoDocsQuery(
-                        "[Infinity, Infinity] bounds are outside representable range of double"),
+                    createDoubleLuceneRangeQueries(
+                        "quantity", Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY),
                     Occur.SHOULD)
                 .build());
 
@@ -766,7 +818,6 @@ public class NumericRangeQueryFactoriesTest {
 
   @Test
   public void testNegativeInfinity() throws Exception {
-    // TODO(CLOUDP-213403): fix range queries for non-finite values.
     RangeOperator definition =
         OperatorBuilder.range()
             .path(PATH_QUANTITY)
@@ -785,8 +836,8 @@ public class NumericRangeQueryFactoriesTest {
                         "[-Infinity, -Infinity] bounds are outside representable range of long"),
                     BooleanClause.Occur.SHOULD)
                 .add(
-                    new MatchNoDocsQuery(
-                        "[-Infinity, -Infinity] bounds are outside representable range of double"),
+                    createDoubleLuceneRangeQueries(
+                        "quantity", Double.NEGATIVE_INFINITY, Double.NEGATIVE_INFINITY),
                     BooleanClause.Occur.SHOULD)
                 .build());
 

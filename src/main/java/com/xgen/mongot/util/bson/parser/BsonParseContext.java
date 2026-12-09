@@ -5,6 +5,7 @@ import com.xgen.mongot.util.FieldPath;
 import com.xgen.mongot.util.SingleLinkedList;
 import java.util.Collection;
 import java.util.Optional;
+import java.util.Set;
 import java.util.StringJoiner;
 import java.util.stream.Collectors;
 import org.bson.BsonType;
@@ -16,6 +17,7 @@ public class BsonParseContext {
 
   private final SingleLinkedList<String> hierarchy;
   private final Optional<DeploymentEnvironment> deploymentEnvironment;
+  private final Set<String> expressionFields;
 
   BsonParseContext(SingleLinkedList<String> ancestors) {
     this(ancestors, Optional.empty());
@@ -23,6 +25,14 @@ public class BsonParseContext {
 
   BsonParseContext(
       SingleLinkedList<String> ancestors, Optional<DeploymentEnvironment> deploymentEnvironment) {
+    this(ancestors, deploymentEnvironment, Set.of());
+  }
+
+  private BsonParseContext(
+      SingleLinkedList<String> ancestors,
+      Optional<DeploymentEnvironment> deploymentEnvironment,
+      Set<String> expressionFields) {
+    this.expressionFields = expressionFields;
     this.hierarchy = ancestors;
     this.deploymentEnvironment = deploymentEnvironment;
   }
@@ -31,8 +41,18 @@ public class BsonParseContext {
     return ROOT;
   }
 
+  /** Share the validated query-local field names with nested operator parsers. */
+  public BsonParseContext withExpressionFields(Set<String> names) {
+    return new BsonParseContext(this.hierarchy, this.deploymentEnvironment, Set.copyOf(names));
+  }
+
+  public Set<String> expressionFields() {
+    return this.expressionFields;
+  }
+
   public BsonParseContext child(String segment) {
-    return new BsonParseContext(this.hierarchy.prepend(segment), this.deploymentEnvironment);
+    return new BsonParseContext(
+        this.hierarchy.prepend(segment), this.deploymentEnvironment, this.expressionFields);
   }
 
   /** context for array element. */
@@ -40,11 +60,15 @@ public class BsonParseContext {
     // Add [index] to path without adding a delimiter before it.
     if (this.hierarchy.isEmpty()) {
       return new BsonParseContext(
-          this.hierarchy.prepend("[" + index + ']'), this.deploymentEnvironment);
+          this.hierarchy.prepend("[" + index + ']'),
+          this.deploymentEnvironment,
+          this.expressionFields);
     } else {
       String elementPath = this.hierarchy.head() + "[" + index + ']';
       return new BsonParseContext(
-          this.hierarchy.getTail().prepend(elementPath), this.deploymentEnvironment);
+          this.hierarchy.getTail().prepend(elementPath),
+          this.deploymentEnvironment,
+          this.expressionFields);
     }
   }
 

@@ -10,14 +10,18 @@ import com.xgen.mongot.index.lucene.query.util.DisableBulkScorerQuery;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.operators.CompoundClause;
 import com.xgen.mongot.index.query.operators.CompoundOperator;
+import com.xgen.mongot.index.query.operators.EmbeddedDocumentOperator;
+import com.xgen.mongot.index.query.operators.HasAncestorOperator;
 import com.xgen.mongot.index.query.operators.Operator;
 import com.xgen.mongot.index.query.scores.DismaxScore;
 import com.xgen.mongot.util.FieldPath;
+import com.xgen.mongot.util.QueryCancellation;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
-import java.util.function.Function;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.DisjunctionMaxQuery;
@@ -43,8 +47,12 @@ public class CompoundQueryFactory {
     this.dynamicFeatureFlagRegistry = dynamicFeatureFlagRegistry;
   }
 
-  public Query fromCompound(CompoundOperator operator, SingleQueryContext singleQueryContext)
+  public Query fromCompound(CompoundOperator operator, SingleQueryContext context)
       throws InvalidQueryException, IOException {
+    var singleQueryContext =
+        context.computed().isPresent() && operator.getOperators().limit(2).count() > 1
+            ? context.withoutPredicateRewrites()
+            : context;
     boolean onlyMustNot =
         operator.must().isEmpty() && operator.should().isEmpty() && operator.filter().isEmpty();
     if (onlyMustNot) {
@@ -59,8 +67,16 @@ public class CompoundQueryFactory {
     createLuceneQueries(operator.mustNot(), BooleanClause.Occur.MUST_NOT, singleQueryContext)
         .forEach(q -> builder.add(q, BooleanClause.Occur.MUST_NOT));
 
+    // Tightening this approximation must not skip a document on which another clause
+    // would have raised an evaluation error. Child predicates keep their own rewrite guard.
+    boolean isolatedShould =
+        context.allowsPredicateRewrite()
+            && operator.must().isEmpty()
+            && operator.filter().isEmpty()
+            && operator.mustNot().isEmpty();
     return selectBulkScorer(
-        handleShouldClause(operator, builder, singleQueryContext), singleQueryContext);
+        handleShouldClause(operator, builder, singleQueryContext, isolatedShould),
+        singleQueryContext);
   }
 
   private Query selectBulkScorer(BooleanQuery query, SingleQueryContext context) {
@@ -175,7 +191,8 @@ public class CompoundQueryFactory {
   private BooleanQuery handleShouldClause(
       CompoundOperator operator,
       BooleanQuery.Builder builder,
-      SingleQueryContext singleQueryContext)
+      SingleQueryContext singleQueryContext,
+      boolean isolatedShould)
       throws InvalidQueryException, IOException {
     CompoundClause should = operator.should();
     if (should.isPresent()) {
@@ -202,7 +219,10 @@ public class CompoundQueryFactory {
       float tieBreaker = operator.score() instanceof DismaxScore(float tie) ? tie : 1f;
       builder.add(
           new ComputedDisjunction(
-              shouldQueries, dismax ? 1 : operator.minimumShouldMatch(), tieBreaker),
+              shouldQueries,
+              dismax ? 1 : operator.minimumShouldMatch(),
+              tieBreaker,
+              isolatedShould),
           BooleanClause.Occur.SHOULD);
       if (!dismax) {
         builder.setMinimumNumberShouldMatch(Math.min(1, operator.minimumShouldMatch()));
@@ -232,24 +252,11 @@ public class CompoundQueryFactory {
       case WITH_OPERATOR -> {
         List<? extends Operator> operators = clause.operators();
 
-        // Special case when just one clause - no need to include an array index in the new child
-        // path (e.g. new child will be "compound.occur" instead of "compound.occur[0]"). If there
-        // are multiple clause for this occur, include the array index at which a clause occurs in
-        // the operator path.
-        Function<Integer, String> operatorPathFactory =
-            operators.size() == 1
-                ? ignored -> pathComponentFor(occur)
-                : arrayIdx -> String.format("%s[%s]", pathComponentFor(occur), arrayIdx);
-
         List<Query> queries = new ArrayList<>(operators.size());
         for (int i = 0; i != operators.size(); i++) {
-          Optional<FieldPath> childOperatorPath =
+          var childOperatorPath =
               Optional.of(
-                  singleQueryContext
-                      .getOperatorPath()
-                      .map(path -> path.newChild("compound"))
-                      .orElse(FieldPath.parse("compound"))
-                      .newChild(operatorPathFactory.apply(i)));
+                  childPath(singleQueryContext.getOperatorPath(), occur, operators.size(), i));
           queries.add(
               i,
               this.explainQueryCreator.create(
@@ -260,7 +267,55 @@ public class CompoundQueryFactory {
     };
   }
 
-  private String pathComponentFor(BooleanClause.Occur occur) {
+  // Regrouping creates internal Boolean nodes. Only authored occurrences have a user query path.
+  static Map<Operator, Optional<FieldPath>> sourcePaths(
+      Operator source, Map<Operator, Operator> rewrittenSources) {
+    var paths = new IdentityHashMap<Operator, Optional<FieldPath>>();
+    collectPaths(source, Optional.empty(), paths);
+    rewrittenSources.forEach(
+        (replacement, original) ->
+            paths.put(replacement, paths.getOrDefault(original, Optional.empty())));
+    return paths;
+  }
+
+  private static void collectPaths(
+      Operator node, Optional<FieldPath> path, Map<Operator, Optional<FieldPath>> paths) {
+    QueryCancellation.check();
+    paths.merge(node, path, (first, another) -> first.equals(another) ? first : Optional.empty());
+    if (node instanceof EmbeddedDocumentOperator embedded) {
+      collectPaths(embedded.operator(), path, paths);
+    } else if (node instanceof HasAncestorOperator ancestor) {
+      collectPaths(ancestor.operator(), path, paths);
+    } else if (node instanceof CompoundOperator c) {
+      collectPaths(c.filter(), BooleanClause.Occur.FILTER, path, paths);
+      collectPaths(c.must(), BooleanClause.Occur.MUST, path, paths);
+      collectPaths(c.mustNot(), BooleanClause.Occur.MUST_NOT, path, paths);
+      collectPaths(c.should(), BooleanClause.Occur.SHOULD, path, paths);
+    }
+  }
+
+  private static void collectPaths(
+      CompoundClause clause,
+      BooleanClause.Occur occur,
+      Optional<FieldPath> parent,
+      Map<Operator, Optional<FieldPath>> paths) {
+    var children = clause.operators();
+    for (int i = 0; i < children.size(); i++) {
+      collectPaths(
+          children.get(i), Optional.of(childPath(parent, occur, children.size(), i)), paths);
+    }
+  }
+
+  private static FieldPath childPath(
+      Optional<FieldPath> parent, BooleanClause.Occur occur, int size, int index) {
+    var name = pathComponentFor(occur);
+    return parent
+        .map(path -> path.newChild("compound"))
+        .orElse(FieldPath.parse("compound"))
+        .newChild(size == 1 ? name : name + "[" + index + "]");
+  }
+
+  private static String pathComponentFor(BooleanClause.Occur occur) {
     return switch (occur) {
       case MUST -> "must";
       case FILTER -> "filter";

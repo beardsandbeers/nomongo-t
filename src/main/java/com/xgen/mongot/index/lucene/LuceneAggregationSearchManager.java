@@ -24,8 +24,11 @@ import org.apache.lucene.search.Collector;
 import org.apache.lucene.search.CollectorManager;
 import org.apache.lucene.search.MultiCollectorManager;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.TopDocs;
+import org.apache.lucene.search.TotalHitCountCollectorManager;
+import org.apache.lucene.search.TotalHits;
 
 /**
  * The LuceneAggregationSearchManager is used to manage the execution of a single lucene search. It
@@ -50,6 +53,7 @@ public class LuceneAggregationSearchManager
   private final Optional<Sort> invertedLuceneSort;
 
   private final int indexPartitionId;
+  private final boolean omitHits;
 
   // True only when this reduce is the outermost count merge, so it may prune to top-N before
   // materializing. Intermediate (partition or shard) results must keep full cardinality.
@@ -80,6 +84,7 @@ public class LuceneAggregationSearchManager
       AggregationPlan aggregationPlan,
       int indexPartitionId,
       boolean applyLimitOnReduce,
+      boolean omitHits,
       SearchAggregationMetricsReporter metricsReporter) {
     super(luceneQuery, luceneSort, searchAfter);
     this.metricSort = metricSort;
@@ -87,6 +92,7 @@ public class LuceneAggregationSearchManager
     this.rootSpec = aggregationPlan.rootSpec();
     this.fieldResolver = aggregationPlan.fieldResolver();
     this.indexPartitionId = indexPartitionId;
+    this.omitHits = omitHits;
     this.applyLimitOnReduce = applyLimitOnReduce;
     this.metricsReporter = ExplainAwareSearchAggregationMetricsReporter.wrap(metricsReporter);
   }
@@ -114,7 +120,12 @@ public class LuceneAggregationSearchManager
     int readerLimit = Math.max(1, searcher.getIndexReader().maxDoc());
     int searchLimit = Math.min(readerLimit, batchSize);
 
-    var searchCollectorManager = createCollectorManager(searchLimit, Integer.MAX_VALUE);
+    // Bucket winners use metricSort in the aggregation context. Computing a second, discarded
+    // hit page could evaluate an optional score that the metadata never requested.
+    CollectorManager<?, ?> searchCollectorManager =
+        this.omitHits
+            ? new TotalHitCountCollectorManager(searcher.getSlices())
+            : createCollectorManager(searchLimit, Integer.MAX_VALUE);
 
     // Phase-level only: the reporter wraps the whole collector fan-out (per-slice collection plus
     // the slice reduce that materializes each slice's buckets), so it costs one pair of clock
@@ -135,8 +146,14 @@ public class LuceneAggregationSearchManager
     this.metricsReporter.recordObservedHeapBytes(heapAccountant.currentBytes());
 
     AggregationResult aggResult = Check.instanceOf(results[0], AggregationResult.class);
-    TopDocs topDocs = Check.instanceOf(results[1], TopDocs.class);
-    maybePopulateScores(searcher, topDocs.scoreDocs);
+    TopDocs topDocs;
+    if (this.omitHits) {
+      int count = Check.instanceOf(results[1], Integer.class);
+      topDocs = new TopDocs(new TotalHits(count, TotalHits.Relation.EQUAL_TO), new ScoreDoc[0]);
+    } else {
+      topDocs = Check.instanceOf(results[1], TopDocs.class);
+      maybePopulateScores(searcher, topDocs.scoreDocs);
+    }
 
     return new AggregationQueryInfo(topDocs, topDocs.scoreDocs.length < batchSize, aggResult);
   }

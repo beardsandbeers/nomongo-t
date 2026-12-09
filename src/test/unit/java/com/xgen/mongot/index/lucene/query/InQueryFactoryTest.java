@@ -129,15 +129,18 @@ public class InQueryFactoryTest {
   public void testDouble() throws Exception {
 
     List<Long> doubles =
-        Stream.of(1.123, 2.345, 3.531)
+        Stream.of(1.123, -0.5, 2.0, Double.NaN, Double.POSITIVE_INFINITY)
             .map(LuceneDoubleConversionUtils::toLong)
             .collect(Collectors.toList());
-    List<Long> longs =
-        Stream.of(1.123, 2.345, 3.531).map(Double::longValue).collect(Collectors.toList());
+    List<Long> longs = List.of(2L);
     long[] longArr = longs.stream().mapToLong(Long::longValue).toArray();
     long[] doubleArr = doubles.stream().mapToLong(Long::longValue).toArray();
 
-    var operator = OperatorBuilder.in().path("a").doubles(List.of(1.123, 2.345, 3.531)).build();
+    var operator =
+        OperatorBuilder.in()
+            .path("a")
+            .doubles(List.of(1.123, -0.5, 2.0, Double.NaN, Double.POSITIVE_INFINITY))
+            .build();
     var expected =
         new ConstantScoreQuery(
             new BooleanQuery.Builder()
@@ -162,15 +165,18 @@ public class InQueryFactoryTest {
             .enable(Feature.INDEX_OR_DOC_VALUES_QUERY_FOR_IN_OPERATOR)
             .build();
     List<Long> doubles =
-        Stream.of(1.123, 2.345, 3.531)
+        Stream.of(1.123, -0.5, 2.0, Double.NaN, Double.POSITIVE_INFINITY)
             .map(LuceneDoubleConversionUtils::toLong)
             .collect(Collectors.toList());
-    List<Long> longs =
-        Stream.of(1.123, 2.345, 3.531).map(Double::longValue).collect(Collectors.toList());
+    List<Long> longs = List.of(2L);
     long[] longArr = longs.stream().mapToLong(Long::longValue).toArray();
     long[] doubleArr = doubles.stream().mapToLong(Long::longValue).toArray();
 
-    var operator = OperatorBuilder.in().path("a").doubles(List.of(1.123, 2.345, 3.531)).build();
+    var operator =
+        OperatorBuilder.in()
+            .path("a")
+            .doubles(List.of(1.123, -0.5, 2.0, Double.NaN, Double.POSITIVE_INFINITY))
+            .build();
     var expected =
         new ConstantScoreQuery(
             new BooleanQuery.Builder()

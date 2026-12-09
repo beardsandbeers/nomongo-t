@@ -2,12 +2,15 @@ package com.xgen.mongot.index.query.collectors;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.xgen.mongot.index.query.operators.AllDocumentsOperator;
+import com.xgen.mongot.index.query.operators.CompoundOperator;
+import com.xgen.mongot.index.query.operators.EmbeddedDocumentOperator;
 import com.xgen.mongot.index.query.operators.Operator;
 import com.xgen.mongot.index.query.sort.SortSpec;
 import com.xgen.mongot.util.bson.parser.BsonDocumentBuilder;
 import com.xgen.mongot.util.bson.parser.BsonParseException;
 import com.xgen.mongot.util.bson.parser.DocumentParser;
 import com.xgen.mongot.util.bson.parser.Field;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import org.bson.BsonDocument;
@@ -82,6 +85,22 @@ public record AggregationCollector(
    */
   public boolean usesFirstOrLast() {
     return this.facets.values().stream().anyMatch(AggregationFacetDefinition::usesFirstOrLast);
+  }
+
+  public boolean hasFacetExclusions() {
+    return hasFacetExclusions(this.operator);
+  }
+
+  private boolean hasFacetExclusions(Operator node) {
+    if (FacetCollector.excludedFacets(node).orElse(List.of()).stream()
+        .anyMatch(this.facets::containsKey)) {
+      return true;
+    }
+    if (node instanceof CompoundOperator compound) {
+      return compound.getOperators().anyMatch(this::hasFacetExclusions);
+    }
+    return node instanceof EmbeddedDocumentOperator embedded
+        && hasFacetExclusions(embedded.operator());
   }
 
   /** Whether any facet branch groups on number/date boundaries (at any nesting depth). */

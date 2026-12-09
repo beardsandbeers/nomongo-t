@@ -9,6 +9,7 @@ import com.xgen.mongot.index.query.CollectorQuery;
 import com.xgen.mongot.index.query.OperatorQuery;
 import com.xgen.mongot.index.query.SearchQuery;
 import com.xgen.mongot.index.query.aggregation.AggregationRegistry;
+import com.xgen.mongot.index.query.aggregation.ShardMergeKey;
 import com.xgen.mongot.index.query.aggregation.ShardMergePipelineBuilder;
 import com.xgen.mongot.index.query.aggregation.TopAggregationSpec;
 import com.xgen.mongot.index.query.collectors.AggregationCollector;
@@ -21,18 +22,16 @@ import com.xgen.mongot.index.query.sort.MongotSortField;
 import com.xgen.mongot.index.query.sort.Sort;
 import com.xgen.mongot.index.query.sort.SortBetaV1;
 import com.xgen.mongot.index.query.sort.SortSpec;
+import com.xgen.mongot.index.query.sort.UserFieldSortOptions;
 import com.xgen.mongot.server.command.search.definition.PlanShardedSearchCommandResponseDefinition;
+import com.xgen.mongot.server.command.search.definition.PlanShardedSearchCommandResponseDefinition.ShardedSearchPlan;
 import com.xgen.mongot.server.command.search.definition.request.PlanShardedSearchCommandDefinition;
-import java.util.Collection;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.stream.Collectors;
-import java.util.stream.Stream;
 import org.bson.BsonArray;
+import org.bson.BsonBoolean;
 import org.bson.BsonDocument;
-import org.bson.BsonElement;
 import org.bson.BsonInt32;
 import org.bson.BsonString;
 
@@ -72,7 +71,19 @@ public class ShardedSearchPlanner {
     BsonDocument sortSpec = validateQueryAndConstructSortSpec(searchFeatures, queryDefinition);
     List<BsonDocument> metaPipeline =
         getShardedSearchMetaPipeline(queryDefinition, featureFlags, enforceRequestedBucketLimit);
-    return new PlanShardedSearchCommandResponseDefinition.ShardedSearchPlan(metaPipeline, sortSpec);
+    // Only explicit field sorts need binary terms. In particular, searchBefore without a sort
+    // synthesizes a score-only sort and sortBetaV1 keeps its historical merge protocol.
+    boolean binarySortKeys =
+        featureFlags.isEnabled(Feature.BINARY_SHARD_SORT_KEYS)
+            && queryDefinition.rawSortSpec().orElse(null) instanceof Sort sort
+            && sort.getSortFields().stream()
+                .anyMatch(field -> field.options() instanceof UserFieldSortOptions);
+    return new ShardedSearchPlan(
+        metaPipeline,
+        sortSpec,
+        binarySortKeys
+            ? ShardedSearchPlan.BINARY_SORT_PROTOCOL_VERSION
+            : ShardedSearchPlan.LEGACY_PROTOCOL_VERSION);
   }
 
   /**
@@ -206,94 +217,70 @@ public class ShardedSearchPlanner {
 
   private static List<BsonDocument> buildMetaPipeline(
       String countType, Optional<Map<String, FacetDefinition>> facetDefinitions) {
+    var countBranch =
+        new BsonArray(
+            List.of(
+                new BsonDocument(
+                    "$match",
+                    new BsonDocument(
+                        "_id.type", new BsonDocument("$eq", new BsonString("count"))))));
+    var branches = new BsonDocument("count", countBranch);
+    var output =
+        new BsonDocument(
+            "count",
+            new BsonDocument(
+                countType, new BsonDocument("$first", new BsonString("$count.value"))));
+    var fields = new BsonArray();
+    // Only private names become pipeline field paths. Preserve public names as literal BSON keys.
+    for (var entry : facetDefinitions.orElse(Map.of()).entrySet()) {
+      String slot = "f" + fields.size();
+      String name = entry.getKey();
+      branches.put(slot, getFacetBuckets(entry.getValue(), name));
+      var buckets =
+          new BsonDocument(
+              "$map",
+              new BsonDocument("input", new BsonString("$" + slot))
+                  .append("as", new BsonString("bucket"))
+                  .append(
+                      "in",
+                      new BsonDocument(
+                              "_id", ShardMergeKey.decode(new BsonString("$$bucket._id.bucket")))
+                          .append("count", new BsonString("$$bucket.value"))));
+      fields.add(
+          new BsonDocument("k", new BsonDocument("$literal", new BsonString(name)))
+              .append("v", new BsonDocument("buckets", buckets)));
+    }
+    if (!fields.isEmpty()) {
+      output.put("facet", new BsonDocument("$arrayToObject", new BsonArray(List.of(fields))));
+    }
     return List.of(
-        getGroupStage(),
-        getFacetStage(facetDefinitions),
-        getReplaceWithStage(countType, facetDefinitions));
+        getGroupStage(!fields.isEmpty()),
+        new BsonDocument("$facet", branches),
+        new BsonDocument("$replaceWith", output));
   }
 
   /** The $group stage aggregates counts for each (type, path, bucket) combination. */
-  private static BsonDocument getGroupStage() {
+  private static BsonDocument getGroupStage(boolean hasFacets) {
     BsonDocument idDoc =
         new BsonDocument()
             .append("type", new BsonString("$type"))
             .append("tag", new BsonString("$tag"))
             .append("bucket", new BsonString("$bucket"));
+    if (hasFacets) {
+      // The public tag is a BSON field name, so it can already be used as a binary key without
+      // escaping. mongod applies the request collation to values but never to field names.
+      var tag =
+          new BsonDocument(
+              "$ifNull", new BsonArray(List.of(new BsonString("$tag"), new BsonString(""))));
+      var pair = new BsonDocument("k", tag).append("v", BsonBoolean.TRUE);
+      idDoc.put(
+          "tag",
+          new BsonDocument("$arrayToObject", new BsonArray(List.of(new BsonArray(List.of(pair))))));
+      idDoc.put("bucket", ShardMergeKey.encode(new BsonString("$bucket")));
+    }
     BsonDocument valueDoc = new BsonDocument("$sum", new BsonString("$count"));
     return new BsonDocument(
         "$group", new BsonDocument().append("_id", idDoc).append("value", valueDoc));
-  }
-
-  /** The $facet stage matches the grouped buckets and computes the merged counts and facets. */
-  private static BsonDocument getFacetStage(
-      Optional<Map<String, FacetDefinition>> facetDefinitions) {
-    BsonDocument matchDoc =
-        new BsonDocument(
-            "$match",
-            new BsonDocument("_id.type", new BsonDocument("$eq", new BsonString("count"))));
-    BsonElement countDoc = new BsonElement("count", new BsonArray(List.of(matchDoc)));
-    List<BsonElement> facets =
-        facetDefinitions.map(ShardedSearchPlanner::getFacets).orElseGet(Collections::emptyList);
-    // The count pipeline goes before the facet results pipeline(s).
-    List<BsonElement> facetDoc =
-        Stream.of(List.of(countDoc), facets)
-            .flatMap(Collection::stream)
-            .collect(Collectors.toList());
-
-    return new BsonDocument("$facet", new BsonDocument(facetDoc));
-  }
-
-  /** The $replaceWith stage formats the output document. */
-  private static BsonDocument getReplaceWithStage(
-      String countType, Optional<Map<String, FacetDefinition>> facetDefinitions) {
-    BsonDocument countDoc =
-        new BsonDocument(countType, new BsonDocument("$first", new BsonString("$count.value")));
-    List<BsonElement> buckets =
-        facetDefinitions.map(ShardedSearchPlanner::getBuckets).orElseGet(Collections::emptyList);
-    BsonDocument replaceWithDoc =
-        buckets.isEmpty()
-            ? new BsonDocument().append("count", countDoc)
-            : new BsonDocument()
-                .append("count", countDoc)
-                .append("facet", new BsonDocument(buckets));
-
-    return new BsonDocument("$replaceWith", replaceWithDoc);
-  }
-
-  private static List<BsonElement> getBuckets(Map<String, FacetDefinition> facetDefinitions) {
-
-    // Map the grouped buckets from the $group stage into buckets that only contain the _id and
-    // count.
-    return facetDefinitions.keySet().stream()
-        .map(
-            name ->
-                new BsonElement(
-                    name,
-                    new BsonDocument(
-                        "buckets",
-                        new BsonDocument(
-                            "$map",
-                            new BsonDocument()
-                                .append("input", new BsonString("$" + name))
-                                .append("as", new BsonString("bucket"))
-                                .append(
-                                    "in",
-                                    new BsonDocument()
-                                        .append("_id", new BsonString("$$bucket._id.bucket"))
-                                        .append("count", new BsonString("$$bucket.value")))))))
-        .collect(Collectors.toList());
-  }
-
-  /** Get facet results pipeline(s) for the $facet stage. */
-  private static List<BsonElement> getFacets(Map<String, FacetDefinition> facetDefinitions) {
-    return facetDefinitions.entrySet().stream()
-        .map(
-            definition -> {
-              var name = definition.getKey();
-              var facet = getFacetBuckets(definition.getValue(), definition.getKey());
-              return new BsonElement(name, facet);
-            })
-        .collect(Collectors.toList());
   }
 
   private static BsonArray getFacetBuckets(FacetDefinition facet, String facetName) {
@@ -307,15 +294,19 @@ public class ShardedSearchPlanner {
     };
   }
 
+  private static BsonDocument matchFacet(String facetName) {
+    return new BsonDocument(
+        "$match",
+        new BsonDocument("_id.type", new BsonDocument("$eq", new BsonString(FACET_TYPE)))
+            .append(
+                "_id.tag", new BsonDocument("$eq", new BsonDocument(facetName, BsonBoolean.TRUE))));
+  }
+
   private static BsonArray buildStringFacetBucket(
       FacetDefinition.StringFacetDefinition facet, String facetName) {
     return new BsonArray(
         List.of(
-            new BsonDocument(
-                "$match",
-                new BsonDocument()
-                    .append("_id.type", new BsonDocument("$eq", new BsonString(FACET_TYPE)))
-                    .append("_id.tag", new BsonDocument("$eq", new BsonString(facetName)))),
+            matchFacet(facetName),
             new BsonDocument(
                 "$sort",
                 new BsonDocument("value", new BsonInt32(-1)).append("_id", new BsonInt32(1))),
@@ -325,34 +316,29 @@ public class ShardedSearchPlanner {
   private static BsonArray buildNumericFacetBucket(String facetName) {
     return new BsonArray(
         List.of(
-            new BsonDocument(
-                "$match",
-                new BsonDocument()
-                    .append("_id.type", new BsonDocument("$eq", new BsonString(FACET_TYPE)))
-                    .append("_id.tag", new BsonDocument("$eq", new BsonString(facetName)))),
+            matchFacet(facetName),
             new BsonDocument("$sort", new BsonDocument("_id.bucket", new BsonInt32(1)))));
   }
 
   private static BsonArray buildDateFacetBucket(String facetName) {
     return new BsonArray(
         List.of(
-            new BsonDocument(
-                "$match",
-                new BsonDocument()
-                    .append("_id.type", new BsonDocument("$eq", new BsonString(FACET_TYPE)))
-                    .append("_id.tag", new BsonDocument("$eq", new BsonString(facetName)))),
-            // Convert to number in order to get the same sorting order as number facets, such that
-            // the default bucket is always last.
+            matchFacet(facetName),
+            // The default label is always a string, even when it looks like an epoch timestamp.
             new BsonDocument(
                 "$addFields",
                 new BsonDocument(
-                    "sortField",
+                    "isDefault",
                     new BsonDocument(
-                        "$convert",
-                        new BsonDocument()
-                            .append("input", new BsonString("$_id.bucket"))
-                            .append("to", new BsonString("long"))
-                            .append("onError", new BsonString("$_id.bucket"))))),
-            new BsonDocument("$sort", new BsonDocument("sortField", new BsonInt32(1)))));
+                        "$eq",
+                        new BsonArray(
+                            List.of(
+                                new BsonDocument(
+                                    "$type", ShardMergeKey.decode(new BsonString("$_id.bucket"))),
+                                new BsonString("string")))))),
+            new BsonDocument(
+                "$sort",
+                new BsonDocument("isDefault", new BsonInt32(1))
+                    .append("_id.bucket", new BsonInt32(1)))));
   }
 }

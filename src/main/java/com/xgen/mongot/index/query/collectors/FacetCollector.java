@@ -1,5 +1,6 @@
 package com.xgen.mongot.index.query.collectors;
 
+import com.google.common.collect.Maps;
 import com.google.errorprone.annotations.Var;
 import com.xgen.mongot.index.query.collectors.DrillSidewaysInfoBuilder.DrillSidewaysInfo;
 import com.xgen.mongot.index.query.operators.AllDocumentsOperator;
@@ -28,14 +29,21 @@ import com.xgen.mongot.index.query.operators.TermLevelOperator;
 import com.xgen.mongot.index.query.operators.TermOperator;
 import com.xgen.mongot.index.query.operators.TextOperator;
 import com.xgen.mongot.index.query.operators.VectorSearchOperator;
+import com.xgen.mongot.index.query.scores.Score;
+import com.xgen.mongot.util.QueryCancellation;
 import com.xgen.mongot.util.bson.parser.BsonDocumentBuilder;
 import com.xgen.mongot.util.bson.parser.BsonParseException;
 import com.xgen.mongot.util.bson.parser.DocumentParser;
 import com.xgen.mongot.util.bson.parser.Field;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.function.Predicate;
 import org.bson.BsonValue;
 
 /**
@@ -131,6 +139,186 @@ public record FacetCollector(
         buildDrillSidewaysInfo(operator, facetDefinitions);
 
     return new FacetCollector(operator, facetDefinitions, drillSidewaysInfo);
+  }
+
+  /** Preserve required selection groups when removing each facet’s designated occurrences. */
+  public FacetCollector withGenericDrillSideways() {
+    return withGenericDrillSideways(false);
+  }
+
+  public FacetCollector withGenericDrillSideways(boolean explain) {
+    var info = this.drillSidewaysInfo.orElseThrow();
+    var selections = new FacetSelectionGroups(this.facetDefinitions, explain);
+    var hit = selections.group(this.operator);
+    Predicate<Operator> removeCompound =
+        info.optimizationStatus() == DrillSidewaysInfo.QueryOptimizationStatus.OPTIMIZABLE
+            ? ignored -> true
+            : selections::isSelectedCompound;
+    if (hit instanceof CompoundOperator c
+        && c.score().equals(Score.defaultScore())
+        && c.doesNotAffect().orElse(List.of()).isEmpty()
+        && c.filter().operators().size() + c.must().operators().size() >= 3) {
+      var compact = requiredClausePlan(c, removeCompound, selections.rewrittenSources());
+      if (compact.isPresent()) {
+        return compact.get();
+      }
+    }
+    var exclusions = new HashMap<String, List<Integer>>();
+    indexExclusions(hit, exclusions, new HashSet<>(), removeCompound, 0);
+    var projections = new HashMap<List<Integer>, Optional<Operator>>();
+    projections.put(List.of(), Optional.of(hit));
+    Map<String, Optional<Operator>> operators = new HashMap<>();
+    for (String facet : this.facetDefinitions.keySet()) {
+      QueryCancellation.check();
+      var occurrences = exclusions.getOrDefault(facet, List.of());
+      operators.put(
+          facet,
+          projections.computeIfAbsent(
+              occurrences,
+              ignored ->
+                  GenericDrillSidewaysFacetOperatorBuilder.project(hit, facet, removeCompound)));
+    }
+    return new FacetCollector(
+        hit,
+        this.facetDefinitions,
+        Optional.of(
+            new DrillSidewaysInfo(
+                operators,
+                DrillSidewaysInfo.QueryOptimizationStatus.GENERIC,
+                Optional.empty(),
+                Optional.empty(),
+                selections.rewrittenSources())));
+  }
+
+  // With at least two surviving required clauses every child is compiled in the same sibling
+  // context.
+  // Keep the exclusions by occurrence so duplicate equal predicates remain distinguishable.
+  private Optional<FacetCollector> requiredClausePlan(
+      CompoundOperator hit,
+      Predicate<Operator> removeCompound,
+      Map<Operator, Operator> rewrittenSources) {
+    for (var residual : List.of(hit.should(), hit.mustNot())) {
+      if (residual.operators().stream()
+          .anyMatch(op -> !exclusionEffects(op, removeCompound).isEmpty())) {
+        return Optional.empty();
+      }
+    }
+    var excluded = new HashMap<String, List<Integer>>();
+    var filters = new ArrayList<Operator>(hit.filter().operators());
+    filters.addAll(hit.must().operators());
+    for (int i = 0; i < filters.size(); i++) {
+      QueryCancellation.check();
+      var child = filters.get(i);
+      var changes = exclusionEffects(child, removeCompound);
+      if (changes.containsValue(false)) {
+        return Optional.empty();
+      }
+      for (String name : changes.keySet()) {
+        excluded.computeIfAbsent(name, ignored -> new ArrayList<>()).add(i);
+      }
+    }
+    if (excluded.size() < 2
+        || excluded.values().stream().anyMatch(v -> filters.size() - v.size() < 2)) {
+      return Optional.empty();
+    }
+    excluded.replaceAll((name, positions) -> List.copyOf(positions));
+    // Resolve only when the compiled conjunction cannot be projected directly. Several
+    // names can share one immutable fallback tree within this opening.
+    Map<String, Optional<Operator>> operators =
+        Maps.asMap(
+            this.facetDefinitions.keySet(),
+            name ->
+                excluded.containsKey(name)
+                    ? GenericDrillSidewaysFacetOperatorBuilder.project(hit, name, removeCompound)
+                    : Optional.of(hit));
+    return Optional.of(
+        new FacetCollector(
+            hit,
+            this.facetDefinitions,
+            Optional.of(
+                new DrillSidewaysInfo(
+                    operators,
+                    DrillSidewaysInfo.QueryOptimizationStatus.GENERIC,
+                    Optional.empty(),
+                    Optional.of(Map.copyOf(excluded)),
+                    rewrittenSources))));
+  }
+
+  // Projection drops an empty compound or embedded join. A facet that drops every arm of a
+  // selection group can therefore omit its single compiled clause from the shared conjunction.
+  private static Map<String, Boolean> exclusionEffects(
+      Operator node, Predicate<Operator> removeCompound) {
+    QueryCancellation.check();
+    var effects = new HashMap<String, Boolean>();
+    if (node instanceof EmbeddedDocumentOperator embedded) {
+      return exclusionEffects(embedded.operator(), removeCompound);
+    }
+    if (node instanceof CompoundOperator compound) {
+      var removedChildren = new HashMap<String, Integer>();
+      var children = compound.getOperators().iterator();
+      @Var int count = 0;
+      while (children.hasNext()) {
+        exclusionEffects(children.next(), removeCompound)
+            .forEach(
+                (facet, removed) -> removedChildren.merge(facet, removed ? 1 : 0, Integer::sum));
+        count++;
+      }
+      for (var entry : removedChildren.entrySet()) {
+        effects.put(entry.getKey(), entry.getValue() == count);
+      }
+    }
+    for (String name : effectiveExclusions(node, removeCompound)) {
+      effects.put(name, true);
+    }
+    return effects;
+  }
+
+  static Optional<List<String>> excludedFacets(Operator operator) {
+    return switch (operator) {
+      case CompoundOperator compound -> compound.doesNotAffect();
+      case EqualsOperator equals -> equals.doesNotAffect();
+      case InOperator in -> in.doesNotAffect();
+      case RangeOperator range -> range.doesNotAffect();
+      default -> Optional.empty();
+    };
+  }
+
+  private static List<String> effectiveExclusions(
+      Operator node, Predicate<Operator> removeCompound) {
+    return node instanceof CompoundOperator && !removeCompound.test(node)
+        ? List.of()
+        : excludedFacets(node).orElse(List.of());
+  }
+
+  // A removed ancestor already owns all descendant occurrences. Duplicate names and
+  // redundant nested annotations must share the same auxiliary search predicate.
+  private static int indexExclusions(
+      Operator operator,
+      Map<String, List<Integer>> exclusions,
+      Set<String> ancestors,
+      Predicate<Operator> removeCompound,
+      int ordinal) {
+    QueryCancellation.check();
+    var added = new ArrayList<String>();
+    for (String name : effectiveExclusions(operator, removeCompound)) {
+      if (ancestors.add(name)) {
+        added.add(name);
+        exclusions.computeIfAbsent(name, ignored -> new ArrayList<>()).add(ordinal);
+      }
+    }
+    @Var int next = ordinal + 1;
+    if (operator instanceof EmbeddedDocumentOperator embedded) {
+      next = indexExclusions(embedded.operator(), exclusions, ancestors, removeCompound, next);
+    } else if (operator instanceof CompoundOperator compound) {
+      for (var clause :
+          List.of(compound.filter(), compound.must(), compound.mustNot(), compound.should())) {
+        for (var child : clause.operators()) {
+          next = indexExclusions(child, exclusions, ancestors, removeCompound, next);
+        }
+      }
+    }
+    added.forEach(ancestors::remove);
+    return next;
   }
 
   /** Rebuild derived facet predicates after internal query planning. */

@@ -14,13 +14,13 @@ import org.bson.BsonString;
 /**
  * Resolves V2 boundary columns after aggregation validation, including alternate BSON spellings.
  */
-record FacetContextBoundaryResolver(LuceneFacetContext context)
+record FacetContextBoundaryResolver(LuceneFacetContext context, Optional<FieldPath> scope)
     implements AggregationSpecBuilder.BoundaryFieldResolver {
   @Override
   public FieldDefinition getFieldDefinition(FieldPath path) {
     return this.context
         .getFieldDefinitionResolver()
-        .getFieldDefinition(path, Optional.empty())
+        .getFieldDefinition(path, this.scope)
         .orElseThrow(
             () -> new IllegalStateException("Unresolvable field definition for path: " + path));
   }
@@ -28,7 +28,7 @@ record FacetContextBoundaryResolver(LuceneFacetContext context)
   @Override
   public TypeField getBoundaryFacetFieldType(BoundaryFacetDefinition<?> facet) {
     try {
-      return this.context.getBoundaryFacetFieldType(facet, Optional.empty());
+      return this.context.getBoundaryFacetFieldType(facet, this.scope);
     } catch (InvalidQueryException e) {
       throw new IllegalStateException("Failed to get field type for " + facet.path(), e);
     }
@@ -43,7 +43,7 @@ record FacetContextBoundaryResolver(LuceneFacetContext context)
             .getFieldDefinitionResolver()
             .getQueryFieldDefinition(
                 path,
-                Optional.empty(),
+                this.scope,
                 candidate ->
                     Optional.of(candidate)
                         .filter(
@@ -62,6 +62,6 @@ record FacetContextBoundaryResolver(LuceneFacetContext context)
         facet.defaultBucketName().map(BsonString::new),
         Optional.of(type),
         Optional.of(field),
-        this.context.numericBucketOrdinals(facet, Optional.empty(), type));
+        this.context.aggregationBoundaryOrdinals(facet, this.scope, type));
   }
 }

@@ -6,6 +6,7 @@ import com.xgen.mongot.index.lucene.query.util.SafeQueryBuilder;
 import com.xgen.mongot.index.lucene.query.util.SynonymQueryUtil;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.operators.PhraseOperator;
+import com.xgen.mongot.index.synonym.SynonymRegistry;
 import com.xgen.mongot.util.Check;
 import com.xgen.mongot.util.FieldPath;
 import com.xgen.mongot.util.functionalinterfaces.CheckedFunction;
@@ -38,7 +39,8 @@ class PhraseQueryFactory {
                   pq,
                   singleQueryContext.getEmbeddedRoot(),
                   operator.slop(),
-                  operator.synonyms().get());
+                  operator.synonyms().get(),
+                  singleQueryContext.synonyms);
     } else {
       buildSingle =
           pq -> singlePhraseQuery(pq, singleQueryContext.getEmbeddedRoot(), operator.slop());
@@ -80,11 +82,15 @@ class PhraseQueryFactory {
   }
 
   private Optional<Query> singleSynonymPhraseQuery(
-      StringPathQuery pq, Optional<FieldPath> embeddedRoot, int slop, String synonymMappingName)
+      StringPathQuery pq,
+      Optional<FieldPath> embeddedRoot,
+      int slop,
+      String synonymMappingName,
+      Optional<SynonymRegistry.Lookup> lookup)
       throws InvalidQueryException {
     SafeQueryBuilder synonymQueryBuilder =
         this.queryFactoryContext.synonymQueryBuilder(
-            pq.getPath(), embeddedRoot, synonymMappingName);
+            pq.getPath(), embeddedRoot, synonymMappingName, lookup);
 
     Optional<Query> synonymQuery =
         synonymQueryBuilder.createPhraseQuery(pq.fieldName(embeddedRoot), pq.getQuery(), slop);

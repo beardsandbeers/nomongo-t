@@ -82,9 +82,7 @@ public final class TermsAggregationResult extends MultiBucketAggregationResult {
     return switch (order) {
       // Ascending term order matches a single un-partitioned reader (Lucene SSDV ordinal order).
       case KEY_ASC -> Comparator.comparing(TermsBucket::getBytesRefKey);
-      // Count ties break by BytesRef.compareTo (unsigned UTF-8), matching Lucene ordinal order --
-      // intentionally NOT the legacy StringFacetCountComparator's UTF-16 String.compareTo, which
-      // disagrees for supplementary-plane code points.
+      // Count ties break by unsigned UTF-8, matching Lucene ordinal order.
       case COUNT_DESC ->
           Comparator.comparingLong(TermsBucket::getDocCount)
               .reversed()

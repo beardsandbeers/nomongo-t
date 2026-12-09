@@ -1,10 +1,13 @@
 package com.xgen.mongot.index.lucene;
 
+import com.xgen.mongot.index.lucene.GenericDrillSidewaysFactory.FacetQuery;
+import com.xgen.mongot.index.lucene.explain.ProfilingIndexSearcher;
 import com.xgen.mongot.index.lucene.searcher.LuceneIndexSearcher;
 import com.xgen.mongot.index.query.ComputedFields;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.sort.SequenceToken;
 import com.xgen.mongot.util.CheckedExceptionUtils;
+import com.xgen.mongot.util.QueryCancellation;
 import com.xgen.mongot.util.concurrent.NamedExecutorService;
 import com.xgen.mongot.util.concurrent.WorkSharingExecutor;
 import java.io.IOException;
@@ -18,16 +21,15 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.function.Function;
 import org.apache.lucene.facet.DrillSideways.DrillSidewaysResult;
-import org.apache.lucene.search.CollectorManager;
+import org.apache.lucene.facet.FacetsCollectorManager;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.TopDocs;
-import org.apache.lucene.search.TopDocsCollector;
 
 /**
  * The LuceneFacetGenericDrillSidewaysSearchManager is used to manage the execution of a single
- * lucene search of a generic drill sideways faceted search. It performs a call to the Lucene Drill
- * Sideways API per facet. It is used by the {@link LuceneSearchIndexReader} to run an initial
+ * lucene search of a generic drill sideways faceted search. It collects the projected query for
+ * each facet independently. It is used by the {@link LuceneSearchIndexReader} to run an initial
  * search and generate info necessary to initialize a batch producer with the search results, and
  * either to build full {@link com.xgen.mongot.index.MetaResults} or initialize a {@link
  * LuceneFacetCollectorMetaBatchProducer} to produce intermediate meta buckets.
@@ -48,7 +50,7 @@ class LuceneFacetGenericDrillSidewaysSearchManager
     }
   }
 
-  private final Map<String, LuceneDrillSideways> facetToDrillSidewaysFacetQueries;
+  private final Map<String, FacetQuery> facetToDrillSidewaysFacetQueries;
 
   /**
    * Executor for running generic drill sideways concurrently. The presence of this optional
@@ -58,7 +60,7 @@ class LuceneFacetGenericDrillSidewaysSearchManager
 
   public LuceneFacetGenericDrillSidewaysSearchManager(
       Query luceneQuery,
-      Map<String, LuceneDrillSideways> facetToDrillSidewaysFacetQueries,
+      Map<String, FacetQuery> facetToDrillSidewaysFacetQueries,
       Optional<Sort> luceneSort,
       Optional<SequenceToken> searchAfter,
       Optional<NamedExecutorService> drillSidewaysConcurrentFacetExecutor) {
@@ -72,6 +74,7 @@ class LuceneFacetGenericDrillSidewaysSearchManager
       LuceneIndexSearcherReference searcherReference, int batchSize)
       throws IOException, InvalidQueryException {
 
+    QueryCancellation.check();
     LuceneIndexSearcher searcher = searcherReference.getIndexSearcher();
 
     var readerLimit = Math.max(1, searcher.getIndexReader().maxDoc());
@@ -81,10 +84,12 @@ class LuceneFacetGenericDrillSidewaysSearchManager
     var topDocs = searcher.search(this.getLuceneQuery(), searchCollectorManager);
 
     Map<String, DrillSidewaysResult> facetDrillSidewaysResults;
-    if (this.drillSidewaysConcurrentFacetExecutor.isPresent()) {
-      facetDrillSidewaysResults = executeDrillSidewaysConcurrently(searchCollectorManager);
+    // A profiling searcher owns one current top-level execution context.
+    if (this.drillSidewaysConcurrentFacetExecutor.isPresent()
+        && !(searcher instanceof ProfilingIndexSearcher)) {
+      facetDrillSidewaysResults = executeDrillSidewaysConcurrently(searcher);
     } else {
-      facetDrillSidewaysResults = executeDrillSidewaysSequentially(searchCollectorManager);
+      facetDrillSidewaysResults = executeDrillSidewaysSequentially(searcher);
     }
 
     maybePopulateScores(searcher, topDocs.scoreDocs);
@@ -93,19 +98,17 @@ class LuceneFacetGenericDrillSidewaysSearchManager
   }
 
   private Map<String, DrillSidewaysResult> executeDrillSidewaysSequentially(
-      CollectorManager<? extends TopDocsCollector<?>, ? extends TopDocs> searchCollectorManager)
-      throws IOException, InvalidQueryException {
+      LuceneIndexSearcher searcher) throws IOException, InvalidQueryException {
     Map<String, DrillSidewaysResult> facetDrillSidewaysResults = new HashMap<>();
-    for (Map.Entry<String, LuceneDrillSideways> entry :
-        this.facetToDrillSidewaysFacetQueries.entrySet()) {
-      executeDrillSidewaysAndAddResult(searchCollectorManager, entry, facetDrillSidewaysResults);
+    for (Map.Entry<String, FacetQuery> entry : this.facetToDrillSidewaysFacetQueries.entrySet()) {
+      QueryCancellation.check();
+      executeDrillSidewaysAndAddResult(searcher, entry, facetDrillSidewaysResults);
     }
     return facetDrillSidewaysResults;
   }
 
   private Map<String, DrillSidewaysResult> executeDrillSidewaysConcurrently(
-      CollectorManager<? extends TopDocsCollector<?>, ? extends TopDocs> searchCollectorManager)
-      throws IOException, InvalidQueryException {
+      LuceneIndexSearcher searcher) throws IOException, InvalidQueryException {
 
     Map<String, DrillSidewaysResult> facetDrillSidewaysResults = new ConcurrentHashMap<>();
 
@@ -114,12 +117,12 @@ class LuceneFacetGenericDrillSidewaysSearchManager
       List<Future<Void>> drillSidewaysFacetExecutionResults =
           this.facetToDrillSidewaysFacetQueries.entrySet().stream()
               .map(
-                  (Function<Map.Entry<String, LuceneDrillSideways>, Future<Void>>)
+                  (Function<Map.Entry<String, FacetQuery>, Future<Void>>)
                       entry ->
                           executor.submit(
                               () -> {
                                 executeDrillSidewaysAndAddResult(
-                                    searchCollectorManager, entry, facetDrillSidewaysResults);
+                                    searcher, entry, facetDrillSidewaysResults);
                                 return null;
                               }))
               .toList();
@@ -143,15 +146,15 @@ class LuceneFacetGenericDrillSidewaysSearchManager
   }
 
   private static void executeDrillSidewaysAndAddResult(
-      CollectorManager<? extends TopDocsCollector<?>, ? extends TopDocs> searchCollectorManager,
-      Map.Entry<String, LuceneDrillSideways> entry,
+      LuceneIndexSearcher searcher,
+      Map.Entry<String, FacetQuery> entry,
       Map<String, DrillSidewaysResult> facetDrillSidewaysResults)
       throws IOException, InvalidQueryException {
-    LuceneDrillSideways luceneDrillSideways = entry.getValue();
-    MongotDrillSideways mongotDrillSideways = luceneDrillSideways.drillSideways();
-    DrillSidewaysResult drillSidewaysResult =
-        mongotDrillSideways.searchSafe(
-            luceneDrillSideways.drillDownQuery(), searchCollectorManager);
-    facetDrillSidewaysResults.put(entry.getKey(), drillSidewaysResult);
+    var facet = entry.getValue();
+    // The predicate already excludes this dimension. A regular facet collector also accepts
+    // the bounded score windows Lucene uses to check the request deadline.
+    var matches = searcher.search(facet.predicate(), new FacetsCollectorManager());
+    facetDrillSidewaysResults.put(
+        entry.getKey(), facet.facets().facetResult(entry.getKey(), matches));
   }
 }

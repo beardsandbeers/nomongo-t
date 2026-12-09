@@ -3,6 +3,7 @@ package com.xgen.mongot.index;
 import static com.xgen.mongot.util.Check.checkArg;
 
 import com.google.common.base.Objects;
+import com.xgen.mongot.index.query.aggregation.ShardMergeKey;
 import com.xgen.mongot.util.bson.parser.BsonParseContext;
 import com.xgen.mongot.util.bson.parser.BsonParseException;
 import com.xgen.mongot.util.bson.parser.Encodable;
@@ -12,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import org.bson.BsonBoolean;
 import org.bson.BsonType;
 import org.bson.BsonValue;
 
@@ -42,10 +44,15 @@ public final class SearchSortValues implements Encodable {
   }
 
   public static SearchSortValues create(List<BsonValue> luceneSortValues) {
+    return create(luceneSortValues, false);
+  }
+
+  public static SearchSortValues create(
+      List<BsonValue> luceneSortValues, boolean binaryShardSortKeys) {
     Map<String, SortValue> searchSortValues = new LinkedHashMap<>();
     String keyFormat = "_%s";
     for (int i = 0; i < luceneSortValues.size(); i++) {
-      SortValue value = SortValue.create(luceneSortValues.get(i));
+      SortValue value = SortValue.create(luceneSortValues.get(i), binaryShardSortKeys);
       searchSortValues.put(String.format(keyFormat, i), value);
     }
     return new SearchSortValues(searchSortValues);
@@ -99,15 +106,25 @@ public final class SearchSortValues implements Encodable {
             BsonType.OBJECT_ID,
             BsonType.STRING);
 
-    static SortValue create(BsonValue luceneFieldValue) {
+    static SortValue create(BsonValue luceneFieldValue, boolean binaryShardSortKeys) {
       checkArg(
           ALLOWED_TYPES.contains(luceneFieldValue.getBsonType()),
           "Unexpected lucene sort field value: %s",
           luceneFieldValue.getBsonType());
-      return new SortValue(luceneFieldValue);
+      // Documents sort between strings and binary data. Neither arrays nor documents are
+      // scalar Search keys, so this preserves the rank of strings against every other key.
+      return new SortValue(
+          binaryShardSortKeys && luceneFieldValue.isString()
+              ? ShardMergeKey.encodeHitString(luceneFieldValue.asString())
+              : luceneFieldValue);
     }
 
     private static SortValue fromBson(BsonParseContext context, BsonValue value) {
+      if (value.isDocument()
+          && value.asDocument().size() == 1
+          && value.asDocument().containsValue(BsonBoolean.TRUE)) {
+        return new SortValue(value);
+      }
       BsonType type = value.getBsonType();
       checkArg(
           ALLOWED_TYPES.contains(type), "value must be one of these types: [%s]", ALLOWED_TYPES);

@@ -36,17 +36,7 @@ final class ShardMergeAliasExpressions {
   }
 
   private static String resolveWireKey(String key, Map<String, String> wirePartialToAlias) {
-    String alias = wirePartialToAlias.get(key);
-    if (alias != null) {
-      return alias;
-    }
-    for (Map.Entry<String, String> entry : wirePartialToAlias.entrySet()) {
-      String wire = entry.getKey();
-      if (key.startsWith(wire + ".")) {
-        return entry.getValue() + key.substring(wire.length());
-      }
-    }
-    return key;
+    return wirePartialToAlias.getOrDefault(key, key);
   }
 
   private static BsonValue rewriteStringRef(String value, Map<String, String> wirePartialToAlias) {

@@ -256,6 +256,11 @@ public class IntermediateBsonTest extends AggregationTestSupport {
                 "avg_count_avg_price": {"$numberLong": "1"}
               },
               {
+                "$meta/group_name": {"parent": "by_city"},
+                "$meta/keys": {"k0": "NYC"},
+                "count": {"$numberLong": "-1"}
+              },
+              {
                 "$meta/group_name": "by_city",
                 "$meta/keys": {"k0": "LA", "k1": "red"},
                 "count": {"$numberLong": "1"},
@@ -268,6 +273,11 @@ public class IntermediateBsonTest extends AggregationTestSupport {
                 "count": {"$numberLong": "1"},
                 "avg_sum_avg_price": 15.0,
                 "avg_count_avg_price": {"$numberLong": "1"}
+              },
+              {
+                "$meta/group_name": {"parent": "by_city"},
+                "$meta/keys": {"k0": "LA"},
+                "count": {"$numberLong": "-1"}
               }
             ]
             """);
@@ -275,7 +285,7 @@ public class IntermediateBsonTest extends AggregationTestSupport {
   }
 
   @Test
-  public void boundaryWithEmptyNestedTerms_omitsEmptyRangesFromIntermediateWire() {
+  public void boundaryWithEmptyNestedTerms_keepsParentsWithoutAddingLeafBuckets() {
     TermsResult nycAtZero =
         new TermsResult(
             "agg",
@@ -308,6 +318,16 @@ public class IntermediateBsonTest extends AggregationTestSupport {
                 "$meta/keys": {"k0": 0, "k1": "NYC"},
                 "count": {"$numberLong": "1"},
                 "sum_sum_price": 60.0
+              },
+              {
+                "$meta/group_name": {"parent": "agg"},
+                "$meta/keys": {"k0": 0},
+                "count": {"$numberLong": "1"}
+              },
+              {
+                "$meta/group_name": {"parent": "agg"},
+                "$meta/keys": {"k0": 100},
+                "count": {"$numberLong": "0"}
               }
             ]
             """);

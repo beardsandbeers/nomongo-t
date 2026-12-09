@@ -12,9 +12,6 @@ public final class SortUtil {
   public static final Comparator<BsonValue> MQL_COMPARATOR_NULLS_LOWEST =
       (first, second) -> mqlMixedCompare(first, second, NullEmptySortPosition.LOWEST);
 
-  // TODO(CLOUDP-280897): For the purpose of sorting, is it necessary to use utf8 conversion? I
-  // think we should be able to decode as Latin-1 for optimize string comparison + memory and still
-  // preserve sort order
   /**
    * Compares two BsonValues of potentially different types. Comparison leverages the sort priority
    * of nulls/missing/[] values.
@@ -121,7 +118,8 @@ public final class SortUtil {
            to doubles before comparison.
           */
           mqlDoubleCompare(left.asNumber().doubleValue(), right.asNumber().doubleValue());
-      case STRING -> left.asString().compareTo(right.asString());
+      case STRING ->
+          MqlComparator.compareStrings(left.asString().getValue(), right.asString().getValue());
       case DATE_TIME -> Long.compare(left.asDateTime().getValue(), right.asDateTime().getValue());
       case BINARY -> compare(left.asBinary(), right.asBinary());
       case OBJECT_ID -> left.asObjectId().compareTo(right.asObjectId());

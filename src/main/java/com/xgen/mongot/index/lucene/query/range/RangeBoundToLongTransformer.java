@@ -32,61 +32,25 @@ public class RangeBoundToLongTransformer {
   }
 
   private static long getValue(NumericPoint point, boolean inclusive, boolean lower) {
-    return switch (point) {
-      case LongPoint lp -> LongFromLongSupplier.getValue(lp, inclusive, lower);
-      case DoublePoint dp -> LongFromDoubleSupplier.getValue(dp, inclusive, lower);
-    };
-  }
-
-  /** User specified bound as a Long. */
-  private static class LongFromLongSupplier {
-    static long lowerInclusive(LongPoint point) {
-      return point.value();
+    long rounded;
+    if (point instanceof LongPoint integer) {
+      rounded = integer.value();
+    } else {
+      double value = ((DoublePoint) point).value();
+      if (value >= 0x1.0p63) {
+        return Long.MAX_VALUE;
+      }
+      if (value < -0x1.0p63) {
+        return Long.MIN_VALUE;
+      }
+      rounded = (long) (lower ? Math.ceil(value) : Math.floor(value));
+      if (value != (double) rounded) {
+        return rounded;
+      }
     }
-
-    static long lowerExclusive(LongPoint point) {
-      return Math.addExact(point.value(), 1);
+    if (inclusive) {
+      return rounded;
     }
-
-    static long upperInclusive(LongPoint point) {
-      return point.value();
-    }
-
-    static long upperExclusive(LongPoint point) {
-      return Math.subtractExact(point.value(), 1);
-    }
-
-    static long getValue(LongPoint point, boolean inclusive, boolean lower) {
-      return inclusive
-          ? (lower ? lowerInclusive(point) : upperInclusive(point))
-          : (lower ? lowerExclusive(point) : upperExclusive(point));
-    }
-  }
-
-  /** User specified bound as a Double. */
-  private static class LongFromDoubleSupplier {
-    static Long lowerInclusive(DoublePoint point) {
-      return Double.valueOf(Math.ceil(point.value())).longValue();
-    }
-
-    static Long lowerExclusive(DoublePoint point) {
-      return Double.valueOf(Math.max(Math.ceil(Math.nextUp(point.value())), Long.MIN_VALUE))
-          .longValue();
-    }
-
-    static Long upperInclusive(DoublePoint point) {
-      return Double.valueOf(Math.floor(point.value())).longValue();
-    }
-
-    static Long upperExclusive(DoublePoint point) {
-      return Double.valueOf(Math.min(Math.floor(Math.nextDown(point.value())), Long.MAX_VALUE))
-          .longValue();
-    }
-
-    static Long getValue(DoublePoint point, boolean inclusive, boolean lower) {
-      return inclusive
-          ? (lower ? lowerInclusive(point) : upperInclusive(point))
-          : (lower ? lowerExclusive(point) : upperExclusive(point));
-    }
+    return lower ? Math.incrementExact(rounded) : Math.decrementExact(rounded);
   }
 }

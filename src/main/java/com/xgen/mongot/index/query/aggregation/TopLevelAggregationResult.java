@@ -94,7 +94,13 @@ public record TopLevelAggregationResult(List<AggregationResult> childResults)
         }
         BsonDocument doc = new BsonDocument();
         doc.putAll(source);
-        doc.append(IntermediateAggregationMetaField.GROUP_NAME, new BsonString(child.getName()));
+        BsonString branch = new BsonString(child.getName());
+        // Older planners only match string facet tags and ignore the extra adjustment rows.
+        BsonValue tag =
+            doc.remove(IntermediateAggregationMetaField.PARENT_ADJUSTMENT) == null
+                ? branch
+                : new BsonDocument(IntermediateAggregationMetaField.PARENT_TAG_FIELD, branch);
+        doc.append(IntermediateAggregationMetaField.GROUP_NAME, tag);
         docs.add(doc);
       }
     }

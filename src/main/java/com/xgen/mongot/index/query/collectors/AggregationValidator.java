@@ -63,9 +63,19 @@ public class AggregationValidator {
   public static void validateBucketLimit(
       AggregationCollector collector, IndexReader reader, long maxBuckets)
       throws IOException, AggregationValidationException {
+    validateBucketLimit(collector, reader, maxBuckets, Optional.empty());
+  }
+
+  public static void validateBucketLimit(
+      AggregationCollector collector,
+      IndexReader reader,
+      long maxBuckets,
+      Optional<FieldPath> scope)
+      throws IOException, AggregationValidationException {
     @Var long totalBuckets = 0;
     for (AggregationFacetDefinition facet : collector.facets().values()) {
-      totalBuckets = LongMath.saturatedAdd(totalBuckets, estimateBranchBuckets(facet, 1, reader));
+      totalBuckets =
+          LongMath.saturatedAdd(totalBuckets, estimateBranchBuckets(facet, 1, reader, scope));
       if (totalBuckets > maxBuckets) {
         throw new AggregationValidationException(
             String.format(
@@ -83,18 +93,23 @@ public class AggregationValidator {
    * root).
    */
   private static long estimateBranchBuckets(
-      AggregationFacetDefinition facet, long parentBuckets, IndexReader reader) throws IOException {
+      AggregationFacetDefinition facet,
+      long parentBuckets,
+      IndexReader reader,
+      Optional<FieldPath> scope)
+      throws IOException {
     // Boundary levels pass the parent bucket space through unchanged: their range counts are
     // parse-capped and negligible next to string cardinalities, so this estimate ignores them.
     long levelBuckets =
         facet.group() instanceof FacetDefinition.StringFacetDefinition
             ? LongMath.saturatedMultiply(
-                parentBuckets, tokenFieldCardinalityUpperBound(reader, facet.path()))
+                parentBuckets, tokenFieldCardinalityUpperBound(reader, facet.path(), scope))
             : parentBuckets;
     @Var
     long total = facet.group() instanceof FacetDefinition.StringFacetDefinition ? levelBuckets : 0;
     for (AggregationFacetDefinition child : facet.facets().values()) {
-      total = LongMath.saturatedAdd(total, estimateBranchBuckets(child, levelBuckets, reader));
+      total =
+          LongMath.saturatedAdd(total, estimateBranchBuckets(child, levelBuckets, reader, scope));
     }
     return total;
   }
@@ -104,9 +119,9 @@ public class AggregationValidator {
    * value counts, read from segment metadata without building the global ordinal map. Never below
    * the true cardinality.
    */
-  private static long tokenFieldCardinalityUpperBound(IndexReader reader, FieldPath path)
-      throws IOException {
-    String luceneField = FieldName.TypeField.TOKEN.getLuceneFieldName(path, Optional.empty());
+  private static long tokenFieldCardinalityUpperBound(
+      IndexReader reader, FieldPath path, Optional<FieldPath> scope) throws IOException {
+    String luceneField = FieldName.TypeField.TOKEN.getLuceneFieldName(path, scope);
     @Var long sum = 0;
     @Var long largestSegment = 0;
     for (LeafReaderContext leaf : reader.leaves()) {
@@ -155,6 +170,35 @@ public class AggregationValidator {
       this.bsonParseContext.handleSemanticError(
           "'first' and 'last' aggregation metrics only support sorting by document fields; a $meta"
               + " sort component is not supported");
+    }
+  }
+
+  /** A returned child can be grouped and counted in its own document space. */
+  public void validateScopes(AggregationCollector collector, Optional<FieldPath> returnScope)
+      throws BsonParseException {
+    if (returnScope.isPresent()) {
+      var metrics =
+          collector.facets().values().stream()
+              .flatMap(AggregationFacetDefinition::subtree)
+              .flatMap(facet -> facet.aggregations().values().stream())
+              .map(MetricSpec::operator)
+              .distinct()
+              .toList();
+      if (metrics.contains(Operator.MIN) || metrics.contains(Operator.MAX)) {
+        this.bsonParseContext.handleSemanticError(
+            "Multi-typed aggregation over embedded documents is not supported.");
+      }
+      if (metrics.stream().anyMatch(metric -> metric != Operator.COUNT)) {
+        this.bsonParseContext.handleSemanticError(
+            "Only count aggregation metrics support returnScope.");
+      }
+    }
+    if (collector.facets().values().stream()
+        .flatMap(AggregationFacetDefinition::subtree)
+        .anyMatch(facet -> facet.group().embeddedDocument().isPresent())) {
+      this.bsonParseContext.handleSemanticError(
+          "An inline embeddedDocument facet cannot be combined with aggregation metrics or nested"
+              + " facets.");
     }
   }
 

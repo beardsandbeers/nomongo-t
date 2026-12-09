@@ -64,6 +64,36 @@ public final class ComputedNumbers {
         .longValueExact();
   }
 
+  /** MQL keeps the floating product from the first input in case a later operand widens it. */
+  static final class Product {
+    private double floating = 1;
+    private long integral = 1;
+    private boolean useDouble;
+    private boolean hasLong;
+
+    void multiply(BsonValue value) {
+      if (!value.isNumber())
+        throw new IllegalArgumentException("$multiply requires numeric operands");
+      this.floating *= value.asNumber().doubleValue();
+      this.useDouble |= value.isDouble();
+      if (!this.useDouble) {
+        this.hasLong |= value.isInt64();
+        try {
+          this.integral = Math.multiplyExact(this.integral, value.asNumber().longValue());
+        } catch (ArithmeticException overflow) {
+          this.useDouble = true;
+        }
+      }
+    }
+
+    BsonValue result() {
+      if (this.useDouble) return new BsonDouble(this.floating);
+      return !this.hasLong && this.integral == (int) this.integral
+          ? new BsonInt32((int) this.integral)
+          : new BsonInt64(this.integral);
+    }
+  }
+
   static BsonValue arithmetic(String op, BsonValue a, BsonValue b) {
     if (a == ComputedFields.MISSING || b == ComputedFields.MISSING || a.isNull() || b.isNull()) {
       return BsonNull.VALUE;
@@ -95,7 +125,6 @@ public final class ComputedNumbers {
             switch (op) {
               case "$add" -> Math.addExact(x, y);
               case "$subtract" -> Math.subtractExact(x, y);
-              case "$multiply" -> Math.multiplyExact(x, y);
               default -> throw new AssertionError(op);
             };
         return a.isInt32() && b.isInt32() && result == (int) result
@@ -112,7 +141,6 @@ public final class ComputedNumbers {
     return switch (op) {
       case "$add" -> a + b;
       case "$subtract" -> a - b;
-      case "$multiply" -> a * b;
       case "$divide" -> a / b;
       default -> throw new AssertionError(op);
     };

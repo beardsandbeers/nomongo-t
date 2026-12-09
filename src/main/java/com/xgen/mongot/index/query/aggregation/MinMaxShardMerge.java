@@ -63,7 +63,26 @@ final class MinMaxShardMerge {
                   "min/max shard merge does not support " + operator);
         };
     String mergeOp = operator == Operator.MIN ? "$min" : "$max";
-    builder.addMetricAccumulator(partial, new BsonDocument(mergeOp, new BsonString("$" + partial)));
-    builder.addMetricProjection(name, decodeProjection("$$b." + partial));
+    BsonString input = new BsonString("$" + partial);
+    // Missing partials must remain absent. A real null arrives as MinKey and participates.
+    BsonValue missing =
+        new BsonDocument(
+            "$eq",
+            new BsonArray(List.of(new BsonDocument("$type", input), new BsonString("missing"))));
+    var key =
+        new BsonDocument(
+            "$cond", new BsonArray(List.of(missing, BsonNull.VALUE, ShardMergeKey.encode(input))));
+    builder.addMetricAccumulator(partial, new BsonDocument(mergeOp, key));
+    var original =
+        new BsonDocument(
+            "$ifNull",
+            new BsonArray(
+                List.of(ShardMergeKey.decode(new BsonString("$$b." + partial)), BsonNull.VALUE)));
+    builder.addMetricProjection(
+        name,
+        new BsonDocument(
+            "$let",
+            new BsonDocument("vars", new BsonDocument("extreme", original))
+                .append("in", decodeProjection("$$extreme"))));
   }
 }

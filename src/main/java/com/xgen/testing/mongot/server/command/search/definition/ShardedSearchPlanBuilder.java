@@ -1,5 +1,6 @@
 package com.xgen.testing.mongot.server.command.search.definition;
 
+import com.xgen.mongot.index.query.aggregation.ShardMergeKey;
 import com.xgen.mongot.server.command.search.definition.PlanShardedSearchCommandResponseDefinition;
 import com.xgen.mongot.util.Check;
 import java.util.List;
@@ -108,13 +109,17 @@ public abstract class ShardedSearchPlanBuilder {
                           new BsonDocument(
                               "_id.type", new BsonDocument("$eq", new BsonString("count")))))));
 
-      this.facetDocs
-          .get()
-          .forEach(
-              facetDoc -> {
-                String facetName = facetDoc.getFirstKey();
-                facetStageDoc.append(facetName, facetDoc.getArray(facetName));
-              });
+      var publicFields = new BsonArray();
+      for (var definition : this.facetDocs.orElseThrow()) {
+        String name = definition.getFirstKey();
+        String slot = "f" + publicFields.size();
+        facetStageDoc.put(slot, definition.getArray(name));
+        var value = this.bucketDoc.orElseThrow().getDocument(name).clone();
+        value.getDocument("buckets").getDocument("$map").put("input", new BsonString("$" + slot));
+        publicFields.add(
+            new BsonDocument("k", new BsonDocument("$literal", new BsonString(name)))
+                .append("v", value));
+      }
 
       List<BsonDocument> metaPipeline =
           List.of(
@@ -125,8 +130,11 @@ public abstract class ShardedSearchPlanBuilder {
                           "_id",
                           new BsonDocument()
                               .append("type", new BsonString("$type"))
-                              .append("tag", new BsonString("$tag"))
-                              .append("bucket", new BsonString("$bucket")))
+                              .append(
+                                  "tag",
+                                  BsonDocument.parse(
+                                      "{$arrayToObject:[[{k:{$ifNull:['$tag','']},v:true}]]}"))
+                              .append("bucket", ShardMergeKey.encode(new BsonString("$bucket"))))
                       .append("value", new BsonDocument("$sum", new BsonString("$count")))),
               new BsonDocument("$facet", facetStageDoc),
               new BsonDocument(
@@ -137,7 +145,10 @@ public abstract class ShardedSearchPlanBuilder {
                           new BsonDocument(
                               this.countType.get(),
                               new BsonDocument("$first", new BsonString("$count.value"))))
-                      .append("facet", this.bucketDoc.get())));
+                      .append(
+                          "facet",
+                          new BsonDocument(
+                              "$arrayToObject", new BsonArray(List.of(publicFields))))));
 
       return new PlanShardedSearchCommandResponseDefinition.ShardedSearchPlan(
           metaPipeline, this.sortSpec);

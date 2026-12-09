@@ -30,27 +30,38 @@ import java.util.Set;
 public final class LuceneAggregationContextFieldResolver implements AggregationFieldResolver {
 
   private final LuceneFacetContext facetContext;
+  private final Optional<FieldPath> scope;
   private final Map<FieldPath, ResolvedNumericMetricField> numericFields;
   private final Map<FieldPath, ResolvedTokenField> tokenFields;
 
   public LuceneAggregationContextFieldResolver(LuceneFacetContext facetContext) {
-    this(facetContext, Map.of(), Map.of());
+    this(facetContext, Optional.empty());
+  }
+
+  LuceneAggregationContextFieldResolver(
+      LuceneFacetContext facetContext, Optional<FieldPath> scope) {
+    this(facetContext, scope, Map.of(), Map.of());
   }
 
   private LuceneAggregationContextFieldResolver(
       LuceneFacetContext facetContext,
+      Optional<FieldPath> scope,
       Map<FieldPath, ResolvedNumericMetricField> numericFields,
       Map<FieldPath, ResolvedTokenField> tokenFields) {
     this.facetContext = facetContext;
+    this.scope = scope;
     this.numericFields = numericFields;
     this.tokenFields = tokenFields;
   }
 
   @Override
+  public Optional<FieldPath> returnScope() {
+    return this.scope;
+  }
+
+  @Override
   public boolean usesExactNumericOrder(FieldPath path) {
-    return this.facetContext
-        .getFieldDefinitionResolver()
-        .usesExactNumericOrder(path, Optional.empty());
+    return this.facetContext.getFieldDefinitionResolver().usesExactNumericOrder(path, this.scope);
   }
 
   public FieldDefinition getFieldDefinition(FieldPath path, Optional<FieldPath> returnScope)
@@ -93,19 +104,19 @@ public final class LuceneAggregationContextFieldResolver implements AggregationF
     Map<FieldPath, ResolvedNumericMetricField> numeric = new LinkedHashMap<>();
     for (FieldPath path : numericPaths) {
       Check.checkState(
-          numeric.put(path, resolveNumericMetricField(path, Optional.empty())) == null,
+          numeric.put(path, resolveNumericMetricField(path, this.scope)) == null,
           "Numeric metric paths must be resolved at most once");
     }
     Set<FieldPath> tokenPaths = MetricFieldPaths.collectToken(rootSpec);
     Map<FieldPath, ResolvedTokenField> token = new LinkedHashMap<>();
     for (FieldPath path : tokenPaths) {
       Check.checkState(
-          token.put(path, resolveTokenMetricField(path, Optional.empty(), returnStoredSource))
-              == null,
+          token.put(path, resolveTokenMetricField(path, this.scope, returnStoredSource)) == null,
           "Token metric paths must be resolved at most once");
     }
     return new LuceneAggregationContextFieldResolver(
         this.facetContext,
+        this.scope,
         Collections.unmodifiableMap(numeric),
         Collections.unmodifiableMap(token));
   }

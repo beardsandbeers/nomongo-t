@@ -139,6 +139,17 @@ public class PlanShardedSearchCommandTest {
   }
 
   @Test
+  public void run_disabledComputedFields_rejectsExplicitNullBeforePlanning() {
+    var definition =
+        getPlanShardedSearchCommandDefinition(
+            BsonDocument.parse("{computedFields:null, exists:{path:'v'}}"));
+    var result = createCommand(definition, BOOTSTRAPPER_METADATA).run();
+
+    Assert.assertEquals(0, result.getNumber("ok").intValue());
+    Assert.assertTrue(result.getString("errmsg").getValue().contains("computedFields"));
+  }
+
+  @Test
   public void testValidQuery() {
     PlanShardedSearchCommand command =
         createCommand(
@@ -222,7 +233,16 @@ public class PlanShardedSearchCommandTest {
     Assert.assertEquals(1, result.getInt32("ok").getValue());
     BsonArray metaPipeline = result.getArray("metaPipeline");
     BsonDocument facetStage = metaPipeline.get(1).asDocument();
-    BsonArray directorPipeline = facetStage.getDocument("$facet").getArray("directorFacet");
+    BsonArray directorPipeline = facetStage.getDocument("$facet").getArray("f0");
+    Assert.assertEquals(
+        "directorFacet",
+        directorPipeline
+            .get(0)
+            .asDocument()
+            .getDocument("$match")
+            .getDocument("_id.tag")
+            .getDocument("$eq")
+            .getFirstKey());
     BsonDocument limitStage = directorPipeline.get(2).asDocument();
     Assert.assertEquals(STRING_FACET_NUM_BUCKETS_2000, limitStage.getInt32("$limit").getValue());
   }

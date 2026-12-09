@@ -27,6 +27,7 @@ public class WrappedQuery extends Query {
 
   private final Query query;
   private final Optional<FieldPath> operatorPath;
+  private final boolean distinguishOccurrence;
 
   @VisibleForTesting
   public WrappedQuery(Query query) {
@@ -34,8 +35,18 @@ public class WrappedQuery extends Query {
   }
 
   public WrappedQuery(Query query, Optional<FieldPath> operatorPath) {
+    this(query, operatorPath, false);
+  }
+
+  public WrappedQuery(
+      Query query, Optional<FieldPath> operatorPath, boolean distinguishOccurrence) {
     this.query = query;
     this.operatorPath = operatorPath;
+    this.distinguishOccurrence = distinguishOccurrence;
+  }
+
+  public WrappedQuery withQuery(Query query) {
+    return new WrappedQuery(query, this.operatorPath, this.distinguishOccurrence);
   }
 
   /**
@@ -63,7 +74,7 @@ public class WrappedQuery extends Query {
   public Query rewrite(IndexSearcher searcher) throws IOException {
     Query rewrittenQuery = this.query.rewrite(searcher);
     if (!Objects.equals(this.query, rewrittenQuery)) {
-      return new WrappedQuery(rewrittenQuery, this.operatorPath);
+      return withQuery(rewrittenQuery);
     }
 
     return this;
@@ -83,12 +94,18 @@ public class WrappedQuery extends Query {
       return false;
     }
     WrappedQuery other = (WrappedQuery) obj;
-    return Objects.equals(this.query, other.query);
+    // BooleanQuery visits a single representative of equal clauses. After a facet rewrite,
+    // equal authored siblings must each retain their own explain path.
+    return this.query.equals(other.query)
+        && this.distinguishOccurrence == other.distinguishOccurrence
+        && (!this.distinguishOccurrence || this.operatorPath.equals(other.operatorPath));
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(this.query);
+    return this.distinguishOccurrence
+        ? Objects.hash(this.query, this.operatorPath)
+        : Objects.hash(this.query);
   }
 
   public Query getQuery() {

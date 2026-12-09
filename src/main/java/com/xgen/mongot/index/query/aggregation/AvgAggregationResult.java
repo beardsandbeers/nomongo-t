@@ -20,17 +20,21 @@ public final class AvgAggregationResult extends MetricAggregationResult {
     return AVG_COUNT_PREFIX + name;
   }
 
-  private final double sum;
+  private final CompensatedSum sum;
   private final long count;
 
   public AvgAggregationResult(String name, double sum, long count) {
+    this(name, new CompensatedSum(sum, 0.0), count);
+  }
+
+  AvgAggregationResult(String name, CompensatedSum sum, long count) {
     super(name);
     this.sum = sum;
     this.count = count;
   }
 
   public double getSum() {
-    return this.sum;
+    return this.sum.high();
   }
 
   public long getCount() {
@@ -50,19 +54,26 @@ public final class AvgAggregationResult extends MetricAggregationResult {
   @Override
   public BsonValue toStandaloneBson() {
     // MongoDB $avg returns null when no values contribute to the average (count is 0).
-    return this.count == 0 ? BsonNull.VALUE : new BsonDouble(this.sum / this.count);
+    return this.count == 0 ? BsonNull.VALUE : new BsonDouble(this.sum.high() / this.count);
   }
 
   @Override
   public BsonDocument toIntermediateMetricPartials() {
     return new BsonDocument()
-        .append(wireSumPartialName(getName()), new BsonDouble(this.sum))
+        .append(wireSumPartialName(getName()), new BsonDouble(this.sum.high()))
         .append(wireCountPartialName(getName()), new BsonInt64(this.count));
+  }
+
+  @Override
+  void appendSumResidual(BsonDocument partials) {
+    if (this.sum.low() != 0.0) {
+      partials.append(wireSumPartialName(getName()), new BsonDouble(this.sum.low()));
+    }
   }
 
   private static final class Builder implements AggregationResultBuilder {
     private final String name;
-    private double sum;
+    private CompensatedSum sum = CompensatedSum.ZERO;
     private long count;
 
     Builder(String name) {
@@ -72,7 +83,7 @@ public final class AvgAggregationResult extends MetricAggregationResult {
     @Override
     public void add(AggregationResult other) {
       AvgAggregationResult that = Check.instanceOf(other, AvgAggregationResult.class);
-      this.sum += that.sum;
+      this.sum = this.sum.add(that.sum);
       this.count += that.count;
     }
 

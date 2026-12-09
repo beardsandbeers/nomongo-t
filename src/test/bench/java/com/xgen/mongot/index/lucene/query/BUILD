@@ -52,6 +52,7 @@ java_binary(
         "//src/main/java/com/xgen/mongot/index/definition",
         "//src/main/java/com/xgen/mongot/index/lucene/field",
         "//src/main/java/com/xgen/mongot/index/lucene/query",
+        "//src/main/java/com/xgen/mongot/index/lucene/query/custom",
         "//src/main/java/com/xgen/mongot/index/query",
         "//src/main/java/com/xgen/testing/mongot/index/definition",
         "@maven//:org_apache_lucene_lucene_core",

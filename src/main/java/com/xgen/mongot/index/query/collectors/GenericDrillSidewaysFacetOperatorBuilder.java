@@ -28,12 +28,14 @@ import com.xgen.mongot.index.query.operators.TermLevelOperator;
 import com.xgen.mongot.index.query.operators.TermOperator;
 import com.xgen.mongot.index.query.operators.TextOperator;
 import com.xgen.mongot.index.query.operators.VectorSearchOperator;
+import com.xgen.mongot.util.QueryCancellation;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * The {@code FacetOperatorBuilder} class is responsible for building an operator map for a generic
@@ -212,28 +214,70 @@ public class GenericDrillSidewaysFacetOperatorBuilder {
 
     Map<String, Optional<Operator>> compoundOperatorsByFacet = new HashMap<>();
     for (String facet : facetNames) {
-      // Only create compound operator if at least one clause has operators
-      boolean hasOperators =
-          !filterClauses.get(facet).isEmpty()
-              || !mustClauses.get(facet).isEmpty()
-              || !mustNotClauses.get(facet).isEmpty()
-              || !shouldClauses.get(facet).isEmpty();
-
-      if (hasOperators) {
-        CompoundOperator facetOp =
-            new CompoundOperator(
-                operator.score(),
-                wrapClause(filterClauses.get(facet)),
-                wrapClause(mustClauses.get(facet)),
-                wrapClause(mustNotClauses.get(facet)),
-                wrapClause(shouldClauses.get(facet)),
-                Math.min(operator.minimumShouldMatch(), shouldClauses.get(facet).size()),
-                operator.doesNotAffect());
-        compoundOperatorsByFacet.put(facet, Optional.of(facetOp));
+      var projected =
+          compoundWithClauses(
+              operator,
+              filterClauses.get(facet),
+              mustClauses.get(facet),
+              mustNotClauses.get(facet),
+              shouldClauses.get(facet));
+      if (projected.isPresent()) {
+        compoundOperatorsByFacet.put(facet, projected);
       }
     }
 
     return compoundOperatorsByFacet;
+  }
+
+  // An optimizable drill-down can exclude a whole compound. When executing its facets
+  // separately, remove that subtree while retaining the original nesting everywhere else.
+  static Optional<Operator> project(
+      Operator operator, String facet, Predicate<Operator> removeCompound) {
+    QueryCancellation.check();
+    if (operator instanceof CompoundOperator compound) {
+      if (removeCompound.test(compound)
+          && !shouldIncludeOperator(compound.doesNotAffect(), facet)) {
+        return Optional.empty();
+      }
+      return compoundWithClauses(
+          compound,
+          projectClause(compound.filter(), facet, removeCompound),
+          projectClause(compound.must(), facet, removeCompound),
+          projectClause(compound.mustNot(), facet, removeCompound),
+          projectClause(compound.should(), facet, removeCompound));
+    }
+    if (operator instanceof EmbeddedDocumentOperator embedded) {
+      return project(embedded.operator(), facet, removeCompound)
+          .map(inner -> new EmbeddedDocumentOperator(embedded.score(), embedded.path(), inner));
+    }
+    return filterOperatorByDoesNotAffect(operator, facet);
+  }
+
+  private static List<Operator> projectClause(
+      CompoundClause clause, String facet, Predicate<Operator> removeCompound) {
+    return clause.operators().stream()
+        .flatMap(op -> project(op, facet, removeCompound).stream())
+        .toList();
+  }
+
+  private static Optional<Operator> compoundWithClauses(
+      CompoundOperator original,
+      List<Operator> filter,
+      List<Operator> must,
+      List<Operator> mustNot,
+      List<Operator> should) {
+    if (filter.isEmpty() && must.isEmpty() && mustNot.isEmpty() && should.isEmpty()) {
+      return Optional.empty();
+    }
+    return Optional.of(
+        new CompoundOperator(
+            original.score(),
+            wrapClause(filter),
+            wrapClause(must),
+            wrapClause(mustNot),
+            wrapClause(should),
+            Math.min(original.minimumShouldMatch(), should.size()),
+            original.doesNotAffect()));
   }
 
   @VisibleForTesting

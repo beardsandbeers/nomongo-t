@@ -42,7 +42,9 @@ final class BoundaryAccumulator extends BucketsAccumulator {
       TypeField typeField) {
     super(spec.name(), childAccumulators, context);
     this.path = spec.getPath();
-    this.luceneField = typeField.getLuceneFieldName(this.path, Optional.empty());
+    this.luceneField =
+        typeField.getLuceneFieldName(
+            this.path, context.getFieldResolver().flatMap(AggregationFieldResolver::returnScope));
     this.edges = spec.boundaryEdges();
     this.bucketOrdinals = spec.bucketOrdinals();
     this.numRanges = this.edges.length - 1;

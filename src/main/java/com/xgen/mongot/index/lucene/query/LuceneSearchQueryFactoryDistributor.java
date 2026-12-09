@@ -4,6 +4,7 @@ import static com.xgen.mongot.index.query.InvalidQueryException.Type;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.primitives.ImmutableIntArray;
 import com.google.errorprone.annotations.Var;
 import com.xgen.mongot.featureflag.Feature;
 import com.xgen.mongot.featureflag.FeatureFlags;
@@ -89,6 +90,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
@@ -376,6 +378,7 @@ public class LuceneSearchQueryFactoryDistributor {
             optimized,
             SingleQueryContext.createQueryRootWithReturnScope(indexReader, returnScope)
                 .withTermSelection(termSelection)
+                .withSynonyms(queryOptimizationFlags.synonyms())
                 .withComputed(computed));
     return queryOptimizationFlags.omitSearchDocumentResults()
         ? new ConstantScoreQuery(scoredQuery)
@@ -560,15 +563,61 @@ public class LuceneSearchQueryFactoryDistributor {
       Optional<MoreLikeThisQueryFactory.TermSelection> termSelection,
       Optional<ComputedBinding> computed)
       throws InvalidQueryException, IOException {
+    return createSearchExplainQuery(
+        operator,
+        indexReader,
+        returnScope,
+        queryOptimizationFlags,
+        termSelection,
+        computed,
+        Optional.empty());
+  }
+
+  public Query createSearchExplainQuery(
+      Operator operator,
+      IndexReader indexReader,
+      Optional<ReturnScope> returnScope,
+      QueryOptimizationFlags queryOptimizationFlags,
+      Optional<MoreLikeThisQueryFactory.TermSelection> termSelection,
+      Optional<ComputedBinding> computed,
+      Optional<Operator> source)
+      throws InvalidQueryException, IOException {
+    return createSearchExplainQuery(
+        operator,
+        indexReader,
+        returnScope,
+        queryOptimizationFlags,
+        termSelection,
+        computed,
+        source,
+        Map.of());
+  }
+
+  public Query createSearchExplainQuery(
+      Operator operator,
+      IndexReader indexReader,
+      Optional<ReturnScope> returnScope,
+      QueryOptimizationFlags queryOptimizationFlags,
+      Optional<MoreLikeThisQueryFactory.TermSelection> termSelection,
+      Optional<ComputedBinding> computed,
+      Optional<Operator> source,
+      Map<Operator, Operator> rewrittenSources)
+      throws InvalidQueryException, IOException {
     validateReturnScope(returnScope);
     Operator optimized =
         computed.isPresent() ? operator : this.queryOptimizer.optimize(operator).tree();
+    var root =
+        SingleQueryContext.createExplainRootWithReturnScope(indexReader, returnScope)
+            .withTermSelection(termSelection)
+            .withSynonyms(queryOptimizationFlags.synonyms())
+            .withComputed(computed);
     var explainQuery =
         createSearchExplainQuery(
             optimized,
-            SingleQueryContext.createExplainRootWithReturnScope(indexReader, returnScope)
-                .withTermSelection(termSelection)
-                .withComputed(computed));
+            source.isPresent()
+                ? root.withSourcePaths(
+                    CompoundQueryFactory.sourcePaths(source.get(), rewrittenSources))
+                : root);
     return queryOptimizationFlags.omitSearchDocumentResults()
         ? new ConstantScoreQuery(explainQuery)
         : explainQuery;
@@ -602,7 +651,8 @@ public class LuceneSearchQueryFactoryDistributor {
             operator,
             createUnscoredQueryFromOperator(operator, singleQueryContext),
             singleQueryContext),
-        singleQueryContext.getOperatorPath());
+        singleQueryContext.authoredPath(operator),
+        singleQueryContext.hasAuthoredPaths());
   }
 
   public Query createVectorSearchExplainQuery(
@@ -688,7 +738,8 @@ public class LuceneSearchQueryFactoryDistributor {
             fieldsToSortableTypesMapping,
             scopedSortEnabled,
             embeddedRoot,
-            computed);
+            computed,
+            queryOptimizationFlags.synonyms());
     var overrides = new HashMap<>(scopedOverrides.sortFields());
     if (computed.isPresent()) {
       for (var field : sortSpec.get().getSortFields()) {
@@ -736,7 +787,8 @@ public class LuceneSearchQueryFactoryDistributor {
       FieldToSortableTypesMapping fieldsToSortableTypesMapping,
       boolean scopedSortEnabled,
       Optional<FieldPath> returnScope,
-      Optional<ComputedBinding> computed)
+      Optional<ComputedBinding> computed,
+      Optional<SynonymRegistry.Lookup> synonyms)
       throws InvalidQueryException, IOException {
     Map<FieldPath, SortField> overrides = new HashMap<>();
     Map<FieldPath, Query> childQueries = new HashMap<>();
@@ -769,10 +821,17 @@ public class LuceneSearchQueryFactoryDistributor {
                 scope.operator(),
                 SingleQueryContext.createExplainRoot(reader)
                     .withEmbeddedRoot(scopePath)
+                    .withSynonyms(synonyms)
                     .withComputed(computed));
         childQueries.put(field.field(), childQuery);
       } else {
-        childQuery = createEmbeddedChildQuery(scope.operator(), scopePath, reader, computed);
+        childQuery =
+            createQuery(
+                scope.operator(),
+                SingleQueryContext.createQueryRoot(reader)
+                    .withEmbeddedRoot(scopePath)
+                    .withSynonyms(synonyms)
+                    .withComputed(computed));
       }
       if (computed.isPresent() && computed.get().contains(field.field(), Optional.of(scopePath))) {
         computed.get().validateSort(field.field());
@@ -916,7 +975,7 @@ public class LuceneSearchQueryFactoryDistributor {
     }
   }
 
-  static boolean hasComputedPredicate(Query query) {
+  public static boolean hasComputedPredicate(Query query) {
     var found = new AtomicBoolean();
     query.visit(
         new QueryVisitor() {
@@ -960,7 +1019,9 @@ public class LuceneSearchQueryFactoryDistributor {
     var physical = new ArrayList<FieldPath>();
     var clauses = new ArrayList<Query>();
     @Var Predicate<BsonValue> test = null;
-    for (var path : paths) {
+    @Var ImmutableIntArray.Builder pathIndexes = null;
+    for (int i = 0; i < paths.size(); i++) {
+      var path = paths.get(i);
       if (!fields.contains(path, owner)) {
         physical.add(path);
         continue;
@@ -991,6 +1052,10 @@ public class LuceneSearchQueryFactoryDistributor {
               default -> throw new AssertionError();
             };
       }
+      if (paths.size() > 1) {
+        if (pathIndexes == null) pathIndexes = ImmutableIntArray.builder();
+        pathIndexes.add(i);
+      }
       clauses.add(
           new ComputedPredicate(
               fields,
@@ -1007,8 +1072,16 @@ public class LuceneSearchQueryFactoryDistributor {
         clauses.add(
             this.inQueryFactory.fromValues(in.values(), in.getValueType(), physical, context));
     }
-    Query query =
-        clauses.size() == 1 ? clauses.getFirst() : new ComputedDisjunction(clauses, 1, 1f);
+    Query query;
+    if (clauses.size() == 1) {
+      query = clauses.getFirst();
+    } else {
+      var indexes = Objects.requireNonNull(pathIndexes);
+      if (!physical.isEmpty()) {
+        indexes.add(physical.size() == 1 ? paths.indexOf(physical.getFirst()) : -1);
+      }
+      query = ComputedDisjunction.forPaths(clauses, indexes.build());
+    }
     return Optional.of(operator instanceof InOperator ? new ConstantScoreQuery(query) : query);
   }
 
@@ -1033,12 +1106,7 @@ public class LuceneSearchQueryFactoryDistributor {
         case AutocompleteOperator autocompleteOperator ->
             this.autocompleteQueryFactory.fromCompletion(autocompleteOperator, singleQueryContext);
         case CompoundOperator compoundOperator ->
-            this.compoundQueryFactory.fromCompound(
-                compoundOperator,
-                singleQueryContext.computed().isPresent()
-                        && compoundOperator.getOperators().limit(2).count() > 1
-                    ? singleQueryContext.withoutPredicateRewrites()
-                    : singleQueryContext);
+            this.compoundQueryFactory.fromCompound(compoundOperator, singleQueryContext);
         case EmbeddedDocumentOperator embeddedDocumentOperator ->
             this.embeddedDocumentQueryFactory.fromEmbeddedDocument(
                 embeddedDocumentOperator, singleQueryContext, this);

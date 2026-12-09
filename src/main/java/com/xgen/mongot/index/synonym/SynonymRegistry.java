@@ -2,6 +2,8 @@ package com.xgen.mongot.index.synonym;
 
 import com.xgen.mongot.index.definition.SynonymMappingDefinition;
 import com.xgen.mongot.index.status.SynonymStatus;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Optional;
 import org.jetbrains.annotations.Nullable;
@@ -12,6 +14,24 @@ import org.jetbrains.annotations.Nullable;
  * query-time.
  */
 public interface SynonymRegistry {
+
+  /** Mappings resolved by one query opening, shared by partitions using the same registry. */
+  final class Lookup {
+    private final Map<SynonymRegistry, Map<String, SynonymMapping>> mappings =
+        new IdentityHashMap<>();
+
+    public synchronized SynonymMapping get(SynonymRegistry registry, String name)
+        throws SynonymMappingException {
+      var names = this.mappings.computeIfAbsent(registry, ignored -> new HashMap<>());
+      var resolved = names.get(name);
+      if (resolved != null) {
+        return resolved;
+      }
+      var mapping = registry.get(name);
+      names.put(name, mapping);
+      return mapping;
+    }
+  }
 
   /**
    * Get a {@link SynonymMapping.Builder} configured to build {@link SynonymMapping}s for this

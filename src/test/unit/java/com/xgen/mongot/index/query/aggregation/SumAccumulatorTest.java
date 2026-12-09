@@ -1,6 +1,7 @@
 package com.xgen.mongot.index.query.aggregation;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 
 import com.xgen.mongot.index.definition.NumericFieldOptions;
@@ -31,6 +32,100 @@ import org.bson.BsonString;
 import org.junit.Test;
 
 public class SumAccumulatorTest extends AggregationTestSupport {
+
+  @Test
+  public void longCancellationSurvivesCollectionAndIntermediateRows() throws Exception {
+    long b = 1L << 53;
+    buildIndex(
+        List.of(
+            new TestDoc("A", "x", b + 1),
+            new TestDoc("A", "x", -b),
+            new TestDoc("B", "x", Long.MAX_VALUE),
+            new TestDoc("B", "x", Long.MIN_VALUE + 2),
+            new TestDoc("C", "x", b + 1)),
+        1);
+    var price = FieldPath.parse(PRICE_FIELD);
+    var terms =
+        new TermsGroupAggregationSpec(
+            "cities",
+            FieldPath.parse(CITY_FIELD),
+            List.of(new SumAggregationSpec("s", price), new AvgAggregationSpec("a", price)),
+            new AggregationRegistry.GroupingArgs.TermsArgs(true, TypeField.TOKEN, 10));
+    var result =
+        (TopLevelAggregationResult)
+            collectAll(new TopAggregationSpec(List.of(terms)), newContextWithFieldResolver())
+                .buildTopLevelResult();
+    var cities = (TermsAggregationResult) result.childResults().getFirst();
+    for (String city : List.of("A", "B")) {
+      var metrics = bucket(cities, city).getChildResults();
+      assertEquals(1.0, metrics.get("s").toStandaloneBson().asDouble().getValue(), 0.0);
+      assertEquals(0.5, metrics.get("a").toStandaloneBson().asDouble().getValue(), 0.0);
+    }
+    var rows =
+        result.toIntermediateBson().stream()
+            .map(row -> row.asDocument())
+            .filter(
+                row ->
+                    row.getDocument(IntermediateAggregationMetaField.KEYS)
+                        .getString("k0")
+                        .getValue()
+                        .equals("C"))
+            .toList();
+    // Existing planners sum the high value and residual from separate rows of the same wire type.
+    assertEquals(2, rows.size());
+    assertEquals((double) b, rows.getFirst().getDouble("sum_s").getValue(), 0.0);
+    assertEquals(1.0, rows.getLast().getDouble("sum_s").getValue(), 0.0);
+    assertEquals(1.0, rows.getLast().getDouble("avg_sum_a").getValue(), 0.0);
+    assertEquals(
+        0L, rows.getLast().getInt64(IntermediateAggregationMetaField.BUCKET_DOC_COUNT).getValue());
+    assertFalse(rows.getLast().containsKey("avg_count_a"));
+    var c = bucket(cities, "C").getChildResults();
+    assertEquals(
+        1.0,
+        ((SumAggregationResult)
+                mergePartitionResults(c.get("s"), new SumAggregationResult("s", -b)))
+            .getValue(),
+        0.0);
+    assertEquals(
+        0.5,
+        mergePartitionResults(c.get("a"), new AvgAggregationResult("a", -b, 1))
+            .toStandaloneBson()
+            .asDouble()
+            .getValue(),
+        0.0);
+  }
+
+  @Test
+  public void doubleCancellationRetainsRepresentableUnit() throws Exception {
+    buildDoublePriceIndex(0x1.0p53, 1.0, -0x1.0p53);
+    var price = FieldPath.parse(PRICE_FIELD);
+    var spec =
+        new TopAggregationSpec(
+            List.of(new SumAggregationSpec("s", price), new AvgAggregationSpec("a", price)));
+    var result =
+        (TopLevelAggregationResult)
+            collectAll(spec, newContextWithDoubleFieldResolver()).buildTopLevelResult();
+    assertEquals(1.0, result.childResults().get(0).toStandaloneBson().asDouble().getValue(), 0.0);
+    assertEquals(
+        1.0 / 3.0, result.childResults().get(1).toStandaloneBson().asDouble().getValue(), 0.0);
+  }
+
+  @Test
+  public void nonFinitePartialPreservesIeeeArithmetic() {
+    var positive = new SumAggregationResult("s", Double.POSITIVE_INFINITY);
+    assertEquals(
+        Double.POSITIVE_INFINITY,
+        ((SumAggregationResult) mergePartitionResults(positive, new SumAggregationResult("s", 1.0)))
+            .getValue(),
+        0.0);
+    assertEquals(
+        Double.NaN,
+        ((SumAggregationResult)
+                mergePartitionResults(
+                    positive, new SumAggregationResult("s", Double.NEGATIVE_INFINITY)))
+            .getValue(),
+        0.0);
+  }
 
   @Test
   public void groupByCityWithSumPrice() throws Exception {

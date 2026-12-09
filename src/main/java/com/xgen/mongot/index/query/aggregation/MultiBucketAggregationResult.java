@@ -1,11 +1,13 @@
 package com.xgen.mongot.index.query.aggregation;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.errorprone.annotations.Var;
 import com.xgen.mongot.util.Check;
 import com.xgen.mongot.util.FieldPath;
 import java.util.ArrayList;
 import java.util.List;
 import org.bson.BsonArray;
+import org.bson.BsonBoolean;
 import org.bson.BsonDocument;
 import org.bson.BsonInt64;
 import org.bson.BsonValue;
@@ -142,6 +144,7 @@ public abstract class MultiBucketAggregationResult implements AggregationResult 
   private static void collectBucketDocs(
       BsonDocument keys, Bucket bucket, BsonArray docs, int levelIndex) {
     BsonDocument metricFields = new BsonDocument();
+    BsonDocument sumResiduals = new BsonDocument();
     List<BsonArray> subBucketDocs = new ArrayList<>();
 
     for (AggregationResult child : bucket.getChildResults()) {
@@ -152,6 +155,9 @@ public abstract class MultiBucketAggregationResult implements AggregationResult 
       if (!childRows.isEmpty()) {
         subBucketDocs.add(childRows);
       }
+      if (child instanceof MetricAggregationResult metric) {
+        metric.appendSumResidual(sumResiduals);
+      }
       BsonDocument metricPartials = child.toIntermediateMetricPartials();
       if (!metricPartials.isEmpty()) {
         IntermediateAggregationMetaField.assertNoReservedFields(metricPartials);
@@ -159,24 +165,39 @@ public abstract class MultiBucketAggregationResult implements AggregationResult 
       }
     }
 
-    // Leaf grouping level: every child is a metric result (empty toIntermediateBson(), partials
-    // only). Nested group children would have contributed non-empty subBucketDocs wire rows.
-    // When a nested group bucket has no leaf wire rows and no metric partials (e.g. an empty
-    // boundary range with an empty inner terms child), omit it from the wire format entirely.
-    // Leaf grouping buckets with metric children still emit even when all partials are absent.
+    // A group with an empty child still needs an intermediate row. Actual leaf buckets
+    // retain the original shape, including leaves with no metric partials.
     if (subBucketDocs.isEmpty()) {
-      if (metricFields.isEmpty() && hasGroupChild(bucket)) {
+      if (hasGroupChild(bucket)) {
+        // An empty child still has a real parent (including a zero-count boundary bucket).
+        docs.add(parentAdjustment(keys, bucket.getDocCount()));
         return;
       }
       docs.add(buildLeafIntermediateDoc(keys, metricFields, bucket.getDocCount()));
+      if (!sumResiduals.isEmpty()) {
+        // A second row lets existing $sum accumulators combine both parts without losing the
+        // residual or changing positional aliases. Count the bucket and average inputs only once.
+        docs.add(buildLeafIntermediateDoc(keys, sumResiduals, 0L));
+      }
       return;
     }
 
     Check.checkState(
         metricFields.isEmpty(), "Metric operators must be defined at the leaf grouping level only");
+    @Var long childCount = 0;
     for (BsonArray subDocs : subBucketDocs) {
-      mergeIntoSubDocs(keys, subDocs, docs);
+      childCount += mergeIntoSubDocs(keys, subDocs, docs);
     }
+    // A child may match no bucket or many buckets. Carry just the difference. Once summed
+    // bottom-up, all rows below this prefix contribute exactly its own population.
+    if (childCount != bucket.getDocCount()) {
+      docs.add(parentAdjustment(keys, bucket.getDocCount() - childCount));
+    }
+  }
+
+  private static BsonDocument parentAdjustment(BsonDocument keys, long count) {
+    return buildLeafIntermediateDoc(keys, new BsonDocument(), count)
+        .append(IntermediateAggregationMetaField.PARENT_ADJUSTMENT, BsonBoolean.TRUE);
   }
 
   private static boolean hasGroupChild(Bucket bucket) {
@@ -197,7 +218,8 @@ public abstract class MultiBucketAggregationResult implements AggregationResult 
     return doc;
   }
 
-  private static void mergeIntoSubDocs(BsonDocument parentKeys, BsonArray subDocs, BsonArray out) {
+  private static long mergeIntoSubDocs(BsonDocument parentKeys, BsonArray subDocs, BsonArray out) {
+    @Var long count = 0;
     for (BsonValue value : subDocs) {
       BsonDocument subDoc = value.asDocument();
       if (subDoc.containsKey(IntermediateAggregationMetaField.GROUP_NAME)) {
@@ -215,6 +237,8 @@ public abstract class MultiBucketAggregationResult implements AggregationResult 
           IntermediateAggregationMetaField.mergeGroupingKeys(parentKeys, childKeys);
       subDoc.put(IntermediateAggregationMetaField.KEYS, mergedKeys);
       out.add(subDoc);
+      count += subDoc.getInt64(IntermediateAggregationMetaField.BUCKET_DOC_COUNT).getValue();
     }
+    return count;
   }
 }

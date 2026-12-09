@@ -30,6 +30,7 @@ _TEST_DEPS = [
     "//src/main/java/com/xgen/mongot/index/lucene/synonym",
     "//src/main/java/com/xgen/mongot/index/lucene/util",
     "//src/main/java/com/xgen/mongot/index/query",
+    "//src/main/java/com/xgen/mongot/index/query/collectors",
     "//src/main/java/com/xgen/mongot/index/query/operators",
     "//src/main/java/com/xgen/mongot/index/query/operators/bound",
     "//src/main/java/com/xgen/mongot/index/query/operators/mql",

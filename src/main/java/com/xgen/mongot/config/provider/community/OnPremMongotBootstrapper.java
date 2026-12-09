@@ -1358,7 +1358,12 @@ public class OnPremMongotBootstrapper {
         cursorConfig,
         indexDefinitionConfig,
         lifecycleConfig,
-        this.featureFlags,
+        config
+            .advancedConfigs()
+            .flatMap(AdvancedConfigs::queryingConfig)
+            .flatMap(CommunityQueryingConfig::binaryShardSortKeys)
+            .map(enabled -> this.featureFlags.withFeature(Feature.BINARY_SHARD_SORT_KEYS, enabled))
+            .orElse(this.featureFlags),
         environmentVariantPerfConfig,
         regularBlockingRequestSettings,
         autoEmbeddingMaterializedViewConfig);

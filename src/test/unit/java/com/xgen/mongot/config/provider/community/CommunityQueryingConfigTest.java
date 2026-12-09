@@ -11,6 +11,7 @@ import com.xgen.mongot.util.bson.parser.Field;
 import com.xgen.mongot.util.bson.parser.PermissiveBsonParseContext;
 import java.util.Map;
 import java.util.Optional;
+import org.bson.BsonBoolean;
 import org.bson.BsonDocument;
 import org.bson.BsonDouble;
 import org.bson.BsonInt32;
@@ -58,13 +59,15 @@ public class CommunityQueryingConfigTest {
     CommunityQueryingConfig original =
         new CommunityQueryingConfig(
             Optional.of(
-                new CommunityQueryingConfig.LuceneConfig(Optional.of(2048), Optional.of(128.0))));
+                new CommunityQueryingConfig.LuceneConfig(Optional.of(2048), Optional.of(128.0))),
+            Optional.of(true));
     assertEquals(original, parse(original.toBson()));
   }
 
   @Test
   public void roundTrip_empty_preservesEmptyBlock() throws BsonParseException {
-    CommunityQueryingConfig original = new CommunityQueryingConfig(Optional.empty());
+    CommunityQueryingConfig original =
+        new CommunityQueryingConfig(Optional.empty(), Optional.empty());
     assertEquals(original, parse(original.toBson()));
   }
 
@@ -123,12 +126,14 @@ public class CommunityQueryingConfigTest {
   public void cliOptionRegistry_traverse_withAllOptions_returnsYamlPaths() {
     RootConfigTestRegistry rootRegistry = new RootConfigTestRegistry();
     var lucene = rootRegistry.advancedConfigs.querying.luceneConfigCliOptionRegistry;
+    rootRegistry.advancedConfigs.querying.binaryShardSortKeys = Optional.of(true);
     lucene.maxClauseLimit = Optional.of(1024);
     lucene.vectorFloorSegmentMB = Optional.of(128.0);
 
     Map<String, BsonValue> cliValues = rootRegistry.traverse();
 
-    assertEquals(2, cliValues.size());
+    assertEquals(3, cliValues.size());
+    assertEquals(BsonBoolean.TRUE, cliValues.get("advancedConfigs.querying.binaryShardSortKeys"));
     assertEquals(
         new BsonInt32(1024), cliValues.get("advancedConfigs.querying.lucene.maxClauseLimit"));
     assertEquals(

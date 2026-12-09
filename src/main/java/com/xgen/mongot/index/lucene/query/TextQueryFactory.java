@@ -202,7 +202,10 @@ class TextQueryFactory {
 
     SafeQueryBuilder synonymQueryBuilder =
         this.queryFactoryContext.synonymQueryBuilder(
-            pq.getPath(), singleQueryContext.getEmbeddedRoot(), synonymMappingName);
+            pq.getPath(),
+            singleQueryContext.getEmbeddedRoot(),
+            synonymMappingName,
+            singleQueryContext.synonyms);
 
     Optional<Query> synonymQuery =
         synonymQueryBuilder
@@ -283,7 +286,10 @@ class TextQueryFactory {
       throws InvalidQueryException {
     Analyzer analyzer =
         this.queryFactoryContext.getSynonymAnalyzer(
-            synonymMappingName, pq.getPath(), singleQueryContext.getEmbeddedRoot());
+            synonymMappingName,
+            pq.getPath(),
+            singleQueryContext.getEmbeddedRoot(),
+            singleQueryContext.synonyms);
 
     try (TokenStream queryGraph =
         analyzer.tokenStream(pq.fieldName(singleQueryContext.getEmbeddedRoot()), pq.getQuery())) {

@@ -21,6 +21,11 @@ public final class IntermediateAggregationMetaField {
   /** Top-level aggregation branch name used to route rows into merge-pipeline facet arms. */
   public static final String GROUP_NAME = PREFIX + "group_name";
 
+  // Positive or negative difference between a parent population and the sum of child populations.
+  // This marker is consumed when TopLevelAggregationResult assigns the row its routing tag.
+  static final String PARENT_ADJUSTMENT = PREFIX + "parentAdjustment";
+  static final String PARENT_TAG_FIELD = "parent";
+
   /** Grouping key path values for one leaf bucket row. */
   public static final String KEYS = PREFIX + "keys";
 

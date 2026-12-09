@@ -1,10 +1,8 @@
 package com.xgen.mongot.index.query.operators.bound;
 
 import com.google.common.base.Objects;
-import com.xgen.mongot.index.lucene.query.pushdown.MqlComparator;
 import com.xgen.mongot.index.query.operators.type.ValueType;
 import com.xgen.mongot.index.query.points.DoublePoint;
-import com.xgen.mongot.index.query.points.LongPoint;
 import com.xgen.mongot.index.query.points.Point;
 import com.xgen.mongot.util.bson.parser.BsonParseContext;
 import com.xgen.mongot.util.bson.parser.BsonParseException;
@@ -38,36 +36,26 @@ public abstract sealed class RangeBound<P extends Point & Comparable<P>>
       boolean upperInclusive)
       throws BsonParseException {
     if (upper.isPresent() && lower.isPresent()) {
-      int order = compareBounds(lower.get(), upper.get());
-      if (order > 0) {
-        context.handleSemanticError("gt/gte must not be greater than lt/lte");
+      int order = lower.get().compareTo(upper.get());
+      if (order == 0
+          && (lower.get().equals(new DoublePoint(Double.NaN))
+              != upper.get().equals(new DoublePoint(Double.NaN)))) {
+        // The native mixed comparison gives a false equality between NaN and any integer.
+        return;
       }
-
-      if (order == 0 && (!lowerInclusive || !upperInclusive)) {
-        if (lower.get().equals(new DoublePoint(Double.NaN))
-            != upper.get().equals(new DoublePoint(Double.NaN))) {
-          // If exactly one of these is NaN, that means compareTo gave a false equality.
-          return;
-        }
-        context.handleSemanticError("bounds must both be inclusive if they are equal");
-      }
+      validateOrder(context, order, lowerInclusive, upperInclusive);
     }
   }
 
-  // Physical number formats have their own point ordering. Validate a mixed native interval
-  // before choosing that representation, preserving the existing NaN and signed-zero rules.
-  private static <P extends Comparable<P>> int compareBounds(P lower, P upper) {
-    if (lower instanceof LongPoint l
-        && upper instanceof DoublePoint d
-        && !Double.isNaN(d.value())) {
-      return MqlComparator.compare(l.toBson().asNumber(), d.toBson().asNumber());
+  static void validateOrder(
+      BsonParseContext context, int order, boolean lowerInclusive, boolean upperInclusive)
+      throws BsonParseException {
+    if (order > 0) {
+      context.handleSemanticError("gt/gte must not be greater than lt/lte");
     }
-    if (lower instanceof DoublePoint d
-        && upper instanceof LongPoint l
-        && !Double.isNaN(d.value())) {
-      return MqlComparator.compare(d.toBson().asNumber(), l.toBson().asNumber());
+    if (order == 0 && (!lowerInclusive || !upperInclusive)) {
+      context.handleSemanticError("bounds must both be inclusive if they are equal");
     }
-    return lower.compareTo(upper);
   }
 
   public abstract ValueType getType();

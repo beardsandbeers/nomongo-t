@@ -449,6 +449,27 @@ public class MinMaxAccumulatorTest extends AggregationTestSupport {
   }
 
   @Test
+  public void tokenExtremaPreserveUtf8OrderAcrossDocumentsAndPartitions() throws Exception {
+    BsonString low = new BsonString("\uE000");
+    BsonString high = new BsonString("\uD800\uDC00");
+    buildMixedPriceIndex(List.of(List.of(high), List.of(low), List.of(high, low)), 1);
+    assertEquals(Optional.of(low), minValue(runTopLevel(minSpec(), newContext())));
+    assertEquals(Optional.of(high), maxValue(runTopLevel(maxSpec(), newContext())));
+    assertEquals(
+        low,
+        merge(
+                new MinAggregationResult("m", Optional.of(high)),
+                new MinAggregationResult("m", Optional.of(low)))
+            .toStandaloneBson());
+    assertEquals(
+        high,
+        merge(
+                new MaxAggregationResult("m", Optional.of(high)),
+                new MaxAggregationResult("m", Optional.of(low)))
+            .toStandaloneBson());
+  }
+
+  @Test
   public void mixedTypes_booleanFalseBeforeTrue() throws Exception {
     buildMixedPriceIndex(List.of(List.of(BsonBoolean.TRUE), List.of(BsonBoolean.FALSE)));
 

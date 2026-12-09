@@ -1,7 +1,9 @@
 package com.xgen.mongot.index.query.collectors;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Maps;
 import com.google.errorprone.annotations.Var;
 import com.xgen.mongot.index.query.operators.AllDocumentsOperator;
 import com.xgen.mongot.index.query.operators.AutocompleteOperator;
@@ -74,7 +76,24 @@ public class DrillSidewaysInfoBuilder {
   public record DrillSidewaysInfo(
       Map<String, Optional<Operator>> facetOperators,
       QueryOptimizationStatus optimizationStatus,
-      Optional<Operator> preFilter) {
+      Optional<Operator> preFilter,
+      Optional<Map<String, List<Integer>>> requiredClauseExclusions,
+      Map<Operator, Operator> rewrittenSources) {
+    public DrillSidewaysInfo(
+        Map<String, Optional<Operator>> facetOperators,
+        QueryOptimizationStatus optimizationStatus,
+        Optional<Operator> preFilter) {
+      this(facetOperators, optimizationStatus, preFilter, Optional.empty(), Map.of());
+    }
+
+    public DrillSidewaysInfo(
+        Map<String, Optional<Operator>> facetOperators,
+        QueryOptimizationStatus optimizationStatus,
+        Optional<Operator> preFilter,
+        Optional<Map<String, List<Integer>>> requiredClauseExclusions) {
+      this(facetOperators, optimizationStatus, preFilter, requiredClauseExclusions, Map.of());
+    }
+
     /** Enum that represents whether Operator is optimizable, generic, or non-drill sideways */
     public enum QueryOptimizationStatus {
       OPTIMIZABLE,
@@ -115,7 +134,6 @@ public class DrillSidewaysInfoBuilder {
         DrillSidewaysInfo.QueryOptimizationStatus.OPTIMIZABLE;
     boolean containsDoesNotAffect = false;
     final Map<String, List<Operator>> operatorsByFacet = new HashMap<>();
-    final Map<String, Optional<Operator>> facetToOperatorForGenericCase = new HashMap<>();
     Optional<List<String>> facetNamesFromParentDoesNotAffect = Optional.of(new ArrayList<>());
 
     List<Operator> preFilterMustClauses = new ArrayList<>();
@@ -201,12 +219,15 @@ public class DrillSidewaysInfoBuilder {
           buildPreFilter(state));
     }
 
-    // Operator is generic, so build facetName->query map to obtain counts for each facet
-    state.facetToOperatorForGenericCase.putAll(
-        GenericDrillSidewaysFacetOperatorBuilder.buildGenericQueryOperatorMap(
-            operator, facetDefinitions.keySet()));
+    // Computed queries construct projections from the effective hit predicate at reader opening.
+    // Materialize the legacy generic projections only when a consumer actually requests them.
+    var legacyProjections =
+        Suppliers.memoize(
+            () ->
+                GenericDrillSidewaysFacetOperatorBuilder.buildGenericQueryOperatorMap(
+                    operator, facetDefinitions.keySet()));
     return new DrillSidewaysInfo(
-        state.facetToOperatorForGenericCase,
+        Maps.asMap(facetDefinitions.keySet(), name -> legacyProjections.get().get(name)),
         DrillSidewaysInfo.QueryOptimizationStatus.GENERIC,
         Optional.empty());
   }

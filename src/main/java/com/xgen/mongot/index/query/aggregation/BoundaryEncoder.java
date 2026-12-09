@@ -53,8 +53,10 @@ final class BoundaryEncoder {
       case INT64 -> value;
       case DOUBLE ->
           isV2
-              ? LuceneDoubleConversionUtils.toMqlIndexedLong(value)
-              : LuceneDoubleConversionUtils.toIndexedLong(value);
+              ? LuceneDoubleConversionUtils.toMqlSortableLong(
+                  LuceneDoubleConversionUtils.ceilingDouble(value))
+              : LuceneDoubleConversionUtils.toLong(
+                  LuceneDoubleConversionUtils.ceilingDouble(value));
     };
   }
 
@@ -80,7 +82,7 @@ final class BoundaryEncoder {
     // without consulting representationOf.
     return lastBoundary.isDouble()
         && representationOf(fieldDefinition) == Representation.INT64
-        && lastBoundary.asDouble().getValue() > Long.MAX_VALUE;
+        && lastBoundary.asDouble().getValue() >= 0x1.0p63;
   }
 
   /** Numeric representation read from the resolved field definition's options. */

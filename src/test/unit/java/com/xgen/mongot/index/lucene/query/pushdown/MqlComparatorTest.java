@@ -40,6 +40,7 @@ public class MqlComparatorTest {
 
   @Test
   public void compareValues() {
+    assertCmp(-1, new BsonString("x\uE000"), new BsonSymbol("x\uD800\uDC00"));
     assertCmp(0, new BsonString("foo"), new BsonSymbol("foo"));
     assertCmp(1, new BsonString("food"), new BsonSymbol("foo"));
   }

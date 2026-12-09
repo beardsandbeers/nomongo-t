@@ -197,8 +197,47 @@ public class FirstLastShardMergeTest {
               }}
             }}
             """),
-        pipeline.get(0));
+        pipeline.stream().filter(stage -> stage.containsKey("$group")).findFirst().orElseThrow());
     assertEquals(new BsonString("$m3"), leafProjection(pipeline, "cheapest"));
+  }
+
+  @Test
+  public void sortComponentsBelongToTheirMetricEvenWhenSiblingNamesOverlap() {
+    for (var names : List.of(List.of("m", "key_m._0"), List.of("price.max", "price"))) {
+      for (var order : List.of(names, names.reversed())) {
+        for (Operator operator : List.of(Operator.FIRST, Operator.LAST)) {
+          var branches =
+              order.stream()
+                  .<AggregationSpec>map(
+                      name ->
+                          new TermsSpec(
+                              "group_" + name,
+                              CITY,
+                              List.of(
+                                  operator == Operator.FIRST
+                                      ? new FirstAggregationSpec(name, PRICE)
+                                      : new LastAggregationSpec(name, PRICE))))
+                  .toList();
+          var tree = new TopAggregationSpec(branches);
+          var aliases = ShardMergeAliasPlan.from(tree, COMPOUND_DIRECTIONS);
+          var pipeline = tree.newShardMergePipelineBuilder(COMPOUND_DIRECTIONS).build("total");
+          for (String name : names) {
+            String key = aliases.wirePartialAlias(FirstLastShardMerge.keyField(operator, name));
+            String has =
+                aliases.wirePartialAlias(FirstLastShardMerge.hasValueField(operator, name));
+            String merged =
+                aliases.wirePartialAlias(ShardMergeWireFields.firstLastMergedField(operator, name));
+            var sort =
+                mergeAccumulator(pipeline, merged)
+                    .getDocument(operator == Operator.FIRST ? "$top" : "$bottom")
+                    .getDocument("sortBy");
+            assertEquals(List.of(has, key + "._0", key + "._1"), List.copyOf(sort.keySet()));
+            assertEquals(1, sort.getInt32(key + "._0").getValue());
+            assertEquals(-1, sort.getInt32(key + "._1").getValue());
+          }
+        }
+      }
+    }
   }
 
   /** The same key read from the other end: {@code last} wants the bottom document under it. */
@@ -275,12 +314,12 @@ public class FirstLastShardMergeTest {
                 "_id": {"$getField": {"field": "k0",
                   "input": {"$getField": {"field": "keys", "input": "$_id"}}}},
                 "count_value": {"$sum": "$count_value"},
-                "_rows": {"$push": {
+                "_rows": {"$push": {"$cond": [{"$ne": [{"$type": {"$getField": {"field": "k1", "input": {"$getField": {"field": "keys", "input": "$_id"}}}}}, "missing"]}, {
                   "k1": {"$getField": {"field": "k1",
                     "input": {"$getField": {"field": "keys", "input": "$_id"}}}},
                   "count_value": "$count_value",
                   "m3": "$m3"
-                }}
+                }, "$$REMOVE"]}}
               }},
               {"$project": {
                 "_id": "$_id",
@@ -296,7 +335,14 @@ public class FirstLastShardMergeTest {
               }}
             ]
             """);
-    assertEquals(expectedByCityArm, pipeline.get(1).getDocument("$facet").getArray("f0"));
+    assertEquals(
+        expectedByCityArm,
+        pipeline.stream()
+            .filter(stage -> stage.containsKey("$facet"))
+            .findFirst()
+            .orElseThrow()
+            .getDocument("$facet")
+            .getArray("f0"));
   }
 
   private static List<BsonDocument> pipelineFor(AggregationSpec leaf, List<Integer> directions) {
@@ -306,11 +352,22 @@ public class FirstLastShardMergeTest {
   }
 
   private static BsonDocument mergeAccumulator(List<BsonDocument> pipeline, String field) {
-    return pipeline.get(0).getDocument("$group").getDocument(field);
+    return pipeline.stream()
+        .filter(stage -> stage.containsKey("$group"))
+        .findFirst()
+        .orElseThrow()
+        .getDocument("$group")
+        .getDocument(field);
   }
 
   private static BsonValue leafProjection(List<BsonDocument> pipeline, String name) {
-    BsonArray arm = pipeline.get(1).getDocument("$facet").getArray("f0");
+    BsonArray arm =
+        pipeline.stream()
+            .filter(stage -> stage.containsKey("$facet"))
+            .findFirst()
+            .orElseThrow()
+            .getDocument("$facet")
+            .getArray("f0");
     return arm.get(arm.size() - 1).asDocument().getDocument("$project").get(name);
   }
 

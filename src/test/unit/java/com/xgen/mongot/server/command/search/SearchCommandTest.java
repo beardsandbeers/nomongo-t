@@ -11,6 +11,7 @@ import static com.xgen.testing.mongot.mock.index.IndexGeneration.mockIndexGenera
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -33,6 +34,7 @@ import com.xgen.mongot.cursor.MongotCursorNotFoundException;
 import com.xgen.mongot.cursor.MongotCursorResultInfo;
 import com.xgen.mongot.cursor.QueryBatchTimerRecorder;
 import com.xgen.mongot.cursor.SearchCursorInfo;
+import com.xgen.mongot.cursor.batch.QueryCursorOptions;
 import com.xgen.mongot.cursor.serialization.MongotCursorBatch;
 import com.xgen.mongot.cursor.serialization.MongotCursorResult;
 import com.xgen.mongot.cursor.serialization.MongotIntermediateCursorBatch;
@@ -123,6 +125,7 @@ import org.junit.experimental.theories.DataPoints;
 import org.junit.experimental.theories.Theories;
 import org.junit.experimental.theories.Theory;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
 @RunWith(Theories.class)
@@ -347,29 +350,37 @@ public class SearchCommandTest {
 
   @Test
   public void testValidIndexIntermediate() throws Exception {
-    SearchCommand command =
-        new SearchCommand(
-            new SearchCommand.Metrics(mockMetricsFactory()),
-            getCursorManager(),
-            new DefaultIndexCatalog(),
-            new InitializedIndexCatalog(),
-            new IncompatibleIndexes(TestMeterRegistry.get()),
-            SearchCommandDefinitionBuilder.builder()
-                .db(DATABASE_NAME)
-                .collectionName(COLLECTION_NAME)
-                .collectionUuid(COLLECTION_UUID)
-                .query(VALID_OPERATOR_QUERY)
-                .intermediate(1)
-                .build(),
-            BOOTSTRAPPER_METADATA,
-            CursorConfig.DEFAULT_BSON_SIZE_SOFT_LIMIT,
-            () -> null);
+    for (int version : List.of(1, 2)) {
+      var manager = getCursorManager();
+      SearchCommand command =
+          new SearchCommand(
+              new SearchCommand.Metrics(mockMetricsFactory()),
+              manager,
+              new DefaultIndexCatalog(),
+              new InitializedIndexCatalog(),
+              new IncompatibleIndexes(TestMeterRegistry.get()),
+              SearchCommandDefinitionBuilder.builder()
+                  .db(DATABASE_NAME)
+                  .collectionName(COLLECTION_NAME)
+                  .collectionUuid(COLLECTION_UUID)
+                  .query(VALID_OPERATOR_QUERY)
+                  .intermediate(version)
+                  .build(),
+              BOOTSTRAPPER_METADATA,
+              CursorConfig.DEFAULT_BSON_SIZE_SOFT_LIMIT,
+              () -> null);
 
-    BsonDocument result = command.run();
-    BsonDocument expected = mockIntermediateMongotCursorBatch().toBson();
-    Assert.assertEquals(expected, result);
-    Assert.assertEquals(
-        Arrays.asList(MOCK_SEARCH_CURSOR_ID, MOCK_META_CURSOR_ID), command.getCreatedCursorIds());
+      BsonDocument result = command.run();
+      BsonDocument expected = mockIntermediateMongotCursorBatch().toBson();
+      Assert.assertEquals(expected, result);
+      Assert.assertEquals(
+          Arrays.asList(MOCK_SEARCH_CURSOR_ID, MOCK_META_CURSOR_ID), command.getCreatedCursorIds());
+      var options = ArgumentCaptor.forClass(QueryCursorOptions.class);
+      verify(manager)
+          .newIntermediateCursors(
+              any(), any(), any(), any(), any(), eq(version), options.capture(), any(), any());
+      Assert.assertEquals(version == 2, options.getValue().binaryShardSortKeys());
+    }
   }
 
   /** Builds a BsonArray containing one document whose serialized size is exactly {@code size}. */

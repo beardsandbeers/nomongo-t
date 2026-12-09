@@ -24,6 +24,7 @@ import com.xgen.mongot.index.VectorSearchResult;
 import com.xgen.mongot.index.analyzer.AnalyzerRegistry;
 import com.xgen.mongot.index.definition.SearchFieldDefinitionResolver;
 import com.xgen.mongot.index.definition.SearchIndexDefinition;
+import com.xgen.mongot.index.lucene.GenericDrillSidewaysFactory.FacetQuery;
 import com.xgen.mongot.index.lucene.LuceneAggregationSearchManager.AggregationQueryInfo;
 import com.xgen.mongot.index.lucene.LuceneFacetCollectorSearchManager.FacetCollectorQueryInfo;
 import com.xgen.mongot.index.lucene.LuceneSearchManager.QueryInfo;
@@ -59,12 +60,12 @@ import com.xgen.mongot.index.query.collectors.AggregationFacetDefinition;
 import com.xgen.mongot.index.query.collectors.AggregationValidator;
 import com.xgen.mongot.index.query.collectors.Collector;
 import com.xgen.mongot.index.query.collectors.DrillSidewaysInfoBuilder;
-import com.xgen.mongot.index.query.collectors.DrillSidewaysInfoBuilder.DrillSidewaysInfo;
 import com.xgen.mongot.index.query.collectors.DrillSidewaysInfoBuilder.DrillSidewaysInfo.QueryOptimizationStatus;
 import com.xgen.mongot.index.query.collectors.FacetCollector;
 import com.xgen.mongot.index.query.collectors.FacetDefinition;
 import com.xgen.mongot.index.query.counts.Count;
 import com.xgen.mongot.index.query.operators.AllDocumentsOperator;
+import com.xgen.mongot.index.query.operators.CompoundOperator;
 import com.xgen.mongot.index.query.operators.JoinField;
 import com.xgen.mongot.index.query.operators.Operator;
 import com.xgen.mongot.index.query.sort.SequenceToken;
@@ -80,12 +81,15 @@ import com.xgen.mongot.util.concurrent.LockGuard;
 import com.xgen.mongot.util.concurrent.NamedExecutorService;
 import java.io.IOException;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.facet.DrillSideways.DrillSidewaysResult;
 import org.apache.lucene.facet.FacetsCollector;
@@ -99,7 +103,7 @@ import org.apache.lucene.internal.hppc.LongHashSet;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.CollectionStatistics;
-import org.apache.lucene.search.MatchAllDocsQuery;
+import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.SimpleCollector;
 import org.apache.lucene.search.Sort;
@@ -304,7 +308,7 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
       BsonDocument predicate,
       boolean vector,
       boolean all,
-      java.util.function.Supplier<DocumentIdConsumer> consumers,
+      Supplier<DocumentIdConsumer> consumers,
       Runnable check)
       throws IOException, ReaderClosedException, InvalidQueryException {
     return collectDocumentIds(
@@ -315,7 +319,7 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
       BsonDocument predicate,
       boolean vector,
       boolean all,
-      java.util.function.Supplier<DocumentIdConsumer> consumers,
+      Supplier<DocumentIdConsumer> consumers,
       Runnable check,
       Optional<NamedExecutorService> executor)
       throws IOException, ReaderClosedException, InvalidQueryException {
@@ -360,8 +364,8 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
                 QueryOptimizationFlags.DEFAULT_OPTIONS);
         var selected =
             new org.apache.lucene.search.BooleanQuery.Builder()
-                .add(query, org.apache.lucene.search.BooleanClause.Occur.FILTER)
-                .add(roots, org.apache.lucene.search.BooleanClause.Occur.FILTER)
+                .add(query, BooleanClause.Occur.FILTER)
+                .add(roots, BooleanClause.Occur.FILTER)
                 .build();
         return LuceneDocumentIdCollector.collect(searcher, selected, consumers, check, executor);
       }
@@ -723,13 +727,23 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
     }
   }
 
+  private static QueryOptimizationFlags flagsForOpening(
+      Query query, QueryOptimizationFlags suppliedFlags) {
+    return query instanceof CollectorQuery cq
+            && cq.hasFacetExclusions()
+            && cq.computedFields().isPresent()
+        ? suppliedFlags.forFacetOpening()
+        : suppliedFlags;
+  }
+
   private SearchProducerAndMetaResults query(
       Query query,
       LuceneIndexSearcherReference searcherReference,
       QueryCursorOptions queryCursorOptions,
       BatchSizeStrategy batchSizeStrategy,
-      QueryOptimizationFlags queryOptimizationFlags)
+      QueryOptimizationFlags suppliedFlags)
       throws InvalidQueryException, IOException, InterruptedException {
+    var queryOptimizationFlags = flagsForOpening(query, suppliedFlags);
 
     LuceneIndexSearcher indexSearcher = searcherReference.getIndexSearcher();
     return switch (query) {
@@ -810,7 +824,12 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
         trackIndexSortMetrics(luceneSort, indexSort);
 
         luceneQuery =
-            maybeDisableBulkScorerForSort(luceneQuery, luceneSort, this.dynamicFeatureFlagRegistry);
+            prepareSortedHitQuery(
+                luceneQuery,
+                luceneSort,
+                indexSearcher,
+                this.dynamicFeatureFlagRegistry,
+                computed.isPresent() && !queryOptimizationFlags.omitSearchDocumentResults());
 
         yield switch (searchQuery) {
           case OperatorQuery operatorQuery ->
@@ -880,8 +899,10 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
       LuceneIndexSearcherReference searcherReference,
       QueryCursorOptions queryCursorOptions,
       BatchSizeStrategy batchSizeStrategy,
-      QueryOptimizationFlags queryOptimizationFlags)
+      QueryOptimizationFlags suppliedFlags)
       throws InvalidQueryException, IOException, InterruptedException {
+    var queryOptimizationFlags = flagsForOpening(query, suppliedFlags);
+
     var computed = bindComputed(query);
     Operator operator = getOperator(query);
     LuceneIndexSearcher indexSearcher = searcherReference.getIndexSearcher();
@@ -941,7 +962,12 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
     trackIndexSortMetrics(luceneSort, indexSort);
 
     luceneQuery =
-        maybeDisableBulkScorerForSort(luceneQuery, luceneSort, this.dynamicFeatureFlagRegistry);
+        prepareSortedHitQuery(
+            luceneQuery,
+            luceneSort,
+            indexSearcher,
+            this.dynamicFeatureFlagRegistry,
+            computed.isPresent() && !queryOptimizationFlags.omitSearchDocumentResults());
 
     return switch (query) {
       case OperatorQuery operatorQuery ->
@@ -1153,7 +1179,7 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
    * already-built spec.
    */
   private LuceneAggregationPlanResolver.AggregationPlan resolveValidatedAggregationPlan(
-      AggregationCollector aggregationCollector, CollectorQuery query)
+      AggregationCollector aggregationCollector, CollectorQuery query, QueryOptimizationFlags flags)
       throws InvalidQueryException {
     try {
       AggregationValidator.validateAggregationQuery(
@@ -1161,9 +1187,17 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
           this.facetContext.getFieldDefinitionResolver(),
           query.returnScope().map(ReturnScope::path),
           this.featureFlags.isEnabled(Feature.SEARCH_AGGREGATION));
+      if (aggregationCollector.hasFacetExclusions() && drillSidewaysEnabled(flags)) {
+        throw new InvalidQueryException(
+            "doesNotAffect cannot be combined with aggregation metrics or nested facets.");
+      }
+      var scope = query.returnScope().map(ReturnScope::path);
+      for (var facet : aggregationCollector.facets().values()) {
+        this.facetContext.validateAggregationGroup(facet, scope);
+      }
       LuceneAggregationPlanResolver.AggregationPlan aggregationPlan =
           LuceneAggregationPlanResolver.resolveAggregationPlan(
-              this.facetContext, aggregationCollector, query.returnStoredSource());
+              this.facetContext, aggregationCollector, query.returnStoredSource(), scope);
       if (enforceRequestedBucketLimit()) {
         AggregationValidator.validateRequestedBuckets(aggregationPlan.rootSpec());
       }
@@ -1186,6 +1220,35 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
     }
   }
 
+  private boolean drillSidewaysEnabled(QueryOptimizationFlags flags) {
+    return flags
+        .partitionDrillSidewaysGate()
+        .map(BooleanSupplier::getAsBoolean)
+        .orElseGet(
+            () ->
+                this.dynamicFeatureFlagRegistry.evaluateClusterInvariant(
+                    DynamicFeatureFlags.DRILL_SIDEWAYS_FACETING.getName(),
+                    DynamicFeatureFlags.DRILL_SIDEWAYS_FACETING.getFallback()));
+  }
+
+  private Optional<FacetCollector> drillSidewaysCollector(
+      FacetCollector facet,
+      org.apache.lucene.search.Query hitQuery,
+      boolean hasComputedFields,
+      QueryOptimizationFlags flags)
+      throws InvalidQueryException {
+    if (facet.drillSidewaysInfo().isEmpty() || !drillSidewaysEnabled(flags)) {
+      return Optional.empty();
+    }
+    rejectScopedFacetsWithDrillSideways(facet);
+    // The optimized collector reconstructs a drill-down query and uses it to select hits.
+    // Computed predicates need the original nested thresholds and gates for hits and facet counts.
+    return Optional.of(
+        hasComputedFields && LuceneSearchQueryFactoryDistributor.hasComputedPredicate(hitQuery)
+            ? facet.withGenericDrillSideways(Explain.isEnabled())
+            : facet);
+  }
+
   @VisibleForTesting
   SearchProducerAndMetaResults collectorQuery(
       CollectorQuery query,
@@ -1205,27 +1268,15 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
       case FacetCollector facetCollector -> {
         this.facetContext.validateQuery(facetCollector, query.returnScope());
 
-        @Var Optional<DrillSidewaysInfo> drillSidewaysInfo = Optional.empty();
-
-        // Check the dynamic feature flag
-        boolean drillSidewaysEnabled =
-            this.dynamicFeatureFlagRegistry.evaluateClusterInvariant(
-                DynamicFeatureFlags.DRILL_SIDEWAYS_FACETING.getName(),
-                DynamicFeatureFlags.DRILL_SIDEWAYS_FACETING.getFallback());
-
-        if (drillSidewaysEnabled) {
-          drillSidewaysInfo = facetCollector.drillSidewaysInfo();
-        }
-
-        if (drillSidewaysInfo.isPresent()) {
-          // Scoped facets are computed independently of the main operator, so they must not be
-          // routed through the drill-sideways path (which would bypass the scoped counter and its
-          // feature-flag gate, silently producing document-indexed counts). Reject the combination.
-          rejectScopedFacetsWithDrillSideways(facetCollector);
-          QueryOptimizationStatus optimizationStatus = drillSidewaysInfo.get().optimizationStatus();
+        var plannedFacet =
+            drillSidewaysCollector(
+                facetCollector, luceneQuery, computed.isPresent(), queryOptimizationFlags);
+        if (plannedFacet.isPresent()) {
+          var facet = plannedFacet.get();
+          var optimizationStatus = facet.drillSidewaysInfo().orElseThrow().optimizationStatus();
           if (optimizationStatus == QueryOptimizationStatus.GENERIC) {
             return genericDrillSidewaysQuery(
-                facetCollector,
+                facet,
                 query,
                 luceneQuery,
                 searcherReference,
@@ -1236,10 +1287,11 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
                 searchAfter,
                 queryCursorOptions,
                 query.returnScope(),
-                queryOptimizationFlags);
+                queryOptimizationFlags,
+                computed);
           } else if (optimizationStatus == QueryOptimizationStatus.OPTIMIZABLE) {
             return optimizedDrillSidewaysFacetCollectorQuery(
-                facetCollector,
+                facet,
                 query,
                 luceneQuery,
                 searcherReference,
@@ -1284,6 +1336,172 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
         queryOptimizationFlags);
   }
 
+  private record FacetHit(
+      org.apache.lucene.search.Query predicate,
+      Optional<LuceneUnifiedHighlighter> highlighter,
+      Optional<LuceneScoreDetailsManager> details) {}
+
+  private FacetHit groupedFacetHit(
+      FacetCollector facet,
+      CollectorQuery query,
+      LuceneIndexSearcherReference reference,
+      QueryOptimizationFlags flags,
+      Optional<ComputedBinding> computed,
+      Optional<Sort> sort,
+      FacetHit original)
+      throws InvalidQueryException, IOException {
+    if (computed.isEmpty() || facet.operator() == ((FacetCollector) query.collector()).operator()) {
+      return original;
+    }
+    var searcher = reference.getIndexSearcher();
+    var hit =
+        Explain.isEnabled()
+            ? this.queryFactory.createSearchExplainQuery(
+                facet.operator(),
+                searcher.getIndexReader(),
+                query.returnScope(),
+                flags,
+                reference.getTermSelection(),
+                computed,
+                Optional.of(getOperator(query)),
+                facet.drillSidewaysInfo().orElseThrow().rewrittenSources())
+            : this.queryFactory.createQuery(
+                facet.operator(),
+                searcher.getIndexReader(),
+                query.returnScope(),
+                flags,
+                reference.getTermSelection(),
+                computed);
+    var highlighter =
+        this.highlighterContext.getHighlighterIfPresent(
+            searcher,
+            query.highlight(),
+            hit,
+            getOperator(query),
+            query.returnScope(),
+            flags,
+            path -> !computed.get().hides(path, query.returnScope().map(ReturnScope::path)));
+    var details =
+        LuceneScoreDetailsManager.getScoreDetailsManagerIfPresent(query.scoreDetails(), hit, flags);
+    return new FacetHit(
+        prepareSortedHitQuery(
+            hit,
+            sort,
+            searcher,
+            this.dynamicFeatureFlagRegistry,
+            !flags.omitSearchDocumentResults()),
+        highlighter,
+        details);
+  }
+
+  // The facet search owns the transient BooleanQuery. The opening plan shares compiled clauses.
+  private static org.apache.lucene.search.Query projectRequiredClauses(
+      BooleanQuery full, List<Integer> excluded, boolean constantScore) {
+    var builder = new BooleanQuery.Builder();
+    builder.setMinimumNumberShouldMatch(full.getMinimumNumberShouldMatch());
+    @Var int next = 0;
+    for (int i = 0; i < full.clauses().size(); i++) {
+      if (next < excluded.size() && i == excluded.get(next)) {
+        next++;
+      } else {
+        builder.add(full.clauses().get(i));
+      }
+    }
+    var selected = builder.build();
+    return constantScore ? new ConstantScoreQuery(selected) : selected;
+  }
+
+  private Map<String, FacetQuery> compileFacetQueries(
+      FacetCollector collector,
+      LuceneIndexSearcherReference reference,
+      Optional<ReturnScope> returnScope,
+      QueryOptimizationFlags flags,
+      Optional<ComputedBinding> computed)
+      throws IOException, InvalidQueryException {
+    var searcher = reference.getIndexSearcher();
+    var exclusions = collector.drillSidewaysInfo().orElseThrow().requiredClauseExclusions();
+    var compiled = new IdentityHashMap<Operator, org.apache.lucene.search.Query>();
+    if (exclusions.isPresent() && computed.isPresent()) {
+      QueryCancellation.check();
+      var full =
+          this.queryFactory.createQuery(
+              collector.operator(),
+              searcher.getIndexReader(),
+              returnScope,
+              flags,
+              reference.getTermSelection(),
+              computed);
+      compiled.put(collector.operator(), full);
+      var unwrapped = full instanceof ConstantScoreQuery constant ? constant.getQuery() : full;
+      // Preserve the compiler's exact flat clause order and scoring/rewrite mode. If compilation
+      // changes the shape, the ordinary projection compiler below is authoritative.
+      var compound = (CompoundOperator) collector.operator();
+      int filters = compound.filter().operators().size();
+      int required = filters + compound.must().operators().size();
+      if (unwrapped instanceof BooleanQuery conjunction
+          && conjunction.clauses().size() >= required
+          && conjunction.clauses().subList(0, filters).stream()
+              .allMatch(clause -> clause.occur() == BooleanClause.Occur.FILTER)
+          && conjunction.clauses().subList(filters, required).stream()
+              .allMatch(clause -> clause.occur() == BooleanClause.Occur.MUST)
+          && conjunction.clauses().subList(required, conjunction.clauses().size()).stream()
+              .noneMatch(BooleanClause::isRequired)) {
+        var predicates = new HashMap<String, Supplier<org.apache.lucene.search.Query>>();
+        var uses = new HashMap<List<Integer>, Integer>();
+        exclusions.get().values().forEach(positions -> uses.merge(positions, 1, Integer::sum));
+        var suppliers = new HashMap<List<Integer>, Supplier<org.apache.lucene.search.Query>>();
+        for (String name : collector.facetDefinitions().keySet()) {
+          QueryCancellation.check();
+          var positions = exclusions.get().getOrDefault(name, List.of());
+          var supplier =
+              suppliers.computeIfAbsent(
+                  positions,
+                  key ->
+                      key.isEmpty()
+                          ? () -> full
+                          : GenericDrillSidewaysFactory.forAliases(
+                              uses.get(key),
+                              () ->
+                                  projectRequiredClauses(
+                                      conjunction, key, full instanceof ConstantScoreQuery)));
+          predicates.put(name, supplier);
+        }
+        return GenericDrillSidewaysFactory.fromPredicates(
+            predicates, collector, searcher, this.facetContext, returnScope);
+      }
+    }
+    var predicates = new HashMap<String, org.apache.lucene.search.Query>();
+    var compactPredicates = new HashMap<List<Integer>, org.apache.lucene.search.Query>();
+    var operators = collector.drillSidewaysInfo().orElseThrow().facetOperators();
+    for (String name : operators.keySet()) {
+      QueryCancellation.check();
+      var key = exclusions.map(positions -> positions.getOrDefault(name, List.of()));
+      if (key.isPresent() && compactPredicates.containsKey(key.get())) {
+        predicates.put(name, compactPredicates.get(key.get()));
+        continue;
+      }
+      var operator = operators.get(name).orElse(AllDocumentsOperator.INSTANCE);
+      @Var var predicate = compiled.get(operator);
+      if (predicate == null) {
+        predicate =
+            this.queryFactory.createQuery(
+                operator,
+                searcher.getIndexReader(),
+                returnScope,
+                flags,
+                reference.getTermSelection(),
+                computed);
+        compiled.put(operator, predicate);
+      }
+      if (key.isPresent()) {
+        compactPredicates.put(key.get(), predicate);
+      }
+      predicates.put(name, predicate);
+    }
+    return GenericDrillSidewaysFactory.from(
+        predicates, collector, searcher, this.facetContext, returnScope);
+  }
+
   @VisibleForTesting
   SearchProducerAndMetaResults genericDrillSidewaysQuery(
       FacetCollector facetCollector,
@@ -1297,41 +1515,28 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
       Optional<SequenceToken> searchAfter,
       QueryCursorOptions queryCursorOptions,
       Optional<ReturnScope> returnScope,
-      QueryOptimizationFlags queryOptimizationFlags)
+      QueryOptimizationFlags queryOptimizationFlags,
+      Optional<ComputedBinding> computed)
       throws IOException, InvalidQueryException {
-    var computed = bindComputed(query);
-
-    DrillSidewaysInfo drillSidewaysInfo = facetCollector.drillSidewaysInfo().get();
-    Map<String, Optional<Operator>> facetToOperator = drillSidewaysInfo.facetOperators();
-    Map<String, org.apache.lucene.search.Query> facetToFacetQueries = new HashMap<>();
-    for (String facet : facetToOperator.keySet()) {
-      Optional<Operator> operator = facetToOperator.get(facet);
-      org.apache.lucene.search.Query facetQuery =
-          operator.isPresent()
-              ? this.queryFactory.createQuery(
-                  operator.get(),
-                  searcherReference.getIndexSearcher().getIndexReader(),
-                  returnScope,
-                  queryOptimizationFlags,
-                  searcherReference.getTermSelection(),
-                  computed)
-              : new MatchAllDocsQuery();
-      facetToFacetQueries.put(facet, facetQuery);
-    }
-    Map<String, LuceneDrillSideways> facetToDrillSidewaysFacetQueries =
-        GenericDrillSidewaysFactory.from(
-            facetToFacetQueries,
+    var hit =
+        groupedFacetHit(
             facetCollector,
-            searcherReference.getIndexSearcher(),
-            this.facetContext,
-            returnScope);
+            query,
+            searcherReference,
+            queryOptimizationFlags,
+            computed,
+            luceneSort,
+            new FacetHit(luceneQuery, unifiedHighlighter, scoreDetailsManager));
+    var facetToDrillSidewaysFacetQueries =
+        compileFacetQueries(
+            facetCollector, searcherReference, returnScope, queryOptimizationFlags, computed);
 
     LuceneSearchManager<
             LuceneFacetGenericDrillSidewaysSearchManager
                 .GenericDrillSidewaysResultFacetCollectorQueryInfo>
         facetSearchManager =
             this.luceneSearchManagerFactory.newFacetGenericDrillSidewaysCollectorManager(
-                luceneQuery,
+                hit.predicate(),
                 facetToDrillSidewaysFacetQueries,
                 luceneSort,
                 searchAfter,
@@ -1345,13 +1550,15 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
     return new SearchProducerAndMetaResults(
         searchBatchProducer(
             query,
-            facetSearchManager,
+            // Refills use only the hit predicate. Release compiled facet projections after opening.
+            this.luceneSearchManagerFactory.newFacetCollectorManager(
+                hit.predicate(), luceneSort, searchAfter),
             collectorQueryInfo.topDocs,
             collectorQueryInfo.luceneExhausted,
             batchSizeStrategy,
             searcherReference,
-            unifiedHighlighter,
-            scoreDetailsManager,
+            hit.highlighter(),
+            hit.details(),
             queryCursorOptions,
             queryOptimizationFlags),
         this.metaResultsBuilder.buildDrillSidewaysFacetMetaResults(
@@ -1359,6 +1566,26 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
             collectorQueryInfo.topDocs,
             query,
             facetName -> Optional.ofNullable(collectorQueryInfo.facetResults.get(facetName))));
+  }
+
+  private org.apache.lucene.search.Query drillSidewaysBaseQuery(
+      FacetCollector collector,
+      LuceneIndexSearcherReference reference,
+      Optional<ReturnScope> returnScope,
+      QueryOptimizationFlags flags,
+      Optional<ComputedBinding> computed)
+      throws IOException, InvalidQueryException {
+    var preFilter = collector.drillSidewaysInfo().orElseThrow().preFilter();
+    var base =
+        this.queryFactory.createQuery(
+            preFilter.orElse(AllDocumentsOperator.INSTANCE),
+            reference.getIndexSearcher().getIndexReader(),
+            returnScope,
+            flags,
+            reference.getTermSelection(),
+            computed);
+    // The implicit base contributes the same constant score to every document in the return scope.
+    return preFilter.isEmpty() ? new ConstantScoreQuery(base) : base;
   }
 
   @VisibleForTesting
@@ -1403,16 +1630,9 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
       throw new IllegalStateException("facetCollector.drillSidewaysInfo() is not present.");
     }
 
-    org.apache.lucene.search.Query baseQuery =
-        facetCollector.drillSidewaysInfo().get().preFilter().isPresent()
-            ? this.queryFactory.createQuery(
-                facetCollector.drillSidewaysInfo().get().preFilter().get(),
-                searcherReference.getIndexSearcher().getIndexReader(),
-                returnScope,
-                queryOptimizationFlags,
-                searcherReference.getTermSelection(),
-                computed)
-            : new MatchAllDocsQuery();
+    var baseQuery =
+        drillSidewaysBaseQuery(
+            facetCollector, searcherReference, returnScope, queryOptimizationFlags, computed);
 
     var luceneDrillSideways =
         OptimizedDrillSidewaysFactory.from(
@@ -1514,8 +1734,9 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
       Optional<ComputedBinding> computed)
       throws IOException, InterruptedException, InvalidQueryException {
     LuceneAggregationPlanResolver.AggregationPlan aggregationPlan =
-        resolveValidatedAggregationPlan(aggregationCollector, query);
-    validateAggregationBucketLimit(aggregationCollector, searcherReference);
+        resolveValidatedAggregationPlan(aggregationCollector, query, queryOptimizationFlags);
+    validateAggregationBucketLimit(
+        aggregationCollector, searcherReference, query.returnScope().map(ReturnScope::path));
     // Always 0 here: a partitioned index routes aggregation through
     // intermediateAggregationCollectorQuery instead, so this path only ever serves a
     // single-partition index.
@@ -1536,7 +1757,8 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
             this.indexPartitionId,
             // This result is never count-merged with another, so the reduce may prune to top-N
             // before resolving terms.
-            /* applyLimitOnReduce= */ true);
+            /* applyLimitOnReduce= */ true,
+            queryOptimizationFlags.omitSearchDocumentResults() && computed.isPresent());
 
     AggregationQueryInfo collectorQueryInfo =
         aggregationSearchManager.initialSearch(
@@ -1601,8 +1823,9 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
       Optional<ComputedBinding> computed)
       throws IOException, InterruptedException, InvalidQueryException {
     LuceneAggregationPlanResolver.AggregationPlan aggregationPlan =
-        resolveValidatedAggregationPlan(aggregationCollector, query);
-    validateAggregationBucketLimit(aggregationCollector, searcherReference);
+        resolveValidatedAggregationPlan(aggregationCollector, query, queryOptimizationFlags);
+    validateAggregationBucketLimit(
+        aggregationCollector, searcherReference, query.returnScope().map(ReturnScope::path));
     // The reader's own partition, since a partitioned index has one reader per partition and
     // fans out over them. first/last need it because doc ids only order documents within a
     // single partition.
@@ -1623,7 +1846,8 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
             this.indexPartitionId,
             // Intermediate results are count-merged across partitions or shards afterwards, so
             // they must carry full cardinality.
-            /* applyLimitOnReduce= */ false);
+            /* applyLimitOnReduce= */ false,
+            queryOptimizationFlags.omitSearchDocumentResults() && computed.isPresent());
 
     AggregationQueryInfo collectorQueryInfo =
         aggregationSearchManager.initialSearch(
@@ -1714,28 +1938,16 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
     switch (query.collector()) {
       case FacetCollector facetCollector -> {
         this.facetContext.validateQuery(facetCollector, query.returnScope());
-        @Var Optional<DrillSidewaysInfo> drillSidewaysInfo = Optional.empty();
-
-        // Check the dynamic feature flag
-        boolean drillSidewaysEnabled =
-            this.dynamicFeatureFlagRegistry.evaluateClusterInvariant(
-                DynamicFeatureFlags.DRILL_SIDEWAYS_FACETING.getName(),
-                DynamicFeatureFlags.DRILL_SIDEWAYS_FACETING.getFallback());
-
-        if (drillSidewaysEnabled) {
-          drillSidewaysInfo = facetCollector.drillSidewaysInfo();
-        }
-
-        if (drillSidewaysInfo.isPresent()) {
-          // Scoped facets are computed independently of the main operator, so they must not be
-          // routed through the drill-sideways path (which would bypass the scoped counter and its
-          // feature-flag gate, silently producing document-indexed counts). Reject the combination.
-          rejectScopedFacetsWithDrillSideways(facetCollector);
-          QueryOptimizationStatus optimizationStatus = drillSidewaysInfo.get().optimizationStatus();
+        var plannedFacet =
+            drillSidewaysCollector(
+                facetCollector, luceneQuery, computed.isPresent(), queryOptimizationFlags);
+        if (plannedFacet.isPresent()) {
+          var facet = plannedFacet.get();
+          var optimizationStatus = facet.drillSidewaysInfo().orElseThrow().optimizationStatus();
 
           if (optimizationStatus == QueryOptimizationStatus.OPTIMIZABLE) {
             return optimizedDrillSidewaysIntermediateQuery(
-                facetCollector,
+                facet,
                 query,
                 luceneQuery,
                 searcherReference,
@@ -1749,7 +1961,7 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
                 queryOptimizationFlags);
           } else if (optimizationStatus == QueryOptimizationStatus.GENERIC) {
             return genericDrillSidewaysIntermediateQuery(
-                facetCollector,
+                facet,
                 query,
                 luceneQuery,
                 searcherReference,
@@ -1760,7 +1972,8 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
                 searchAfter,
                 queryCursorOptions,
                 query.returnScope(),
-                queryOptimizationFlags);
+                queryOptimizationFlags,
+                computed);
           }
         }
       }
@@ -1805,40 +2018,28 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
       Optional<SequenceToken> searchAfter,
       QueryCursorOptions queryCursorOptions,
       Optional<ReturnScope> returnScope,
-      QueryOptimizationFlags queryOptimizationFlags)
+      QueryOptimizationFlags queryOptimizationFlags,
+      Optional<ComputedBinding> computed)
       throws IOException, InvalidQueryException, InterruptedException {
-    var computed = bindComputed(query);
-    Map<String, Optional<Operator>> facetOperators =
-        facetCollector.drillSidewaysInfo().get().facetOperators();
-    Map<String, org.apache.lucene.search.Query> facetQueries = new HashMap<>();
-    for (String key : facetOperators.keySet()) {
-      Optional<Operator> operator = facetOperators.get(key);
-      org.apache.lucene.search.Query facetQuery =
-          operator.isPresent()
-              ? this.queryFactory.createQuery(
-                  operator.get(),
-                  searcherReference.getIndexSearcher().getIndexReader(),
-                  returnScope,
-                  queryOptimizationFlags,
-                  searcherReference.getTermSelection(),
-                  computed)
-              : new MatchAllDocsQuery();
-      facetQueries.put(key, facetQuery);
-    }
-    Map<String, LuceneDrillSideways> facetToLuceneDrillSideways =
-        GenericDrillSidewaysFactory.from(
-            facetQueries,
+    var hit =
+        groupedFacetHit(
             facetCollector,
-            searcherReference.getIndexSearcher(),
-            this.facetContext,
-            returnScope);
+            query,
+            searcherReference,
+            queryOptimizationFlags,
+            computed,
+            luceneSort,
+            new FacetHit(luceneQuery, unifiedHighlighter, scoreDetailsManager));
+    var facetToLuceneDrillSideways =
+        compileFacetQueries(
+            facetCollector, searcherReference, returnScope, queryOptimizationFlags, computed);
 
     LuceneSearchManager<
             LuceneFacetGenericDrillSidewaysSearchManager
                 .GenericDrillSidewaysResultFacetCollectorQueryInfo>
         facetSearchManager =
             this.luceneSearchManagerFactory.newFacetGenericDrillSidewaysCollectorManager(
-                luceneQuery,
+                hit.predicate(),
                 facetToLuceneDrillSideways,
                 luceneSort,
                 searchAfter,
@@ -1853,13 +2054,15 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
     return new SearchProducerAndMetaProducer(
         searchBatchProducer(
             query,
-            facetSearchManager,
+            // Refills use only the hit predicate. Release compiled facet projections after opening.
+            this.luceneSearchManagerFactory.newFacetCollectorManager(
+                hit.predicate(), luceneSort, searchAfter),
             collectorQueryInfo.topDocs,
             collectorQueryInfo.luceneExhausted,
             batchSizeStrategy,
             searcherReference,
-            unifiedHighlighter,
-            scoreDetailsManager,
+            hit.highlighter(),
+            hit.details(),
             queryCursorOptions,
             queryOptimizationFlags),
         drillSidewaysFacetMetaBatchProducer(
@@ -1911,16 +2114,9 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
       throw new IllegalStateException("facetCollector.drillSidewaysInfo() is not present.");
     }
 
-    org.apache.lucene.search.Query baseQuery =
-        facetCollector.drillSidewaysInfo().get().preFilter().isPresent()
-            ? this.queryFactory.createQuery(
-                facetCollector.drillSidewaysInfo().get().preFilter().get(),
-                searcherReference.getIndexSearcher().getIndexReader(),
-                returnScope,
-                queryOptimizationFlags,
-                searcherReference.getTermSelection(),
-                computed)
-            : new MatchAllDocsQuery();
+    var baseQuery =
+        drillSidewaysBaseQuery(
+            facetCollector, searcherReference, returnScope, queryOptimizationFlags, computed);
 
     var luceneDrillSideways =
         OptimizedDrillSidewaysFactory.from(
@@ -2148,8 +2344,12 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
   }
 
   /**
-   * Mitigates a Lucene 10.4 {@code DenseConjunctionBulkScorer} regression on sorted searches. When
-   * a (non-relevance) {@code sort} is present, the search is collected by a {@code
+   * Use a repeatable root scorer for sorted hits with a computed predicate. The request searcher is
+   * private to the pinned reader and its cursor. Other sorted queries follow the bulk-scorer
+   * mitigation below.
+   *
+   * <p>Mitigates a Lucene 10.4 {@code DenseConjunctionBulkScorer} regression on sorted searches.
+   * When a (non-relevance) {@code sort} is present, the search is collected by a {@code
    * TopFieldCollector} whose competitive iterator makes sort-without-sorted-index cheap by pruning
    * non-competitive docs. Lucene 10.4's {@code DenseConjunctionBulkScorer} streams every matching
    * doc through a per-window bitset, defeating that pruning and causing over-collection. Wrapping
@@ -2158,10 +2358,21 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
    * {@link DynamicFeatureFlags#DISABLE_BULK_SCORER_QUERY_FOR_SORT}.
    */
   @VisibleForTesting
-  static org.apache.lucene.search.Query maybeDisableBulkScorerForSort(
+  static org.apache.lucene.search.Query prepareSortedHitQuery(
       org.apache.lucene.search.Query luceneQuery,
       Optional<Sort> luceneSort,
-      DynamicFeatureFlagRegistry dynamicFeatureFlagRegistry) {
+      LuceneIndexSearcher requestSearcher,
+      DynamicFeatureFlagRegistry dynamicFeatureFlagRegistry,
+      boolean hasComputedFieldsForHits) {
+    if (luceneSort.isPresent()
+        && hasComputedFieldsForHits
+        && LuceneSearchQueryFactoryDistributor.hasComputedPredicate(luceneQuery)) {
+      // Each request owns its searcher. A physical subfilter entering the shared cache between
+      // collection and replay can replace a two-phase scorer with exact cached document IDs and
+      // change which fallible branch is confirmed first.
+      requestSearcher.setQueryCache(null);
+      return DisableBulkScorerQuery.forSortedComputedHits(luceneQuery);
+    }
     if (luceneSort.isPresent()
         && dynamicFeatureFlagRegistry.evaluateClusterInvariant(
             DynamicFeatureFlags.DISABLE_BULK_SCORER_QUERY_FOR_SORT)) {
@@ -2200,7 +2411,9 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
    * grouping value survives the filter, so it over-rejects rather than risking an OOM.
    */
   private void validateAggregationBucketLimit(
-      AggregationCollector aggregationCollector, LuceneIndexSearcherReference searcherReference)
+      AggregationCollector aggregationCollector,
+      LuceneIndexSearcherReference searcherReference,
+      Optional<FieldPath> scope)
       throws IOException, InvalidQueryException {
     if (!this.dynamicFeatureFlagRegistry.evaluateClusterInvariant(
         DynamicFeatureFlags.SEARCH_AGGREGATION_BUCKET_LIMIT)) {
@@ -2210,7 +2423,8 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
       AggregationValidator.validateBucketLimit(
           aggregationCollector,
           searcherReference.getIndexSearcher().getIndexReader(),
-          this.aggregationMaxBuckets);
+          this.aggregationMaxBuckets,
+          scope);
     } catch (AggregationValidator.AggregationValidationException e) {
       getSearchAggregationMetricsReporter().recordBucketLimitRejection();
       throw new InvalidQueryException(e.getMessage());

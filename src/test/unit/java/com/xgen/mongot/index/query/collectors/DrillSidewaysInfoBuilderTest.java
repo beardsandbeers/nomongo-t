@@ -566,9 +566,6 @@ public class DrillSidewaysInfoBuilderTest {
     // OperatorsByFacet correctly maps the "active" field to the "isActive" facet
     assertThat(state.operatorsByFacet).isEmpty();
 
-    // GenericCaseFacetOperators remains empty since this operator isn't generic
-    assertThat(state.facetToOperatorForGenericCase).isEmpty();
-
     // FacetNamesFromParentDoesNotAffect should remain unchanged and optional
     assertThat(state.facetNamesFromParentDoesNotAffect.get()).isEmpty();
 

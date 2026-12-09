@@ -37,6 +37,7 @@ import com.xgen.mongot.index.lucene.merge.InstrumentedConcurrentMergeScheduler;
 import com.xgen.mongot.index.lucene.quantization.BinaryQuantizedVectorRescorer;
 import com.xgen.mongot.index.lucene.query.LuceneSearchQueryFactoryDistributor;
 import com.xgen.mongot.index.lucene.query.util.DisableBulkScorerQuery;
+import com.xgen.mongot.index.lucene.searcher.LuceneIndexSearcher;
 import com.xgen.mongot.index.lucene.searcher.LuceneSearcherFactory;
 import com.xgen.mongot.index.lucene.searcher.LuceneSearcherManager;
 import com.xgen.mongot.index.lucene.searcher.QueryCacheProvider;
@@ -48,10 +49,12 @@ import com.xgen.mongot.index.query.OperatorQuery;
 import com.xgen.mongot.index.query.Query;
 import com.xgen.mongot.index.query.QueryOptimizationFlags;
 import com.xgen.mongot.index.query.SearchQuery;
+import com.xgen.mongot.index.query.SearchQueryParseOptions;
 import com.xgen.mongot.index.query.collectors.DrillSidewaysInfoBuilder.DrillSidewaysInfo;
 import com.xgen.mongot.index.query.collectors.DrillSidewaysInfoBuilder.DrillSidewaysInfo.QueryOptimizationStatus;
 import com.xgen.mongot.index.query.collectors.FacetCollector;
 import com.xgen.mongot.util.AtomicDirectoryRemover;
+import com.xgen.mongot.util.QueryCancellation;
 import com.xgen.mongot.util.concurrent.Executors;
 import com.xgen.mongot.util.concurrent.NamedExecutorService;
 import com.xgen.mongot.util.concurrent.NamedScheduledExecutorService;
@@ -69,9 +72,12 @@ import com.xgen.testing.mongot.mock.index.IndexMetricsSupplier;
 import com.xgen.testing.mongot.mock.index.SearchIndex;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.io.IOException;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
@@ -85,8 +91,11 @@ import org.apache.lucene.index.Term;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.TermQuery;
+import org.bson.BsonArray;
 import org.bson.BsonDocument;
 import org.bson.BsonInt32;
+import org.bson.BsonString;
+import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.experimental.theories.DataPoints;
@@ -135,6 +144,7 @@ public class LuceneSearchIndexReaderTest {
   private LuceneSearchIndexReader reader;
   private IndexWriter writer;
   private LuceneSearchQueryFactoryDistributor queryFactory;
+  private LuceneSearchManagerFactory drillSidewaysManagerFactory;
   private NamedExecutorService concurrentSearchExecutor;
   private NamedExecutorService concurrentRescoringExecutor;
 
@@ -254,6 +264,12 @@ public class LuceneSearchIndexReaderTest {
             new DynamicFeatureFlagRegistry(
                 Optional.empty(), Optional.empty(),
                 Optional.empty(), Optional.empty()));
+    this.drillSidewaysManagerFactory =
+        spy(
+            new LuceneSearchManagerFactory(
+                fieldDefinitionResolver,
+                new BinaryQuantizedVectorRescorer(Optional.of(this.concurrentRescoringExecutor)),
+                indexMetricsUpdater.getQueryingMetricsUpdater()));
     this.readerWithDrillSidewaysEnabled =
         LuceneSearchIndexReader.create(
             this.queryFactory,
@@ -262,10 +278,7 @@ public class LuceneSearchIndexReaderTest {
             highlighterContext,
             facetContext,
             indexMetricsUpdater.getQueryingMetricsUpdater(),
-            new LuceneSearchManagerFactory(
-                fieldDefinitionResolver,
-                new BinaryQuantizedVectorRescorer(Optional.of(this.concurrentRescoringExecutor)),
-                indexMetricsUpdater.getQueryingMetricsUpdater()),
+            this.drillSidewaysManagerFactory,
             Optional.of(this.concurrentSearchExecutor),
             Optional.empty(),
             0,
@@ -290,7 +303,7 @@ public class LuceneSearchIndexReaderTest {
   }
 
   @Test
-  public void maybeDisableBulkScorerForSortWrapsQueryWhenSortPresentAndFlagEnabled() {
+  public void prepareSortedHitQueryWrapsPhysicalSortWhenFlagEnabled() {
     org.apache.lucene.search.Query query = new TermQuery(new Term("field", "value"));
     DynamicFeatureFlagRegistry registry = mock(DynamicFeatureFlagRegistry.class);
     Mockito.when(
@@ -299,15 +312,19 @@ public class LuceneSearchIndexReaderTest {
         .thenReturn(true);
 
     org.apache.lucene.search.Query result =
-        LuceneSearchIndexReader.maybeDisableBulkScorerForSort(
-            query, Optional.of(new Sort(SortField.FIELD_DOC)), registry);
+        LuceneSearchIndexReader.prepareSortedHitQuery(
+            query,
+            Optional.of(new Sort(SortField.FIELD_DOC)),
+            mock(LuceneIndexSearcher.class),
+            registry,
+            false);
 
     assertThat(result).isInstanceOf(DisableBulkScorerQuery.class);
     assertThat(((DisableBulkScorerQuery) result).innerQuery()).isEqualTo(query);
   }
 
   @Test
-  public void maybeDisableBulkScorerForSortDoesNotWrapWhenNoSortPresent() {
+  public void prepareSortedHitQueryDoesNotWrapWhenNoSortPresent() {
     org.apache.lucene.search.Query query = new TermQuery(new Term("field", "value"));
     DynamicFeatureFlagRegistry registry = mock(DynamicFeatureFlagRegistry.class);
     Mockito.when(
@@ -316,13 +333,14 @@ public class LuceneSearchIndexReaderTest {
         .thenReturn(true);
 
     org.apache.lucene.search.Query result =
-        LuceneSearchIndexReader.maybeDisableBulkScorerForSort(query, Optional.empty(), registry);
+        LuceneSearchIndexReader.prepareSortedHitQuery(
+            query, Optional.empty(), mock(LuceneIndexSearcher.class), registry, false);
 
     assertThat(result).isSameInstanceAs(query);
   }
 
   @Test
-  public void maybeDisableBulkScorerForSortDoesNotWrapWhenFlagDisabled() {
+  public void prepareSortedHitQueryKeepsPhysicalQueryAndCacheWithUnusedDeclarations() {
     org.apache.lucene.search.Query query = new TermQuery(new Term("field", "value"));
     DynamicFeatureFlagRegistry registry = mock(DynamicFeatureFlagRegistry.class);
     Mockito.when(
@@ -330,11 +348,13 @@ public class LuceneSearchIndexReaderTest {
                 DynamicFeatureFlags.DISABLE_BULK_SCORER_QUERY_FOR_SORT))
         .thenReturn(false);
 
+    var searcher = mock(LuceneIndexSearcher.class);
     org.apache.lucene.search.Query result =
-        LuceneSearchIndexReader.maybeDisableBulkScorerForSort(
-            query, Optional.of(new Sort(SortField.FIELD_DOC)), registry);
+        LuceneSearchIndexReader.prepareSortedHitQuery(
+            query, Optional.of(new Sort(SortField.FIELD_DOC)), searcher, registry, true);
 
     assertThat(result).isSameInstanceAs(query);
+    Mockito.verifyNoInteractions(searcher);
   }
 
   @Theory
@@ -570,7 +590,8 @@ public class LuceneSearchIndexReaderTest {
     doThrow(new AssertionError("unexpected method call"))
         .when(readerSpy)
         .genericDrillSidewaysQuery(
-            any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+            any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(),
+            any());
 
     doThrow(new AssertionError("unexpected method call"))
         .when(readerSpy)
@@ -585,6 +606,194 @@ public class LuceneSearchIndexReaderTest {
     executeCollectorQueryOnSpy(drillSidewaysInfo, readerSpy);
   }
 
+  private static CollectorQuery distinctFacetExclusions(int dimensions, int values)
+      throws Exception {
+    var dense =
+        BsonDocument.parse(
+            """
+            {computedFields:{gate:1},facet:{operator:{compound:{filter:[
+              {equals:{path:'gate',value:1}}]}},facets:{}}}
+            """);
+    var facet = dense.getDocument("facet");
+    if (values > 1) {
+      var compound = facet.getDocument("operator").getDocument("compound");
+      compound.put("should", BsonDocument.parse("{v:[{exists:{path:'_id'}}]}").getArray("v"));
+      compound.put("minimumShouldMatch", new org.bson.BsonInt32(1));
+    }
+    var filters = facet.getDocument("operator").getDocument("compound").getArray("filter");
+    for (int i = 0; i < dimensions; i++) {
+      for (int value = 0; value < values; value++) {
+        filters.add(
+            BsonDocument.parse(
+                "{equals:{path:'v%d',value:%d,doesNotAffect:'f%d'}}".formatted(i, value, i)));
+      }
+      facet
+          .getDocument("facets")
+          .put(
+              "f" + i,
+              BsonDocument.parse("{type:'number',path:'v%d',boundaries:[0,2]}".formatted(i)));
+    }
+    return (CollectorQuery)
+        SearchQuery.fromBson(
+            dense,
+            QueryOptimizationFlags.DEFAULT_OPTIONS,
+            new SearchQueryParseOptions(false, false, true, true));
+  }
+
+  @Test
+  public void distinctFacetExclusionsCompileTheCommonFiltersOnce() throws Exception {
+    for (int values : List.of(1, 2)) {
+      Mockito.clearInvocations(this.queryFactory);
+      var query = distinctFacetExclusions(64, values);
+      var options = QueryCursorOptions.empty();
+      var sizing = BatchSizeStrategySelector.forQuery(query, options);
+      var result =
+          this.readerWithDrillSidewaysEnabled.query(
+              query, options, sizing, QueryOptimizationFlags.DEFAULT_OPTIONS);
+      try (var hits = result.searchBatchProducer) {
+        assertThat(result.metaResults.facet().orElseThrow()).hasSize(64);
+        verify(this.queryFactory, times(values + 1))
+            .createQuery(any(), any(), any(), any(), any(), any());
+      }
+    }
+  }
+
+  @Test
+  public void repeatedExclusionMasksShareTheCompiledPredicateInAllProjectionModes()
+      throws Exception {
+    Mockito.doAnswer(
+            call -> {
+              Map<String, GenericDrillSidewaysFactory.FacetQuery> projections = call.getArgument(1);
+              var predicate = projections.get("f0").predicate();
+              for (int i = 1; i < 64; i++) {
+                assertThat(projections.get("f" + i).predicate()).isSameInstanceAs(predicate);
+              }
+              assertThat(projections.get("all").predicate()).isNotSameInstanceAs(predicate);
+              return call.callRealMethod();
+            })
+        .when(this.drillSidewaysManagerFactory)
+        .newFacetGenericDrillSidewaysCollectorManager(
+            any(), any(), any(), any(), anyBoolean(), any(), any());
+    for (String mode : List.of("native", "fallback", "general")) {
+      var stage =
+          BsonDocument.parse(
+              """
+              {computedFields:{gate:1},facet:{operator:{compound:{filter:[
+                  {compound:{filter:[{equals:{path:'v',value:1}}]}},
+                  {equals:{path:'gate',value:1}}
+              ]}}, facets:{all:{type:'number',path:'_id',boundaries:[0,2]}}}}
+              """);
+      var facet = stage.getDocument("facet");
+      var compound = facet.getDocument("operator").getDocument("compound");
+      var filters = compound.getArray("filter");
+      var selected = filters.getFirst().asDocument().getDocument("compound");
+      var aliases = new BsonArray();
+      for (int i = 0; i < 64; i++) {
+        String name = "f" + i;
+        aliases.add(new BsonString(name));
+        facet
+            .getDocument("facets")
+            .put(name, BsonDocument.parse("{type:'number',path:'v',boundaries:[0,2]}"));
+      }
+      selected.put("doesNotAffect", aliases);
+      // A redundant descendant exemption only for f0 must not change its effective mask.
+      selected
+          .getArray("filter")
+          .getFirst()
+          .asDocument()
+          .getDocument("equals")
+          .put("doesNotAffect", new BsonString("f0"));
+      if (!mode.equals("general")) {
+        filters.add(BsonDocument.parse("{exists:{path:'_id'}}"));
+      }
+      if (mode.equals("fallback")) {
+        compound.put(
+            "mustNot", BsonDocument.parse("{p:[{equals:{path:'gate',value:0}}]}").getArray("p"));
+      }
+      var query =
+          SearchQuery.fromBson(
+              stage,
+              QueryOptimizationFlags.DEFAULT_OPTIONS,
+              new SearchQueryParseOptions(false, false, true, true));
+      Mockito.clearInvocations(this.queryFactory);
+      var options = QueryCursorOptions.empty();
+      var result =
+          this.readerWithDrillSidewaysEnabled.query(
+              query,
+              options,
+              BatchSizeStrategySelector.forQuery(query, options),
+              QueryOptimizationFlags.DEFAULT_OPTIONS);
+      try (var hits = result.searchBatchProducer) {
+        assertThat(result.metaResults.facet().orElseThrow()).hasSize(65);
+        verify(this.queryFactory, times(mode.equals("native") ? 2 : 3))
+            .createQuery(any(), any(), any(), any(), any(), any());
+      }
+    }
+    verify(this.drillSidewaysManagerFactory, times(3))
+        .newFacetGenericDrillSidewaysCollectorManager(
+            any(), any(), any(), any(), anyBoolean(), any(), any());
+  }
+
+  @Test
+  public void cancellationAfterFirstAuxiliaryCompilationStopsBothReaderEntrypoints()
+      throws Exception {
+    var definition =
+        BsonDocument.parse(
+            """
+            {facet:{operator:{compound:{filter:[
+              {equals:{path:'v',value:1,doesNotAffect:['f','g']}},
+              {exists:{path:'_id'}}]}},facets:{
+              f:{type:'number',path:'v',boundaries:[0,2]},
+              g:{type:'number',path:'w',boundaries:[0,2]},
+              h:{type:'number',path:'z',boundaries:[0,2]}}}}
+            """);
+    var generic = (CollectorQuery) SearchQuery.fromBson(definition);
+    var converted = distinctFacetExclusions(128, 1);
+    assertThat(
+            ((FacetCollector) converted.collector())
+                .drillSidewaysInfo()
+                .orElseThrow()
+                .optimizationStatus())
+        .isEqualTo(QueryOptimizationStatus.OPTIMIZABLE);
+    var roots = new AtomicInteger();
+    Mockito.doAnswer(
+            call -> {
+              var compiled = call.callRealMethod();
+              roots.incrementAndGet();
+              return compiled;
+            })
+        .when(this.queryFactory)
+        .createQuery(any(), any(), any(), any(), any(), any());
+    var options = QueryCursorOptions.empty();
+    for (var query : List.of(generic, converted)) {
+      for (boolean intermediate : List.of(false, true)) {
+        roots.set(0);
+        var stop = new CancellationException("opening cancelled");
+        try (var scope =
+            QueryCancellation.openScope(
+                () -> {
+                  if (roots.get() >= 2) throw stop;
+                })) {
+          var actual =
+              Assert.assertThrows(
+                  CancellationException.class,
+                  () -> {
+                    var sizing = BatchSizeStrategySelector.forQuery(query, options);
+                    if (intermediate) {
+                      this.readerWithDrillSidewaysEnabled.intermediateQuery(
+                          query, options, sizing, QueryOptimizationFlags.DEFAULT_OPTIONS);
+                    } else {
+                      this.readerWithDrillSidewaysEnabled.query(
+                          query, options, sizing, QueryOptimizationFlags.DEFAULT_OPTIONS);
+                    }
+                  });
+          Assert.assertSame(stop, actual);
+          Assert.assertEquals("source and one auxiliary root", 2, roots.get());
+        }
+      }
+    }
+  }
+
   @Test
   public void testQuery_ExecutesGenericDrillSidewaysFlow() throws Exception {
 
@@ -597,7 +806,8 @@ public class LuceneSearchIndexReaderTest {
     doReturn(mock(SearchProducerAndMetaResults.class))
         .when(readerSpy)
         .genericDrillSidewaysQuery(
-            any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+            any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(),
+            any());
 
     doThrow(new AssertionError("unexpected method call"))
         .when(readerSpy)
@@ -639,7 +849,8 @@ public class LuceneSearchIndexReaderTest {
     doThrow(new AssertionError("unexpected method call"))
         .when(readerSpy)
         .genericDrillSidewaysQuery(
-            any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+            any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(),
+            any());
 
     doThrow(new AssertionError("unexpected method call"))
         .when(readerSpy)
@@ -668,7 +879,8 @@ public class LuceneSearchIndexReaderTest {
     doThrow(new AssertionError("unexpected method call"))
         .when(readerSpy)
         .genericDrillSidewaysQuery(
-            any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+            any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(),
+            any());
 
     doThrow(new AssertionError("unexpected method call"))
         .when(readerSpy)

@@ -11,6 +11,7 @@ java_library(
         "DrillSidewaysInfoBuilder.java",
         "FacetCollector.java",
         "FacetDefinition.java",
+        "FacetSelectionGroups.java",
         "GenericDrillSidewaysFacetOperatorBuilder.java",
         "MetricSpec.java",
     ],

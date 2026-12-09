@@ -4,6 +4,7 @@ import com.xgen.mongot.index.query.operators.bound.RangeBound;
 import com.xgen.mongot.index.query.points.DoublePoint;
 import com.xgen.mongot.index.query.points.LongPoint;
 import com.xgen.mongot.index.query.points.NumericPoint;
+import com.xgen.mongot.util.NumericUtils;
 
 /**
  * Take a RangeBoundDefinition and transform it into a Double. Depends on if this is a lower or an
@@ -12,8 +13,8 @@ import com.xgen.mongot.index.query.points.NumericPoint;
  */
 public class RangeBoundToDoubleTransformer {
 
-  private static final double MIN_VALUE = -1.0 * Double.MAX_VALUE;
-  private static final double MAX_VALUE = Double.MAX_VALUE;
+  private static final double MIN_VALUE = Double.NEGATIVE_INFINITY;
+  private static final double MAX_VALUE = Double.POSITIVE_INFINITY;
 
   public static double getLower(RangeBound<NumericPoint> bound) {
     if (bound.getLower().isEmpty()) {
@@ -32,59 +33,21 @@ public class RangeBoundToDoubleTransformer {
   }
 
   private static double getValue(NumericPoint point, boolean inclusive, boolean lower) {
-    return switch (point) {
-      case LongPoint lp -> DoubleFromLongSupplier.getValue(lp, inclusive, lower);
-      case DoublePoint dp -> DoubleFromDoubleSupplier.getValue(dp, inclusive, lower);
-    };
-  }
-
-  /** User specified bound as a Long. */
-  private static class DoubleFromLongSupplier {
-    static double lowerInclusive(LongPoint point) {
-      return (double) point.value();
+    if (point instanceof LongPoint integer) {
+      double nearest = (double) integer.value();
+      int order = NumericUtils.compareLongDouble(integer.value(), nearest);
+      if (lower && (order > 0 || (order == 0 && !inclusive))) {
+        return Math.nextUp(nearest);
+      }
+      if (!lower && (order < 0 || (order == 0 && !inclusive))) {
+        return Math.nextDown(nearest);
+      }
+      return nearest;
     }
-
-    static double lowerExclusive(LongPoint point) {
-      return Math.nextUp((double) point.value());
+    double value = ((DoublePoint) point).value();
+    if (inclusive) {
+      return value;
     }
-
-    static double upperInclusive(LongPoint point) {
-      return (double) point.value();
-    }
-
-    static double upperExclusive(LongPoint point) {
-      return Math.nextDown((double) point.value());
-    }
-
-    static double getValue(LongPoint point, boolean inclusive, boolean lower) {
-      return inclusive
-          ? (lower ? lowerInclusive(point) : upperInclusive(point))
-          : (lower ? lowerExclusive(point) : upperExclusive(point));
-    }
-  }
-
-  /** User specified bound as a Double. */
-  private static class DoubleFromDoubleSupplier {
-    static double lowerInclusive(DoublePoint point) {
-      return point.value();
-    }
-
-    static double lowerExclusive(DoublePoint point) {
-      return Math.nextUp(point.value());
-    }
-
-    static double upperInclusive(DoublePoint point) {
-      return point.value();
-    }
-
-    static double upperExclusive(DoublePoint point) {
-      return Math.nextDown(point.value());
-    }
-
-    static double getValue(DoublePoint point, boolean inclusive, boolean lower) {
-      return inclusive
-          ? (lower ? lowerInclusive(point) : upperInclusive(point))
-          : (lower ? lowerExclusive(point) : upperExclusive(point));
-    }
+    return lower ? Math.nextUp(value) : Math.nextDown(value);
   }
 }

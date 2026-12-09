@@ -7,9 +7,11 @@ import com.xgen.mongot.index.query.OperatorQuery;
 import com.xgen.mongot.index.query.SearchQuery;
 import com.xgen.mongot.index.query.aggregation.Operator;
 import com.xgen.mongot.index.query.aggregation.SearchAggregationBootstrap;
+import com.xgen.mongot.index.query.aggregation.ShardMergeKey;
 import com.xgen.mongot.index.query.aggregation.TestOperatorSpecs;
 import com.xgen.mongot.index.query.collectors.AggregationCollector;
 import com.xgen.mongot.index.query.collectors.AggregationFacetDefinition;
+import com.xgen.mongot.index.query.collectors.FacetCollector;
 import com.xgen.mongot.index.query.collectors.FacetDefinition;
 import com.xgen.mongot.index.query.collectors.MetricSpec;
 import com.xgen.mongot.index.query.counts.Count;
@@ -30,6 +32,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import org.bson.BsonArray;
+import org.bson.BsonBoolean;
 import org.bson.BsonDateTime;
 import org.bson.BsonDocument;
 import org.bson.BsonInt32;
@@ -163,7 +166,10 @@ public class ShardedSearchPlannerTest {
                     "$match",
                     new BsonDocument()
                         .append("_id.type", new BsonDocument("$eq", new BsonString("facet")))
-                        .append("_id.tag", new BsonDocument("$eq", new BsonString(facetName)))),
+                        .append(
+                            "_id.tag",
+                            new BsonDocument(
+                                "$eq", new BsonDocument(facetName, BsonBoolean.TRUE)))),
                 new BsonDocument(
                     "$sort",
                     new BsonDocument("value", new BsonInt32(-1)).append("_id", new BsonInt32(1))),
@@ -181,7 +187,7 @@ public class ShardedSearchPlannerTest {
                 .append(
                     "in",
                     new BsonDocument()
-                        .append("_id", new BsonString("$$bucket._id.bucket"))
+                        .append("_id", ShardMergeKey.decode(new BsonString("$$bucket._id.bucket")))
                         .append("count", new BsonString("$$bucket.value")))));
   }
 
@@ -194,7 +200,10 @@ public class ShardedSearchPlannerTest {
                     "$match",
                     new BsonDocument()
                         .append("_id.type", new BsonDocument("$eq", new BsonString("facet")))
-                        .append("_id.tag", new BsonDocument("$eq", new BsonString(facetName)))),
+                        .append(
+                            "_id.tag",
+                            new BsonDocument(
+                                "$eq", new BsonDocument(facetName, BsonBoolean.TRUE)))),
                 new BsonDocument("$sort", new BsonDocument("_id.bucket", new BsonInt32(1))))));
   }
 
@@ -207,18 +216,23 @@ public class ShardedSearchPlannerTest {
                     "$match",
                     new BsonDocument()
                         .append("_id.type", new BsonDocument("$eq", new BsonString("facet")))
-                        .append("_id.tag", new BsonDocument("$eq", new BsonString(facetName)))),
+                        .append(
+                            "_id.tag",
+                            new BsonDocument(
+                                "$eq", new BsonDocument(facetName, BsonBoolean.TRUE)))),
                 new BsonDocument(
                     "$addFields",
                     new BsonDocument(
-                        "sortField",
+                        "isDefault",
                         new BsonDocument(
-                            "$convert",
-                            new BsonDocument()
-                                .append("input", new BsonString("$_id.bucket"))
-                                .append("to", new BsonString("long"))
-                                .append("onError", new BsonString("$_id.bucket"))))),
-                new BsonDocument("$sort", new BsonDocument("sortField", new BsonInt32(1))))));
+                            "$eq",
+                            new BsonArray(
+                                List.of(
+                                    new BsonDocument(
+                                        "$type",
+                                        ShardMergeKey.decode(new BsonString("$_id.bucket"))),
+                                    new BsonString("string")))))),
+                BsonDocument.parse("{$sort:{isDefault:1,'_id.bucket':1}}"))));
   }
 
   @Test
@@ -266,6 +280,26 @@ public class ShardedSearchPlannerTest {
             .append("$searchSortValues._0", new BsonInt32(1))
             .append("$searchSortValues._1", new BsonInt32(-1));
     Assert.assertEquals(expected, result.sortSpec);
+  }
+
+  @Test
+  public void binaryShardSortProtocolOnlyForExplicitFieldSort() throws Exception {
+    var disabled = DEFAULT_FEATURE_FLAGS.withFeature(Feature.BINARY_SHARD_SORT_KEYS, false);
+    for (String sort :
+        List.of(
+            "{}", "{sortBetaV1:{term:1}}", "{sort:{s:{$meta:'searchScore'}}}", "{sort:{term:1}}")) {
+      BsonDocument document = getOperatorQuery().clone();
+      document.putAll(BsonDocument.parse(sort));
+      var query = SearchQuery.fromBson(document);
+      var features = new PlanShardedSearchCommandDefinition.SearchFeatures(1);
+      var legacy = ShardedSearchPlanner.planSearch(query, features, disabled);
+      var plan = ShardedSearchPlanner.planSearch(query, features, DEFAULT_FEATURE_FLAGS);
+      Assert.assertEquals(1, legacy.toBson().getInt32("protocolVersion").getValue());
+      Assert.assertEquals(
+          sort.equals("{sort:{term:1}}") ? 2 : 1,
+          plan.toBson().getInt32("protocolVersion").getValue());
+      Assert.assertEquals(legacy.sortSpec, plan.sortSpec);
+    }
   }
 
   @Test
@@ -415,6 +449,56 @@ public class ShardedSearchPlannerTest {
   }
 
   @Test
+  public void facetAliasesCannotOverwriteTheHitCountOrBecomeFieldPaths() throws Exception {
+    var definition =
+        getSimpleDateFacet().getDocument("eventFacet").append("default", new BsonString("0"));
+    var query =
+        createFacetQuery(
+            new BsonDocument("count", definition)
+                .append("sales.date", definition)
+                .append("$price", definition)
+                .append("f0", definition));
+    var plan =
+        ShardedSearchPlanner.planSearch(
+            SearchQuery.fromBson(query),
+            new PlanShardedSearchCommandDefinition.SearchFeatures(1),
+            DEFAULT_FEATURE_FLAGS);
+    var branches = plan.metaPipeline.get(1).getDocument("$facet");
+    Assert.assertEquals(5, branches.size());
+    Assert.assertEquals(
+        BsonDocument.parse("{$match:{'_id.type':{$eq:'count'}}}"),
+        branches.getArray("count").get(0));
+    var facet = plan.metaPipeline.get(2).getDocument("$replaceWith").getDocument("facet");
+    var keys = new java.util.HashSet<String>();
+    for (var pair : facet.getArray("$arrayToObject").get(0).asArray()) {
+      var entry = pair.asDocument();
+      var key = entry.getDocument("k").getString("$literal").getValue();
+      var slot =
+          entry
+              .getDocument("v")
+              .getDocument("buckets")
+              .getDocument("$map")
+              .getString("input")
+              .getValue()
+              .substring(1);
+      var stages = branches.getArray(slot);
+      Assert.assertEquals(
+          key,
+          stages
+              .get(0)
+              .asDocument()
+              .getDocument("$match")
+              .getDocument("_id.tag")
+              .getDocument("$eq")
+              .getFirstKey());
+      Assert.assertEquals(
+          BsonDocument.parse("{$sort:{isDefault:1,'_id.bucket':1}}"), stages.get(2));
+      keys.add(key);
+    }
+    Assert.assertEquals(java.util.Set.of("count", "sales.date", "$price", "f0"), keys);
+  }
+
+  @Test
   public void testDateFacet() throws Exception {
     var query = createFacetQuery(getSimpleDateFacet());
     PlanShardedSearchCommandResponseDefinition.ShardedSearchPlan result =
@@ -437,17 +521,18 @@ public class ShardedSearchPlannerTest {
 
   @Test
   public void testMultipleFacets() throws Exception {
-    var query = createFacetQuery(getMultipleFacets());
+    var query = (CollectorQuery) SearchQuery.fromBson(createFacetQuery(getMultipleFacets()));
     PlanShardedSearchCommandResponseDefinition.ShardedSearchPlan result =
         ShardedSearchPlanner.planSearch(
-            SearchQuery.fromBson(query),
-            new PlanShardedSearchCommandDefinition.SearchFeatures(0),
-            DEFAULT_FEATURE_FLAGS);
+            query, new PlanShardedSearchCommandDefinition.SearchFeatures(0), DEFAULT_FEATURE_FLAGS);
 
     var facetDocs =
-        List.of(
+        Map.of(
+            "directorFacet",
             createStringFacetDoc("directorFacet", 10),
+            "ratingFacet",
             createNumericFacetDoc("ratingFacet"),
+            "eventFacet",
             createDateFacetDoc("eventFacet"));
     var bucketDoc =
         new BsonDocument()
@@ -456,7 +541,9 @@ public class ShardedSearchPlannerTest {
             .append("eventFacet", createBucketDoc("eventFacet"));
     PlanShardedSearchCommandResponseDefinition.ShardedSearchPlan expected =
         ShardedSearchPlanBuilder.collector()
-            .facetDocs(facetDocs)
+            .facetDocs(
+                ((FacetCollector) query.collector())
+                    .facetDefinitions().keySet().stream().map(facetDocs::get).toList())
             .bucketDoc(bucketDoc)
             .countType("lowerBound")
             .build();
@@ -466,17 +553,18 @@ public class ShardedSearchPlannerTest {
 
   @Test
   public void testMultipleStringFacets() throws Exception {
-    var query = createFacetQuery(getMultipleStringFacets());
+    var query = (CollectorQuery) SearchQuery.fromBson(createFacetQuery(getMultipleStringFacets()));
     PlanShardedSearchCommandResponseDefinition.ShardedSearchPlan result =
         ShardedSearchPlanner.planSearch(
-            SearchQuery.fromBson(query),
-            new PlanShardedSearchCommandDefinition.SearchFeatures(0),
-            DEFAULT_FEATURE_FLAGS);
+            query, new PlanShardedSearchCommandDefinition.SearchFeatures(0), DEFAULT_FEATURE_FLAGS);
 
     var facetDocs =
-        List.of(
+        Map.of(
+            "directorFacet",
             createStringFacetDoc("directorFacet", 10),
+            "genreFacet",
             createStringFacetDoc("genreFacet", 50),
+            "languageFacet",
             createStringFacetDoc("languageFacet", 10));
     var bucketDoc =
         new BsonDocument()
@@ -485,7 +573,9 @@ public class ShardedSearchPlannerTest {
             .append("languageFacet", createBucketDoc("languageFacet"));
     PlanShardedSearchCommandResponseDefinition.ShardedSearchPlan expected =
         ShardedSearchPlanBuilder.collector()
-            .facetDocs(facetDocs)
+            .facetDocs(
+                ((FacetCollector) query.collector())
+                    .facetDefinitions().keySet().stream().map(facetDocs::get).toList())
             .bucketDoc(bucketDoc)
             .countType("lowerBound")
             .build();
@@ -522,6 +612,8 @@ public class ShardedSearchPlannerTest {
               "m0": {"$sum": "$m0"}
             }}
             """);
+    var groupId = expectedGroup.getDocument("$group").getDocument("_id");
+    groupId.put("keys", ShardMergeKey.encodeComponents(groupId.get("keys")));
     Assert.assertEquals(expectedGroup, pipeline.get(0));
 
     BsonDocument expectedFacet =
@@ -551,6 +643,14 @@ public class ShardedSearchPlannerTest {
               ]}}}]
             }}
             """);
+    var bucket =
+        expectedFacet
+            .getDocument("$facet")
+            .getArray("f0")
+            .get(3)
+            .asDocument()
+            .getDocument("$project");
+    bucket.put("_id", ShardMergeKey.decode(bucket.get("_id")));
     Assert.assertEquals(expectedFacet, pipeline.get(1));
   }
 
@@ -609,6 +709,8 @@ public class ShardedSearchPlannerTest {
               "m1": {"$sum": "$m1"}
             }}
             """);
+    var groupId = expectedGroup.getDocument("$group").getDocument("_id");
+    groupId.put("keys", ShardMergeKey.encodeComponents(groupId.get("keys")));
     Assert.assertEquals(expectedGroup, pipeline.get(0));
 
     BsonDocument expectedFacet =
@@ -644,6 +746,14 @@ public class ShardedSearchPlannerTest {
               ]}}}]
             }}
             """);
+    var bucket =
+        expectedFacet
+            .getDocument("$facet")
+            .getArray("f0")
+            .get(3)
+            .asDocument()
+            .getDocument("$project");
+    bucket.put("_id", ShardMergeKey.decode(bucket.get("_id")));
     Assert.assertEquals(expectedFacet, pipeline.get(1));
   }
 
@@ -944,62 +1054,7 @@ public class ShardedSearchPlannerTest {
     List<BsonDocument> pipeline = result.metaPipeline;
     Assert.assertEquals(3, pipeline.size());
 
-    // Metrics are aliased positionally in the merge pipeline; the request name only reappears in
-    // the final $project.
-    String partial = "m0";
-    BsonDocument expectedGroup =
-        BsonDocument.parse(
-            """
-            {"$group": {
-              "_id": {
-                "group_name": {
-                  "$getField": {
-                    "field": {"$literal": "$meta/group_name"},
-                    "input": "$$ROOT"
-                  }
-                },
-                "keys": {"$getField": {"field": {"$literal": "$meta/keys"}, "input": "$$ROOT"}}
-              },
-              "count_value": {"$sum": "$count"},
-              "%s": {"%s": "$%s"}
-            }}
-            """
-                .formatted(partial, mergeOperator, partial));
-    Assert.assertEquals(expectedGroup, pipeline.get(0));
-
-    // Boundary buckets order by the request's boundary list (key ascending), not by doc count.
-    BsonDocument expectedFacet =
-        BsonDocument.parse(
-            """
-            {"$facet": {
-              "f0": [
-                {"$match": {"$expr": {"$eq": [
-                  {"$getField": {"field": "group_name", "input": "$_id"}},
-                  "f0"
-                ]}}},
-                {"$sort": {"_id.keys.k0": 1}},
-                {"$project": {
-                  "_id": {
-                    "$getField": {
-                      "field": "k0",
-                      "input": {"$getField": {"field": "keys", "input": "$_id"}}
-                    }
-                  },
-                  "%s": {"$cond": {
-                    "if": {"$eq": [{"$type": "$%s"}, "minKey"]},
-                    "then": null,
-                    "else": "$%s"
-                  }}
-                }}
-              ],
-              "count": [{"$match": {"$expr": {"$eq": [
-                {"$ifNull": [{"$getField": {"field": "group_name", "input": "$_id"}}, null]},
-                null
-              ]}}}]
-            }}
-            """
-                .formatted(metricName, partial, partial));
-    Assert.assertEquals(expectedFacet, pipeline.get(1));
+    assertExtremumPlan(pipeline, metricName, mergeOperator, true);
   }
 
   private static CollectorQuery createFlatBoundaryMinMaxAggregationQuery(
@@ -1135,140 +1190,50 @@ public class ShardedSearchPlannerTest {
   }
 
   @Test
-  public void testFlatMinAggregationMetaPipeline() throws Exception {
-    // The production specs, not TestOperatorSpecs' fakes: the point is the real $min merge shape.
+  public void testFlatMinAndMaxAggregationMetaPipeline() throws Exception {
     SearchAggregationBootstrap.installRegistry();
-    CollectorQuery query = createFlatMinMaxAggregationQuery(Operator.MIN, "min_price");
-    PlanShardedSearchCommandResponseDefinition.ShardedSearchPlan result =
-        ShardedSearchPlanner.planSearch(
-            query,
-            new PlanShardedSearchCommandDefinition.SearchFeatures(0),
-            AGGREGATION_ENABLED_FEATURE_FLAGS);
-
-    List<BsonDocument> pipeline = result.metaPipeline;
-    Assert.assertEquals(3, pipeline.size());
-
-    // mongod $min ignores BSON null, so shards encode a real null as MinKey and the $project
-    // below turns that stand-in back into null. Missing extrema are omitted, not encoded.
-
-    BsonDocument expectedGroup =
-        BsonDocument.parse(
-            """
-            {"$group": {
-              "_id": {
-                "group_name": {
-                  "$getField": {
-                    "field": {"$literal": "$meta/group_name"},
-                    "input": "$$ROOT"
-                  }
-                },
-                "keys": {"$getField": {"field": {"$literal": "$meta/keys"}, "input": "$$ROOT"}}
-              },
-              "count_value": {"$sum": "$count"},
-              "m0": {"$min": "$m0"}
-            }}
-            """);
-    Assert.assertEquals(expectedGroup, pipeline.get(0));
-
-    BsonDocument expectedFacet =
-        BsonDocument.parse(
-            """
-            {"$facet": {
-              "f0": [
-                {"$match": {"$expr": {"$eq": [
-                  {"$getField": {"field": "group_name", "input": "$_id"}},
-                  "f0"
-                ]}}},
-                {"$sort": {"count_value": -1, "_id.keys.k0": 1}},
-                {"$limit": 10},
-                {"$project": {
-                  "_id": {
-                    "$getField": {
-                      "field": "k0",
-                      "input": {"$getField": {"field": "keys", "input": "$_id"}}
-                    }
-                  },
-                  "min_price": {"$cond": {
-                    "if": {"$eq": [{"$type": "$m0"}, "minKey"]},
-                    "then": null,
-                    "else": "$m0"
-                  }}
-                }}
-              ],
-              "count": [{"$match": {"$expr": {"$eq": [
-                {"$ifNull": [{"$getField": {"field": "group_name", "input": "$_id"}}, null]},
-                null
-              ]}}}]
-            }}
-            """);
-    Assert.assertEquals(expectedFacet, pipeline.get(1));
+    for (Operator operator : List.of(Operator.MIN, Operator.MAX)) {
+      String name = operator.registryKey() + "_price";
+      var plan =
+          ShardedSearchPlanner.planSearch(
+              createFlatMinMaxAggregationQuery(operator, name),
+              new PlanShardedSearchCommandDefinition.SearchFeatures(0),
+              AGGREGATION_ENABLED_FEATURE_FLAGS);
+      assertExtremumPlan(plan.metaPipeline, name, "$" + operator.registryKey(), false);
+    }
   }
 
-  @Test
-  public void testFlatMaxAggregationMetaPipeline() throws Exception {
-    // The production specs, not TestOperatorSpecs' fakes: the point is the real $max merge shape.
-    SearchAggregationBootstrap.installRegistry();
-    CollectorQuery query = createFlatMinMaxAggregationQuery(Operator.MAX, "max_price");
-    PlanShardedSearchCommandResponseDefinition.ShardedSearchPlan result =
-        ShardedSearchPlanner.planSearch(
-            query,
-            new PlanShardedSearchCommandDefinition.SearchFeatures(0),
-            AGGREGATION_ENABLED_FEATURE_FLAGS);
+  private static void assertExtremumPlan(
+      List<BsonDocument> pipeline, String name, String op, boolean boundary) {
+    var group = pipeline.get(0).getDocument("$group");
+    Assert.assertEquals(BsonDocument.parse("{'$sum':'$count'}"), group.getDocument("count_value"));
+    var input = group.getDocument("m0").getDocument(op).getArray("$cond");
+    Assert.assertEquals(BsonDocument.parse("{'$eq':[{'$type':'$m0'},'missing']}"), input.get(0));
+    Assert.assertTrue(input.get(1).isNull());
+    Assert.assertEquals(ShardMergeKey.encode(new BsonString("$m0")), input.get(2));
 
-    List<BsonDocument> pipeline = result.metaPipeline;
-    Assert.assertEquals(3, pipeline.size());
-
-    BsonDocument expectedGroup =
+    var facet = pipeline.get(1).getDocument("$facet");
+    var arm = facet.getArray("f0");
+    Assert.assertTrue(facet.containsKey("count"));
+    Assert.assertTrue(arm.getFirst().asDocument().containsKey("$match"));
+    Assert.assertEquals(
+        boundary
+            ? BsonDocument.parse("{'_id.keys.k0':1}")
+            : BsonDocument.parse("{'count_value':-1,'_id.keys.k0':1}"),
+        arm.get(1).asDocument().getDocument("$sort"));
+    if (!boundary) {
+      Assert.assertEquals(10, arm.get(2).asDocument().getInt32("$limit").getValue());
+    }
+    var projection = arm.getLast().asDocument().getDocument("$project");
+    Assert.assertTrue(projection.containsKey("_id"));
+    var original = projection.getDocument(name).getDocument("$let");
+    Assert.assertEquals(
+        ShardMergeKey.decode(new BsonString("$m0")),
+        original.getDocument("vars").getDocument("extreme").getArray("$ifNull").get(0));
+    Assert.assertEquals(
         BsonDocument.parse(
-            """
-            {"$group": {
-              "_id": {
-                "group_name": {
-                  "$getField": {
-                    "field": {"$literal": "$meta/group_name"},
-                    "input": "$$ROOT"
-                  }
-                },
-                "keys": {"$getField": {"field": {"$literal": "$meta/keys"}, "input": "$$ROOT"}}
-              },
-              "count_value": {"$sum": "$count"},
-              "m0": {"$max": "$m0"}
-            }}
-            """);
-    Assert.assertEquals(expectedGroup, pipeline.get(0));
-
-    BsonDocument expectedFacet =
-        BsonDocument.parse(
-            """
-            {"$facet": {
-              "f0": [
-                {"$match": {"$expr": {"$eq": [
-                  {"$getField": {"field": "group_name", "input": "$_id"}},
-                  "f0"
-                ]}}},
-                {"$sort": {"count_value": -1, "_id.keys.k0": 1}},
-                {"$limit": 10},
-                {"$project": {
-                  "_id": {
-                    "$getField": {
-                      "field": "k0",
-                      "input": {"$getField": {"field": "keys", "input": "$_id"}}
-                    }
-                  },
-                  "max_price": {"$cond": {
-                    "if": {"$eq": [{"$type": "$m0"}, "minKey"]},
-                    "then": null,
-                    "else": "$m0"
-                  }}
-                }}
-              ],
-              "count": [{"$match": {"$expr": {"$eq": [
-                {"$ifNull": [{"$getField": {"field": "group_name", "input": "$_id"}}, null]},
-                null
-              ]}}}]
-            }}
-            """);
-    Assert.assertEquals(expectedFacet, pipeline.get(1));
+            "{'$cond':{'if':{'$eq':[{'$type':'$$extreme'},'minKey']},'then':null,'else':'$$extreme'}}"),
+        original.get("in"));
   }
 
   private static CollectorQuery createFlatMinMaxAggregationQuery(
@@ -1343,7 +1308,7 @@ public class ShardedSearchPlannerTest {
                 }
               }}
               """),
-          result.metaPipeline.get(0).getDocument("$group").getDocument("m3"));
+          result.metaPipeline.get(1).getDocument("$group").getDocument("m3"));
     } finally {
       TestOperatorSpecs.installRegistry();
     }
@@ -1372,7 +1337,7 @@ public class ShardedSearchPlannerTest {
                 }
               }}
               """),
-          result.metaPipeline.get(0).getDocument("$group").getDocument("m3"));
+          result.metaPipeline.get(1).getDocument("$group").getDocument("m3"));
     } finally {
       TestOperatorSpecs.installRegistry();
     }

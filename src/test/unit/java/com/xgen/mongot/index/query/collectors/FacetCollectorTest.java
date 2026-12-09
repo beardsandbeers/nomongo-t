@@ -7,6 +7,7 @@ import com.xgen.mongot.index.query.operators.AllDocumentsOperator;
 import com.xgen.mongot.index.query.operators.EmbeddedDocumentScope;
 import com.xgen.mongot.index.query.operators.Operator;
 import com.xgen.mongot.index.query.points.LongPoint;
+import com.xgen.mongot.util.QueryCancellation;
 import com.xgen.mongot.util.bson.parser.BsonDocumentParser;
 import com.xgen.mongot.util.bson.parser.BsonParseException;
 import com.xgen.testing.BsonDeserializationTestSuite;
@@ -22,6 +23,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TimeZone;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
@@ -31,6 +34,7 @@ import org.bson.BsonDouble;
 import org.bson.BsonInt32;
 import org.bson.BsonNumber;
 import org.bson.BsonString;
+import org.junit.Assert;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
@@ -244,6 +248,47 @@ public class FacetCollectorTest {
   }
 
   public static class RegularSuite {
+    @Test
+    public void unaffectedFacetNamesReuseTheOriginalProjection() throws Exception {
+      var definition =
+          BsonDocument.parse(
+              """
+              {operator:{compound:{filter:[{equals:{path:'v',value:1,doesNotAffect:'f'}},
+                {exists:{path:'_id'}}]}},facets:{f:{type:'string',path:'v'},
+                g:{type:'string',path:'w'},h:{type:'string',path:'z'}}}
+              """);
+      var collector = FacetCollector.fromBson(BsonDocumentParser.fromRoot(definition).build());
+      var projections =
+          collector.withGenericDrillSideways().drillSidewaysInfo().orElseThrow().facetOperators();
+      assertThat(projections.get("g").orElseThrow()).isSameInstanceAs(collector.operator());
+      assertThat(projections.get("h").orElseThrow()).isSameInstanceAs(collector.operator());
+      assertThat(projections.get("f").orElseThrow()).isNotEqualTo(collector.operator());
+    }
+
+    @Test
+    public void cancellationInterruptsProjectionBetweenDimensions() throws Exception {
+      var definition =
+          BsonDocument.parse(
+              "{operator:{equals:{path:'v',value:1,doesNotAffect:'f'}},facets:{"
+                  + "f:{type:'string',path:'v'},g:{type:'string',path:'w'},h:{type:'string',path:'z'}}}");
+      var collector = FacetCollector.fromBson(BsonDocumentParser.fromRoot(definition).build());
+      var polls = new AtomicInteger();
+      try (var scope =
+          QueryCancellation.openScope(
+              () -> {
+                if (polls.incrementAndGet() == 2) throw new CancellationException();
+              })) {
+        Assert.assertThrows(CancellationException.class, collector::withGenericDrillSideways);
+      }
+      assertThat(
+              collector
+                  .withGenericDrillSideways()
+                  .drillSidewaysInfo()
+                  .orElseThrow()
+                  .facetOperators())
+          .hasSize(3);
+    }
+
     @Test
     public void containsDoesNotAffect_whenOperatorWithDoesNotAffectDefined_returnsTrue() {
       var equalsOperator =

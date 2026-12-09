@@ -17,6 +17,7 @@ java_library(
         "//src/main/java/com/xgen/mongot/index/lucene/query/pushdown",
         "//src/main/java/com/xgen/mongot/index/query/operators/type",
         "//src/main/java/com/xgen/mongot/index/query/points",
+        "//src/main/java/com/xgen/mongot/util",
         "//src/main/java/com/xgen/mongot/util/bson/parser",
         "@maven//:com_google_guava_guava",
         "@maven//:org_mongodb_bson",

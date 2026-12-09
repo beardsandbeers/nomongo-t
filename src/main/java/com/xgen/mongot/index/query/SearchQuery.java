@@ -102,19 +102,9 @@ public sealed interface SearchQuery extends Query permits CollectorQuery, Operat
       QueryOptimizationFlags queryOptimizationFlags,
       SearchQueryParseOptions parseOptions,
       boolean useAggregation,
-      Optional<String> missingIndex)
+      Optional<String> missingIndex,
+      Optional<ComputedFields> computed)
       throws BsonParseException {
-    var rawFields = parser.getField(Fields.COMPUTED_FIELDS).unwrap();
-    if (rawFields.isPresent() && !parseOptions.computedFieldsEnabled()) {
-      parser
-          .getContext()
-          .child(Fields.COMPUTED_FIELDS.getName())
-          .handleSemanticError("is not currently supported on this cluster");
-    }
-    Optional<ComputedFields> computed =
-        rawFields.isPresent()
-            ? Optional.of(ComputedFields.parse(rawFields.get()))
-            : Optional.empty();
     boolean hasComputedFields = computed.isPresent() && !computed.get().names().isEmpty();
     var operator = Operator.atMostOneFromBson(parser);
     var collector = Collector.atMostOneFromBson(parser, parseOptions.allow10k(), useAggregation);
@@ -231,6 +221,7 @@ public sealed interface SearchQuery extends Query permits CollectorQuery, Operat
       if (resolvedCollector instanceof AggregationCollector aggregationCollector) {
         AggregationValidator validator = new AggregationValidator(parser.getContext());
         validator.validateSort(aggregationCollector, sortSpec);
+        validator.validateScopes(aggregationCollector, returnScope.unwrap().map(ReturnScope::path));
         resolvedCollector = aggregationCollector.withSortSpec(sortSpec);
       }
       return new CollectorQuery(
@@ -293,9 +284,34 @@ public sealed interface SearchQuery extends Query permits CollectorQuery, Operat
             && AggregationCollector.isAggregationCapable(document);
     try (var guard = Tracing.simpleSpanGuard("Query.fromBson")) {
       try (var parser = BsonDocumentParser.fromRoot(document).build()) {
-        return fromBson(parser, queryOptimizationFlags, parseOptions, useAggregation, missingIndex);
+        var computed = parseComputedFields(document, parser, parseOptions.computedFieldsEnabled());
+        var boundParser =
+            computed.map(fields -> parser.withExpressionFields(fields.names())).orElse(parser);
+        return fromBson(
+            boundParser,
+            queryOptimizationFlags,
+            parseOptions,
+            useAggregation,
+            missingIndex,
+            computed);
       }
     }
+  }
+
+  private static Optional<ComputedFields> parseComputedFields(
+      BsonDocument document, DocumentParser parser, boolean enabled) throws BsonParseException {
+    // The optional document parser treats explicit null as absent. Gate on the wire key.
+    if (!enabled && !document.containsKey(Fields.COMPUTED_FIELDS.getName())) {
+      return Optional.empty();
+    }
+    var raw = parser.getField(Fields.COMPUTED_FIELDS).unwrap();
+    if (!enabled) {
+      return parser
+          .getContext()
+          .child(Fields.COMPUTED_FIELDS.getName())
+          .handleSemanticError("is not currently supported on this cluster");
+    }
+    return raw.isPresent() ? Optional.of(ComputedFields.parse(raw.get())) : Optional.empty();
   }
 
   Optional<ComputedFields> computedFields();

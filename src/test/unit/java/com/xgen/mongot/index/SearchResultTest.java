@@ -25,10 +25,14 @@ import org.bson.BsonBoolean;
 import org.bson.BsonDocument;
 import org.bson.BsonDouble;
 import org.bson.BsonInt32;
+import org.bson.BsonInt64;
+import org.bson.BsonMinKey;
 import org.bson.BsonObjectId;
 import org.bson.BsonString;
+import org.bson.BsonValue;
 import org.bson.UuidRepresentation;
 import org.bson.types.ObjectId;
+import org.junit.Assert;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
@@ -326,6 +330,32 @@ public class SearchResultTest {
   }
 
   public static class TestLogic {
+    @Test
+    public void shardProtocolPreservesOtherScalarsAndEscapesTermKeys() throws BsonParseException {
+      var values =
+          List.<BsonValue>of(
+              new BsonString("a\0\1$."),
+              new BsonString(""),
+              new BsonInt64(Long.MAX_VALUE),
+              new BsonMinKey(),
+              BsonBoolean.TRUE);
+      var document =
+          SearchResultBuilder.builder()
+              .id(new BsonInt32(1))
+              .score(1f)
+              .searchSortValues(SearchSortValues.create(values, true))
+              .build()
+              .toBson();
+      var wire = document.getDocument("$searchSortValues");
+      Assert.assertEquals(new BsonDocument("a\1\1\1\2$.", BsonBoolean.TRUE), wire.get("_0"));
+      Assert.assertEquals(new BsonDocument("", BsonBoolean.TRUE), wire.get("_1"));
+      for (int i = 2; i < values.size(); i++) {
+        Assert.assertEquals(values.get(i), wire.get("_" + i));
+      }
+      Assert.assertEquals(document, SearchResult.fromBson(document).toBson());
+      Assert.assertEquals(
+          values.getFirst(), SearchSortValues.create(values).toBson().asDocument().get("_0"));
+    }
 
     @Test
     public void testFailsToInstantiateWithoutIdAndStoredSource() {

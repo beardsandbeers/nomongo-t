@@ -63,6 +63,13 @@ public record CollectorQuery(
     return this.collector.toBson();
   }
 
+  public boolean hasFacetExclusions() {
+    return switch (this.collector) {
+      case FacetCollector facet -> facet.drillSidewaysInfo().isPresent();
+      case AggregationCollector aggregation -> aggregation.hasFacetExclusions();
+    };
+  }
+
   public CollectorQuery withOperator(Operator operator) {
     Collector materialized =
         switch (this.collector) {

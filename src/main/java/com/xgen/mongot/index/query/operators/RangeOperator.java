@@ -96,12 +96,14 @@ public record RangeOperator(
     var lowerInclusive = gte.unwrap().isPresent();
     var upperInclusive = lte.unwrap().isPresent();
 
+    var paths = Operators.parseFieldPath(parser);
     var bounds =
-        boundsFromDefinition(parser.getContext(), lower, upper, lowerInclusive, upperInclusive);
+        boundsFromDefinition(
+            parser.getContext(), paths, lower, upper, lowerInclusive, upperInclusive);
 
     return new RangeOperator(
         Operators.parseScore(parser),
-        Operators.parseFieldPath(parser),
+        paths,
         bounds,
         parser.getField(Fields.DOES_NOT_AFFECT).unwrap());
   }
@@ -125,6 +127,7 @@ public record RangeOperator(
 
   private static RangeBound<?> boundsFromDefinition(
       BsonParseContext context,
+      List<FieldPath> paths,
       Optional<Point> lower,
       Optional<Point> upper,
       boolean lowerInclusive,
@@ -158,7 +161,8 @@ public record RangeOperator(
               lower.map(p -> (NumericPoint) p),
               upper.map(p -> (NumericPoint) p),
               lowerInclusive,
-              upperInclusive);
+              upperInclusive,
+              paths);
       case OBJECT_ID ->
           ObjectIdRangeBound.create(
               context,

@@ -177,7 +177,10 @@ public abstract sealed class TermsAccumulator extends BucketsAccumulator
       boolean isRoot,
       TypeField typeField)
       throws IOException {
-    String luceneField = typeField.getLuceneFieldName(spec.getPath(), Optional.empty());
+    String luceneField =
+        typeField.getLuceneFieldName(
+            spec.getPath(),
+            context.getFieldResolver().flatMap(AggregationFieldResolver::returnScope));
     // Prefer a cached top-level view (reuses a previously built global OrdinalMap); building the
     // OrdinalMap from scratch is expensive on large indexes.
     Optional<SortedSetDocValues> cachedValues =

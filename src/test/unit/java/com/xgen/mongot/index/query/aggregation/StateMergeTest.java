@@ -68,6 +68,23 @@ public class StateMergeTest extends AggregationTestSupport {
   }
 
   @Test
+  public void mergeStateFrom_preservesResidualInBothReductions() throws Exception {
+    buildIndex(
+        List.of(new TestDoc("A", "x", Long.MAX_VALUE), new TestDoc("A", "x", Long.MIN_VALUE + 2)),
+        1);
+    var field = FieldPath.parse(PRICE_FIELD);
+    var merged =
+        mergeBothWays(
+            cityTermsWith(new SumAggregationSpec("s", field), new AvgAggregationSpec("a", field)),
+            newContextWithFieldResolver());
+    for (var result : List.of(merged.byState(), merged.byFold())) {
+      var metrics = bucket(terms(result), "A").getChildResults();
+      assertEquals(1.0, metrics.get("s").toStandaloneBson().asDouble().getValue(), 0.0);
+      assertEquals(0.5, metrics.get("a").toStandaloneBson().asDouble().getValue(), 0.0);
+    }
+  }
+
+  @Test
   public void mergeStateFrom_avgUnderDenseTerms_matchesResultFold() throws Exception {
     buildIndex(DATASET, 2);
     MergedPair merged =

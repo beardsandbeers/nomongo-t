@@ -1,5 +1,6 @@
 package com.xgen.mongot.index.lucene;
 
+import com.google.common.collect.Maps;
 import com.xgen.mongot.index.lucene.searcher.LuceneIndexSearcher;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.ReturnScope;
@@ -9,13 +10,50 @@ import com.xgen.mongot.util.FieldPath;
 import java.io.IOException;
 import java.util.Map;
 import java.util.Optional;
-import org.apache.lucene.facet.DrillDownQuery;
+import java.util.function.Supplier;
 import org.apache.lucene.facet.FacetsConfig;
 import org.apache.lucene.search.Query;
 
 class GenericDrillSidewaysFactory {
 
-  static Map<String, LuceneDrillSideways> from(
+  record FacetQuery(MongotDrillSideways facets, Supplier<Query> membership) {
+    FacetQuery(MongotDrillSideways facets, Query predicate) {
+      this(facets, () -> predicate);
+    }
+
+    Query predicate() {
+      return this.membership.get();
+    }
+  }
+
+  /**
+   * Each named facet asks for its predicate once per search. Share a projection between those
+   * requests and release it after the last alias obtains it, including under concurrent counting.
+   */
+  static Supplier<Query> forAliases(int aliases, Supplier<Query> build) {
+    if (aliases == 1) {
+      return build;
+    }
+    return new Supplier<>() {
+      private int remaining;
+      private Optional<Query> cached = Optional.empty();
+
+      @Override
+      public synchronized Query get() {
+        var query = this.cached.orElseGet(build);
+        if (this.remaining == 0) {
+          this.remaining = aliases;
+          this.cached = Optional.of(query);
+        }
+        if (--this.remaining == 0) {
+          this.cached = Optional.empty();
+        }
+        return query;
+      }
+    };
+  }
+
+  static Map<String, FacetQuery> from(
       Map<String, Query> facetToOperatorQueries,
       FacetCollector collector,
       LuceneIndexSearcher searcher,
@@ -23,21 +61,25 @@ class GenericDrillSidewaysFactory {
       Optional<ReturnScope> returnScope)
       throws IOException, InvalidQueryException {
 
+    return fromPredicates(
+        Maps.transformValues(facetToOperatorQueries, query -> () -> query),
+        collector,
+        searcher,
+        facetContext,
+        returnScope);
+  }
+
+  static Map<String, FacetQuery> fromPredicates(
+      Map<String, Supplier<Query>> facetToOperatorQueries,
+      FacetCollector collector,
+      LuceneIndexSearcher searcher,
+      LuceneFacetContext facetContext,
+      Optional<ReturnScope> returnScope) {
     MongotDrillSideways genericDrillSideways =
         getDrillSideways(collector, searcher, facetContext, returnScope.map(ReturnScope::path));
     return CollectionUtils.newMapFromKeys(
         facetToOperatorQueries,
-        (facetName, operatorQuery) ->
-            new LuceneDrillSideways(
-                genericDrillSideways, getLuceneDrillDownQuery(facetName, operatorQuery)));
-  }
-
-  private static DrillDownQuery getLuceneDrillDownQuery(
-      String facetName, Query facetOperatorQuery) {
-    DrillDownQuery drillDownQuery =
-        new DrillDownQuery(LuceneFacetContext.FACETS_CONFIG, facetOperatorQuery);
-    drillDownQuery.add(facetName);
-    return drillDownQuery;
+        (facetName, operatorQuery) -> new FacetQuery(genericDrillSideways, operatorQuery));
   }
 
   private static MongotDrillSideways getDrillSideways(

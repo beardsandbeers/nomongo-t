@@ -17,9 +17,8 @@ import org.bson.BsonValue;
  * <p>{@link NumericFieldOptions.Representation#INT64 INT64}: doc values store the raw {@code long}.
  * Double {@code NaN} inputs are collapsed to {@code Long.MIN_VALUE} at index time (see {@code
  * IndexableFieldFactory.sortableNumericIndexedValue}) and cannot be distinguished from a true
- * {@code Long.MIN_VALUE} on decode. Decoding widens to {@code double}; magnitudes greater than 2^53
- * may lose integer precision in sum/avg, matching MQL {@code $avg} which aggregates in IEEE-754
- * double.
+ * {@code Long.MIN_VALUE} on decode. Sum and average pass raw integers to the compensated sum,
+ * preserving the low bits above 2^53.
  *
  * <p>Follow-up: distinguish INT64 {@code NaN} from {@code Long.MIN_VALUE} at decode time without
  * re-encoding indexed values (CLOUDP ticket pending).

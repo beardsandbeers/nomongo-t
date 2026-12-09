@@ -52,8 +52,7 @@ public class ScoreDetailsWrappedQuery extends Query {
       case WrappedQuery profiled -> {
         var child = wrap(profiled.getQuery());
         yield child.computed
-            ? new ScoreDetailsWrappedQuery(
-                new WrappedQuery(child, profiled.getOperatorPath()), true)
+            ? new ScoreDetailsWrappedQuery(profiled.withQuery(child), true)
             : new ScoreDetailsWrappedQuery(profiled, false);
       }
       case ComputedDisjunction group ->
@@ -86,8 +85,16 @@ public class ScoreDetailsWrappedQuery extends Query {
       }
       case BoostQuery boosted -> {
         var child = wrap(boosted.getQuery());
-        yield new ScoreDetailsWrappedQuery(
-            child.computed ? new BoostQuery(child, boosted.getBoost()) : boosted, child.computed);
+        if (!child.computed) {
+          yield new ScoreDetailsWrappedQuery(boosted, false);
+        }
+        // A zero boost inserts a ConstantScoreQuery on rewrite unless it sees one directly.
+        // Keep that layer visible. Its operand already carries the score-details wrapper.
+        Query operand =
+            boosted.getBoost() == 0f && child.luceneQuery instanceof ConstantScoreQuery
+                ? child.luceneQuery
+                : child;
+        yield new ScoreDetailsWrappedQuery(new BoostQuery(operand, boosted.getBoost()), true);
       }
       case ConstantScoreQuery constant -> {
         var child = wrap(constant.getQuery());

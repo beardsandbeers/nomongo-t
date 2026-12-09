@@ -23,6 +23,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.zip.CRC32;
 import org.bson.types.ObjectId;
 
@@ -198,6 +199,15 @@ public class DynamicFeatureFlagRegistry {
   }
 
   /**
+   * Pin a cluster-invariant flag for one fan-out. Each worker records the evaluation in its own
+   * explain context.
+   */
+  public BooleanSupplier snapshotClusterInvariant(DynamicFeatureFlags flag) {
+    var config = this.internalConfigs.get(flag.getName());
+    return () -> evaluateClusterInvariant(flag.getName(), flag.getFallback(), config);
+  }
+
+  /**
    * Evaluates a dynamic feature flag for an cluster invariant entityId (eg. orgId). Introducing
    * this method to simplify evaluation of DFFs with ORG, MONGOT_CLUSTER and GROUP scopes.
    *
@@ -206,7 +216,12 @@ public class DynamicFeatureFlagRegistry {
    * @return {@code true} if the feature is enabled, {@code false} if disabled or not found.
    */
   public boolean evaluateClusterInvariant(String featureFlagName, boolean fallback) {
-    InternalDynamicFeatureFlagConfig config = this.internalConfigs.get(featureFlagName);
+    return evaluateClusterInvariant(
+        featureFlagName, fallback, this.internalConfigs.get(featureFlagName));
+  }
+
+  private boolean evaluateClusterInvariant(
+      String featureFlagName, boolean fallback, InternalDynamicFeatureFlagConfig config) {
     if (config == null) {
       FLOGGER.atWarning().atMostEvery(5, TimeUnit.MINUTES).log(
           "Feature flag not present in registry, falling back to provided value");

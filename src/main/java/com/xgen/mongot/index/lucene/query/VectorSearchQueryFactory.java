@@ -147,6 +147,7 @@ class VectorSearchQueryFactory {
                     criteria.parentFilter().get(),
                     SingleQueryContext.createQueryRoot(queryContext.getIndexReader())
                         .withTermSelection(queryContext.getTermSelection())
+                        .withSynonyms(queryContext.synonyms)
                         .withComputed(queryContext.computed())))
             : Optional.empty();
 

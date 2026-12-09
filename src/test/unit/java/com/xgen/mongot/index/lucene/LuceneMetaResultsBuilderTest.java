@@ -50,15 +50,19 @@ import java.util.Optional;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.NumericDocValuesField;
+import org.apache.lucene.document.SortedNumericDocValuesField;
 import org.apache.lucene.document.StringField;
 import org.apache.lucene.facet.DrillSideways.DrillSidewaysResult;
 import org.apache.lucene.facet.Facets;
+import org.apache.lucene.facet.FacetsCollector;
 import org.apache.lucene.facet.FacetsCollectorManager;
 import org.apache.lucene.facet.FacetsConfig;
 import org.apache.lucene.facet.sortedset.SortedSetDocValuesFacetField;
+import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.search.FieldExistsQuery;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.TermQuery;
@@ -337,6 +341,114 @@ public class LuceneMetaResultsBuilderTest {
       // Default bucket: 3 docs (totalCount - facetDocsCount = 6 - 3 = 3)
       assertEquals(new BsonString("other"), buckets.get(2).getId());
       assertEquals(3L, buckets.get(2).getCount());
+    }
+  }
+
+  @Test
+  public void drillSidewaysDefaultUsesDistinctProjectedDocumentsAtBothTerminals() throws Exception {
+    var context = createFacetContextWithNumberField(PRICE_FIELD);
+    var definition =
+        new FacetDefinition.NumericFacetDefinition(
+            PRICE_FIELD,
+            Optional.of("other"),
+            List.of(new BsonInt64(0), new BsonInt64(10), new BsonInt64(20), new BsonInt64(30)));
+    var coarse =
+        new FacetDefinition.NumericFacetDefinition(
+            PRICE_FIELD,
+            Optional.of("outside"),
+            List.of(new BsonInt64(0), new BsonInt64(30), new BsonInt64(50)));
+    var collector =
+        new FacetCollectorBuilder()
+            .operator(AllDocumentsOperator.INSTANCE)
+            .facetDefinitions(Map.of("prices", definition, "coarse", coarse))
+            .build();
+    var query =
+        CollectorQueryBuilder.builder()
+            .collector(collector)
+            .returnStoredSource(false)
+            .count(CountBuilder.builder().type(Count.Type.TOTAL).build())
+            .build();
+    var field = context.getBoundaryFacetPath(definition, Optional.empty());
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      for (var values :
+          List.of(List.of(5L, 15L, 15L), List.of(5L), List.of(40L), List.<Long>of())) {
+        var doc = new Document();
+        for (long value : values) {
+          doc.add(new SortedNumericDocValuesField(field, value));
+        }
+        writer.addDocument(doc);
+      }
+      try (var reader = DirectoryReader.open(writer)) {
+        var searcher =
+            LuceneIndexSearcher.create(
+                reader,
+                Optional::empty,
+                Optional.empty(),
+                Optional.empty(),
+                false,
+                false,
+                Optional.empty());
+        var ref = mock(LuceneIndexSearcherReference.class);
+        when(ref.getIndexSearcher()).thenReturn(searcher);
+        var all = new MatchAllDocsQuery();
+        var ds =
+            GenericDrillSidewaysFactory.from(
+                    Map.of("prices", all), collector, searcher, context, Optional.empty())
+                .get("prices")
+                .facets();
+        var matches = searcher.search(all, new FacetsCollectorManager());
+        var hasPrice = searcher.search(new FieldExistsQuery(field), new FacetsCollectorManager());
+        var combined =
+            new DrillSidewaysResult(
+                ds.buildFacetsResult(
+                    new FacetsCollector[] {matches, hasPrice}, new String[] {"prices", "coarse"}),
+                null,
+                null,
+                null,
+                null);
+        var independent =
+            Map.of(
+                "prices",
+                ds.facetResult("prices", matches),
+                "coarse",
+                ds.facetResult("coarse", hasPrice));
+        for (var named : List.of(independent, Map.of("prices", combined, "coarse", combined))) {
+          var hits = new TopDocs(new TotalHits(0, TotalHits.Relation.EQUAL_TO), new ScoreDoc[0]);
+          var local =
+              new LuceneMetaResultsBuilder(context, Optional.empty())
+                  .buildDrillSidewaysFacetMetaResults(
+                      ref, hits, query, name -> Optional.of(named.get(name)));
+          var intermediate =
+              LuceneFacetDrillSidewaysMetaBatchProducerFactory.create(
+                  query,
+                  context,
+                  ref,
+                  hits,
+                  name -> Optional.of(named.get(name)),
+                  Optional.empty());
+          var reduced =
+              FacetMergingBatchProducer.create(List.of(intermediate))
+                  .getMetaResultsAndClose(Count.Type.TOTAL);
+          var first = new FacetBucket(new BsonInt64(0), 2);
+          var second = new FacetBucket(new BsonInt64(10), 1);
+          var empty = new FacetBucket(new BsonInt64(20), 0);
+          var outside = new FacetBucket(new BsonString("other"), 2);
+          assertEquals(0L, local.count().getTotal().orElseThrow().longValue());
+          assertEquals(
+              List.of(first, second, outside), local.facet().orElseThrow().get("prices").buckets());
+          assertEquals(
+              List.of(first, second, empty, outside),
+              reduced.facet().orElseThrow().get("prices").buckets());
+          var coarseExpected =
+              List.of(
+                  first,
+                  new FacetBucket(new BsonInt64(30), 1),
+                  new FacetBucket(new BsonString("outside"), 0));
+          assertEquals(coarseExpected, local.facet().orElseThrow().get("coarse").buckets());
+          assertEquals(coarseExpected, reduced.facet().orElseThrow().get("coarse").buckets());
+        }
+      }
     }
   }
 

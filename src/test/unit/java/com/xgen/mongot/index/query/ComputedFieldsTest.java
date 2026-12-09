@@ -4,21 +4,114 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
 import com.google.errorprone.annotations.Var;
+import com.sun.management.ThreadMXBean;
 import com.xgen.mongot.util.bson.parser.BsonParseException;
+import java.lang.management.ManagementFactory;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
+import org.bson.BsonBinary;
 import org.bson.BsonDateTime;
 import org.bson.BsonDocument;
 import org.bson.BsonInt32;
 import org.bson.BsonInt64;
 import org.bson.RawBsonDocument;
+import org.bson.codecs.BsonDocumentCodec;
 import org.junit.Test;
 
 public class ComputedFieldsTest {
+  @Test
+  public void fromBson_explicitNull_respectsDisabledGate() throws Exception {
+    var enabled = new SearchQueryParseOptions(false, false, false, true);
+    for (var stage :
+        List.of(
+            "{computedFields:null,exists:{path:'v'}}",
+            "{computedFields:null,facet:{facets:{k:{type:'string',path:'group'}}}}")) {
+      for (var doc : List.of(BsonDocument.parse(stage), RawBsonDocument.parse(stage))) {
+        assertThat(
+                SearchQuery.fromBson(doc, QueryOptimizationFlags.DEFAULT_OPTIONS, enabled)
+                    .computedFields())
+            .isEmpty();
+        assertThat(
+                assertThrows(
+                    BsonParseException.class,
+                    () -> SearchQuery.fromBson(doc, QueryOptimizationFlags.DEFAULT_OPTIONS)))
+            .hasMessageThat()
+            .contains("is not currently supported");
+      }
+    }
+  }
+
+  @Test
+  public void fromBson_disabledGate_preservesDocumentTypeAndUnknownOptionErrors() throws Exception {
+    var flags = QueryOptimizationFlags.DEFAULT_OPTIONS;
+    var wrong = RawBsonDocument.parse("{computedFields:1,exists:{path:'v'}}");
+    var enabled = new SearchQueryParseOptions(false, false, false, true);
+    assertThat(
+            assertThrows(BsonParseException.class, () -> SearchQuery.fromBson(wrong, flags))
+                .getMessage())
+        .isEqualTo(
+            assertThrows(
+                    BsonParseException.class, () -> SearchQuery.fromBson(wrong, flags, enabled))
+                .getMessage());
+    var empty = RawBsonDocument.parse("{computedFields:{},exists:{path:'v'}}");
+    assertThat(SearchQuery.fromBson(empty, flags, enabled).computedFields().orElseThrow().names())
+        .isEmpty();
+    assertThat(assertThrows(BsonParseException.class, () -> SearchQuery.fromBson(empty, flags)))
+        .hasMessageThat()
+        .contains("is not currently supported");
+    var unknown = RawBsonDocument.parse("{otherOption:null,exists:{path:'v'}}");
+    assertThat(assertThrows(BsonParseException.class, () -> SearchQuery.fromBson(unknown, flags)))
+        .hasMessageThat()
+        .contains("otherOption");
+  }
+
+  @Test
+  public void parse_rawExpressionTags_agreeWithMaterializedDeclarations() throws Exception {
+    var valid =
+        RawBsonDocument.parse(
+            "{d:{$date:'2020-03-01T00:00:00Z'},value:{$cond:{if:true,then:{$add:['$d',1]},else:null}},other:{$cond:[false,1.25,{$numberLong:'9007199254740993'}]}}");
+    assertThat(ComputedFields.parse(valid))
+        .isEqualTo(ComputedFields.parse(valid.decode(new BsonDocumentCodec())));
+    var invalid =
+        RawBsonDocument.parse(
+            "{value:{$cond:[true,1,{$regularExpression:{pattern:'abc',options:''}}]}}");
+    for (var input : List.of(invalid, invalid.decode(new BsonDocumentCodec()))) {
+      assertThat(assertThrows(BsonParseException.class, () -> ComputedFields.parse(input)))
+          .hasMessageThat()
+          .contains("expected a scalar");
+    }
+  }
+
+  @Test
+  public void fromBson_invalidRawLiteral_rejectsWithoutAllocatingPayload() {
+    var options = new SearchQueryParseOptions(false, false, false, true);
+    var allocation = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+    for (int size : List.of(32, 1 << 20)) {
+      var stage = BsonDocument.parse("{computedFields:{v:{$add:[1]}},exists:{path:'v'}}");
+      stage
+          .getDocument("computedFields")
+          .getDocument("v")
+          .getArray("$add")
+          .add(new BsonBinary(new byte[size]));
+      var raw = new RawBsonDocument(stage, new BsonDocumentCodec());
+      assertThrows(
+          BsonParseException.class,
+          () -> SearchQuery.fromBson(raw, QueryOptimizationFlags.DEFAULT_OPTIONS, options));
+      long before = allocation.getCurrentThreadAllocatedBytes();
+      var error =
+          assertThrows(
+              BsonParseException.class,
+              () -> SearchQuery.fromBson(raw, QueryOptimizationFlags.DEFAULT_OPTIONS, options));
+      long allocated = allocation.getCurrentThreadAllocatedBytes() - before;
+      assertThat(error).hasMessageThat().contains("computedFields");
+      assertThat(allocated).isLessThan(128 * 1024L);
+    }
+  }
+
   @Test
   public void kind_nullSum_reportsNullishResult() throws Exception {
     var fields = ComputedFields.parse(BsonDocument.parse("{a:null,b:true,v:{$add:['$a','$b']}}"));
@@ -301,6 +394,47 @@ public class ComputedFieldsTest {
     assertThrows(
         ComputedFields.EvaluationException.class, () -> fields.evaluate("v", ref -> decimal));
     assertThat(fields.evaluate("guarded", ref -> decimal)).isEqualTo(new BsonInt32(7));
+  }
+
+  @Test
+  public void multiplyPreservesParallelFloatingProductAndFinalIntegerWidth() throws Exception {
+    var fields =
+        ComputedFields.parse(
+            BsonDocument.parse(
+                """
+                {wide: {$multiply: ["$n", 3, 1.0]}, exact: {$multiply: ["$n", 3]},
+                 overflow: {$multiply: ["$n", 3, 1024]},
+                 zero: {$multiply: [2147483647, 2, 0]}, longZero: {$multiply: ["$n", 0]},
+                 one: {$add: [2147483647, 1, -2147483647]}, guarded: {$multiply: [null, {$divide:[1,0]}]}}
+                """));
+    var n = new BsonInt64(9007199254740993L);
+    assertThat(fields.evaluate("wide", p -> n).asDouble().getValue())
+        .isEqualTo(27021597764222976.0);
+    assertThat(fields.evaluate("overflow", p -> n).asDouble().getValue())
+        .isEqualTo(27021597764222976.0 * 1024.0);
+    assertThat(fields.evaluate("exact", p -> n)).isEqualTo(new BsonInt64(27021597764222979L));
+    assertThat(fields.evaluate("zero", p -> n)).isEqualTo(new BsonInt32(0));
+    assertThat(fields.evaluate("longZero", p -> n)).isEqualTo(new BsonInt64(0));
+    assertThat(fields.evaluate("one", p -> n)).isEqualTo(new BsonInt32(1));
+    assertThat(fields.evaluate("guarded", p -> n).isNull()).isTrue();
+  }
+
+  @Test
+  public void nullOnlyArithmeticKeepsItsKindAndEvaluationOrder() throws Exception {
+    var fields =
+        ComputedFields.parse(
+            BsonDocument.parse(
+                """
+                {n: null, m: {$multiply: ["$n", 1]}, d: {$divide:[1,"$n"]},
+                 s: {$subtract:["$n",{$date:{$numberLong:"0"}}]},
+                 err: {$multiply:[{$divide:[1,0]},"$n"]}}
+                """));
+    for (var name : List.of("m", "d", "s", "err")) {
+      assertThat(fields.kind(name)).isEqualTo(ComputedFields.Kind.NULLISH);
+    }
+    assertThrows(
+        ComputedFields.EvaluationException.class,
+        () -> fields.evaluate("err", p -> ComputedFields.MISSING));
   }
 
   @Test

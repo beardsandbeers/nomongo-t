@@ -79,8 +79,17 @@ public class SearchQueryFactoryContext implements QueryFactoryContext {
   public SafeQueryBuilder synonymQueryBuilder(
       StringPath stringPath, Optional<FieldPath> embeddedRoot, String synonymMappingName)
       throws InvalidQueryException {
+    return synonymQueryBuilder(stringPath, embeddedRoot, synonymMappingName, Optional.empty());
+  }
+
+  public SafeQueryBuilder synonymQueryBuilder(
+      StringPath stringPath,
+      Optional<FieldPath> embeddedRoot,
+      String synonymMappingName,
+      Optional<SynonymRegistry.Lookup> lookup)
+      throws InvalidQueryException {
     return SafeQueryBuilder.createSynonymsQueryBuilder(
-        getSynonymAnalyzer(synonymMappingName, stringPath, embeddedRoot));
+        getSynonymAnalyzer(synonymMappingName, stringPath, embeddedRoot, lookup));
   }
 
   public Optional<AutocompleteFieldDefinition> getAutocompleteDefinition(
@@ -309,9 +318,22 @@ public class SearchQueryFactoryContext implements QueryFactoryContext {
   public Analyzer getSynonymAnalyzer(
       String synonymMappingName, StringPath stringPath, Optional<FieldPath> embeddedRoot)
       throws InvalidQueryException {
+    return getSynonymAnalyzer(synonymMappingName, stringPath, embeddedRoot, Optional.empty());
+  }
+
+  public Analyzer getSynonymAnalyzer(
+      String synonymMappingName,
+      StringPath stringPath,
+      Optional<FieldPath> embeddedRoot,
+      Optional<SynonymRegistry.Lookup> lookup)
+      throws InvalidQueryException {
     SynonymMapping synonymMapping =
         InvalidQueryException.wrapIfThrows(
-            () -> this.synonymRegistry.get(synonymMappingName), SynonymMappingException.class);
+            () ->
+                lookup.isPresent()
+                    ? lookup.get().get(this.synonymRegistry, synonymMappingName)
+                    : this.synonymRegistry.get(synonymMappingName),
+            SynonymMappingException.class);
 
     String fieldAnalyzerName = getAnalyzerMeta(stringPath, embeddedRoot).getName();
     InvalidQueryException.validate(

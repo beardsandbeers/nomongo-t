@@ -190,6 +190,186 @@ def check_late_cursor_failure(client, wait_for):
     assert [r["position"] for r in direct_hits(client, index.index_id, healthy)] == [128]
 
 
+def check_sorted_computed_scores(collection, wait_for):
+    bookings = collection.database.sorted_pickups
+    bookings.insert_many(
+        [
+            {
+                "_id": i,
+                "position": i,
+                "tag": "ready" if i % 2 else "held",
+                **({"eligible": True} if i % 2 else {}),
+                **({"bonus": True} if i == 1 else {}),
+            }
+            for i in range(128)
+        ]
+    )
+    bookings.create_search_index(
+        {
+            "name": "default",
+            "definition": {
+                "storedSource": True,
+                "mappings": {
+                    "fields": {
+                        "position": NUMBER,
+                        "tag": {"type": "token"},
+                        "eligible": {"type": "boolean"},
+                        "bonus": {"type": "boolean"},
+                    }
+                },
+            },
+        }
+    )
+    wait_for(
+        "sorted score fixture replication",
+        lambda: list(
+            bookings.aggregate(
+                [{"$searchMeta": {"exists": {"path": "tag"}, "count": {"type": "total"}}}]
+            )
+        ),
+        lambda rows: bool(rows) and rows[0]["count"]["total"] == 128,
+    )
+
+    fields = {"safe": {"$divide": [1, 1]}, "fault": {"$add": [0, {"$divide": [1, 0]}]}}
+    required = {
+        "compound": {
+            "minimumShouldMatch": 2,
+            "should": [{"equals": {"path": "tag", "value": "ready"}}, {"exists": {"path": "safe"}}],
+        }
+    }
+    threshold = {
+        "compound": {"minimumShouldMatch": 1, "should": [required, {"exists": {"path": "fault"}}]}
+    }
+    gate = {"exists": {"path": "eligible", "score": {"boost": {"value": 3.5}}}}
+    bonus = {"exists": {"path": "bonus", "score": {"boost": {"value": 0.75}}}}
+    operator = {"compound": {"must": [gate], "filter": [threshold], "should": [bonus]}}
+    options = {"computedFields": fields, "sort": {"position": 1}}
+    expected = [(i, 4.25 if i == 1 else 3.5) for i in range(1, 128, 2)]
+    rows = list(
+        bookings.aggregate(
+            [
+                {"$search": {**options, **operator}},
+                {"$project": {"score": {"$meta": "searchScore"}}},
+            ],
+            batchSize=2,
+        )
+    )
+    assert [(row["_id"], row["score"]) for row in rows] == expected, rows
+
+    band = {"type": "number", "path": "position", "boundaries": [0, 64, 128]}
+    metrics = {
+        "members": {"type": "count"},
+        "firstPosition": {"type": "first", "path": "position"},
+        "lastPosition": {"type": "last", "path": "position"},
+    }
+    metric = {"operator": operator, "facets": {"band": {**band, "aggregations": metrics}}}
+    meta = list(bookings.aggregate([{"$searchMeta": {**options, "facet": metric}}]))[0]
+    buckets = meta["facet"]["band"]["buckets"]
+    assert [(b["_id"], b["members"], b["firstPosition"], b["lastPosition"]) for b in buckets] == [
+        (0, 32, 1, 63),
+        (64, 32, 65, 127),
+    ], buckets
+
+    # A score-only error on every matching row cannot affect a metric ordered by position.
+    optional_error = {
+        "compound": {**operator["compound"], "should": [{"exists": {"path": "fault"}}]}
+    }
+    meta_without_scores = next(
+        bookings.aggregate(
+            [{"$searchMeta": {**options, "facet": {**metric, "operator": optional_error}}}]
+        )
+    )
+    assert meta_without_scores == meta, meta_without_scores
+
+    # The hit count includes position zero. It is outside this bucket, so its sort key is unused.
+    bucket_sort = {
+        "computedFields": {"priority": {"$divide": [1, "$position"]}},
+        "sort": {"priority": 1},
+        "facet": {
+            "operator": {"exists": {"path": "position"}},
+            "facets": {"band": {**band, "boundaries": [1, 4], "aggregations": metrics}},
+        },
+        "count": {"type": "total"},
+    }
+    meta = next(bookings.aggregate([{"$searchMeta": bucket_sort}]))
+    assert meta["count"]["total"] == 128, meta
+    assert meta["facet"]["band"]["buckets"] == [
+        {"_id": 1, "members": 3, "firstPosition": 3, "lastPosition": 1}
+    ], meta
+    bucket_sort["facet"]["facets"]["band"]["boundaries"] = [0, 4]
+    try:
+        list(bookings.aggregate([{"$searchMeta": bucket_sort}]))
+    except OperationFailure as exc:
+        assert "divide by zero" in str(exc), exc
+    else:
+        raise AssertionError("first/last must evaluate the sort key inside the bucket")
+
+    # This gate matches every row. The nested threshold supplies the actual membership.
+    # An optimized facet plan that flattens the threshold would also admit the held rows.
+    mask = {"range": {"path": "position", "gte": 0, "doesNotAffect": ["band"]}}
+    facet_query = {
+        "compound": {
+            "must": [{"exists": {"path": "position", "score": {"boost": {"value": 3.5}}}}],
+            "should": [bonus],
+            "filter": [required, mask],
+        }
+    }
+    rows = list(
+        bookings.aggregate(
+            [
+                {
+                    "$search": {
+                        **options,
+                        "facet": {"operator": facet_query, "facets": {"band": band}},
+                    }
+                },
+                {"$project": {"score": {"$meta": "searchScore"}, "meta": "$$SEARCH_META"}},
+            ],
+            batchSize=2,
+        )
+    )
+    assert [(row["_id"], row["score"]) for row in rows] == expected, rows
+    assert rows[0]["meta"]["facet"]["band"]["buckets"] == [
+        {"_id": 0, "count": 32},
+        {"_id": 64, "count": 32},
+    ], rows[0]
+    meta = list(
+        bookings.aggregate(
+            [
+                {
+                    "$searchMeta": {
+                        "computedFields": fields,
+                        "facet": {"operator": facet_query, "facets": {"band": band}},
+                    }
+                }
+            ]
+        )
+    )[0]
+    assert meta["facet"] == rows[0]["meta"]["facet"], meta
+
+    # Excluding an enclosing compound from the bucket count includes its low-position siblings.
+    upper = {
+        "compound": {
+            "filter": [{"range": {"path": "position", "gte": 64}}],
+            "doesNotAffect": ["band"],
+        }
+    }
+    side = {"compound": {"must": [gate], "filter": [required, upper]}}
+    stage = {**options, "facet": {"operator": side, "facets": {"band": band}}}
+    rows = list(bookings.aggregate([{"$search": stage}, {"$project": {"meta": "$$SEARCH_META"}}]))
+    assert [r["_id"] for r in rows] == list(range(65, 128, 2)), rows
+    # Native builds can disable drill-sideways. The feature-on integration run checks the
+    # additional bucket against an explicit exclusion on the equivalent leaf operator.
+    leaf = {"range": {"path": "position", "gte": 64, "doesNotAffect": ["band"]}}
+    side["compound"]["filter"] = [required, leaf]
+    leaf_meta = next(
+        bookings.aggregate(
+            [{"$search": stage}, {"$limit": 1}, {"$project": {"meta": "$$SEARCH_META"}}]
+        )
+    )["meta"]
+    assert rows[0]["meta"]["facet"] == leaf_meta["facet"], (rows[0], leaf_meta)
+
+
 def catalog_state(client, index_id):
     description = client.get_index(api.GetIndexRequest(index_id=index_id))
     return (
@@ -386,6 +566,33 @@ def check_virtual_fields(client, collection, owners, physical_order, facet, expe
         print("Skipped embedded sort checks because scoped sorting is disabled", flush=True)
     if not check_computed_scoped_facet(collection):
         print("Skipped embedded facet checks because scoped facets are disabled", flush=True)
+    # The standalone RPC installs a deadline. Its facet scorer must accept bounded leaf ranges.
+    excluded = {
+        "computedFields": {"marker": 1},
+        "facet": {
+            "operator": {
+                "compound": {
+                    "filter": [
+                        {"range": {"path": "marker", "gte": 1}},
+                        {"range": {"path": "capacity", "gte": 0, "doesNotAffect": ["sizes"]}},
+                    ]
+                }
+            },
+            "facets": {"sizes": {"type": "number", "path": "capacity", "boundaries": [0, 16, 30]}},
+        },
+        "count": {"type": "total"},
+    }
+    native_meta = next(collection.aggregate([{"$searchMeta": {"index": "pickup", **excluded}}]))
+    assert native_meta == {
+        "count": {"total": 3},
+        "facet": {"sizes": {"buckets": [{"_id": 0, "count": 2}, {"_id": 16, "count": 1}]}},
+    }, native_meta
+    for owner in owners:
+        reply = client.search_meta(
+            api.SearchMetaRequest(target_index_id=owner.index_id, query_bson=encode_bson(excluded))
+        )
+        assert decode_bson(reply.metadata_bson) == native_meta
+
     # A fresh name checks virtual binding. Shadowing with opposite values detects a physical read.
     definitions = {
         "computedFields": {
@@ -452,6 +659,75 @@ def check_virtual_fields(client, collection, owners, physical_order, facet, expe
         },
         "returnStoredSource": True,
     }
+    # The pinned join searcher disables its query cache. Explaining this hit must
+    # preserve the short circuit in the non-scoring group.
+    scored_join = {
+        **joined,
+        "index": "pickup",
+        "computedFields": {**joined["computedFields"], "invalidRatio": {"$divide": [1, 0]}},
+        "scoreDetails": True,
+        "compound": {
+            "must": [{"exists": {"path": "capacity"}}],
+            "filter": [
+                *joined["compound"]["filter"],
+                {
+                    "compound": {
+                        "should": [
+                            {"exists": {"path": "capacity"}},
+                            {"exists": {"path": "invalidRatio"}},
+                        ]
+                    }
+                },
+            ],
+        },
+    }
+    project_scores = {
+        "$project": {
+            "score": {"$meta": "searchScore"},
+            "detail": {"$meta": "searchScoreDetails"},
+        }
+    }
+    explained = list(collection.aggregate([{"$search": scored_join}, project_scores]))
+    assert [row["_id"] for row in explained] == [418], explained
+    assert explained[0]["score"] == explained[0]["detail"]["value"], explained
+
+    def confirmed(details):
+        labels = [details["description"]] if details["description"].startswith("confirmed ") else []
+        for child in details.get("details", []):
+            labels.extend(confirmed(child))
+        return labels
+
+    assert confirmed(explained[0]["detail"]) == ["confirmed should[0]"], explained
+    # The translator groups indexed paths after computed alternatives. Keep the
+    # original index when a single path wins and identify a combined posting as a group.
+    for paths, lower, label in [
+        (["available", "capacity"], 0, "confirmed path[1]"),
+        (["capacity", "available"], 0, "confirmed path[0]"),
+        (["capacity", "available", "reserved"], 0, "confirmed indexed paths"),
+        (["reserved", "available"], -2, "confirmed path[1]"),
+    ]:
+        stage = {
+            **scored_join,
+            "compound": {
+                **scored_join["compound"],
+                "filter": [*joined["compound"]["filter"], {"range": {"path": paths, "gt": lower}}],
+            },
+        }
+        rows = list(collection.aggregate([{"$search": stage}, project_scores]))
+        assert [row["_id"] for row in rows] == [418], rows
+        assert rows[0]["score"] == rows[0]["detail"]["value"], rows
+        assert confirmed(rows[0]["detail"]) == [label], rows
+
+    filter_only = {
+        "index": "pickup",
+        **by_reservation,
+        "compound": {"filter": [{"equals": {"path": "available", "value": 17}}]},
+        "scoreDetails": True,
+    }
+    explained_filter = list(collection.aggregate([{"$search": filter_only}, project_scores]))
+    assert [row["_id"] for row in explained_filter] == [417], explained_filter
+    assert explained_filter[0]["score"] == explained_filter[0]["detail"]["value"] == 0
+
     rejected = {**joined, "computedFields": {"capacity": 1}}
     rows = list(collection.aggregate([{"$search": {"index": "pickup", **joined}}]))
     assert [row["_id"] for row in rows] == [418], rows
@@ -809,3 +1085,4 @@ def check_field_compatibility(client, collection, wait_for, *, computed_fields=F
         assert [r["_id"] for r in direct_hits(client, index.index_id, body)] == [418, 417]
         assert [r["_id"] for r in direct_hits(client, push.index_id, computed_child)] == [418]
         check_late_cursor_failure(client, wait_for)
+        check_sorted_computed_scores(collection, wait_for)

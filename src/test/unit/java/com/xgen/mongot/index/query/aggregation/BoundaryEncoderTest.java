@@ -22,6 +22,18 @@ import org.junit.Test;
 public class BoundaryEncoderTest {
 
   @Test
+  public void exclusiveEdgesRemainAboveAllStoredValuesBelowThem() {
+    var int64 = number(Representation.INT64);
+    assertTrue(BoundaryEncoder.lastEdgeInclusive(new BsonDouble(0x1.0p63), int64));
+    assertTrue(!BoundaryEncoder.lastEdgeInclusive(new BsonDouble(Math.nextDown(0x1.0p63)), int64));
+    long edge = (1L << 53) + 1;
+    assertEquals(
+        LuceneDoubleConversionUtils.toMqlSortableLong(Math.nextUp(0x1.0p53)),
+        BoundaryEncoder.encode(
+            new BsonInt64(edge), number(Representation.DOUBLE), TypeField.NUMBER_DOUBLE_V2));
+  }
+
+  @Test
   public void encoderInt64Representation() {
     assertEquals(
         100L,

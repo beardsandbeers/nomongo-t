@@ -9,12 +9,12 @@ import java.util.Optional;
 /** Lucene leaf accumulator for the {@code sum} aggregation operator. */
 final class SumAccumulator extends Accumulator {
   private final ResolvedNumericMetricField metricField;
-  private final DoubleArray sums;
+  private final CompensatedSum.Buckets sums;
 
   SumAccumulator(String name, ResolvedNumericMetricField metricField, AggregationContext context) {
     super(name, List.of(), context);
     this.metricField = metricField;
-    this.sums = new DoubleArray(8, context.getHeapAccountant()::add);
+    this.sums = new CompensatedSum.Buckets(context.getHeapAccountant()::add);
     declareMetric(Optional.of(metricField.luceneFieldName()));
   }
 
@@ -30,11 +30,8 @@ final class SumAccumulator extends Accumulator {
           return;
         }
         // Metric field is multi-valued or missing: only single-valued docs contribute.
-        if (!values.advanceExact(doc)) {
-          return;
-        }
         int bucketOrd = Math.toIntExact(owningBucketOrd);
-        SumAccumulator.this.sums.increment(bucketOrd, values.doubleValue());
+        values.addTo(doc, SumAccumulator.this.sums, bucketOrd);
       }
     };
   }
@@ -46,7 +43,7 @@ final class SumAccumulator extends Accumulator {
 
   @Override
   public void mergeStateFrom(Accumulator other) {
-    this.sums.add(Check.instanceOf(other, SumAccumulator.class).sums);
+    this.sums.merge(Check.instanceOf(other, SumAccumulator.class).sums);
   }
 
   @Override
@@ -54,7 +51,7 @@ final class SumAccumulator extends Accumulator {
     List<AggregationResult> results = new ArrayList<>();
     for (int i = 0; i < ordsToCollect.size(); i++) {
       int bucketOrd = (int) ordsToCollect.get(i);
-      double sum = bucketOrd < this.sums.size() ? this.sums.get(bucketOrd) : 0.0;
+      CompensatedSum sum = this.sums.get(bucketOrd);
       results.add(new SumAggregationResult(this.name, sum));
     }
     return results;

@@ -219,7 +219,6 @@ class LuceneMetaResultsBuilder {
     checkState(
         topDocs.totalHits.relation() == TotalHits.Relation.EQUAL_TO,
         "FacetsCollector did not provide an exact count");
-    var totalCount = topDocs.totalHits.value();
     return switch (collectorQuery.collector()) {
       case FacetCollector facetCollector -> {
         Map<FacetDefinition.Type, Map<String, FacetDefinition>> typeToFacetToDefinition =
@@ -236,13 +235,11 @@ class LuceneMetaResultsBuilder {
                             getDrillSidewaysBoundaryFacetResults(
                                 typeToFacetToDefinition.get(FacetDefinition.Type.NUMBER),
                                 this.facetContext,
-                                totalCount,
                                 returnScope,
                                 facetToDrillSidewaysResultsConverter),
                             getDrillSidewaysBoundaryFacetResults(
                                 typeToFacetToDefinition.get(FacetDefinition.Type.DATE),
                                 this.facetContext,
-                                totalCount,
                                 returnScope,
                                 facetToDrillSidewaysResultsConverter))
                         .flatMap(map -> map.entrySet().stream()))
@@ -289,12 +286,13 @@ class LuceneMetaResultsBuilder {
       FacetDefinition facetDefinition,
       DrillSidewaysResult drillSidewaysResult,
       LuceneFacetContext facetContext,
-      long totalCount,
+      String facetName,
       Optional<FieldPath> returnScope)
       throws IOException, InvalidQueryException {
     var boundaryDefinition = (FacetDefinition.BoundaryFacetDefinition<?>) facetDefinition;
     String path = facetContext.getBoundaryFacetPath(boundaryDefinition, returnScope);
-    FacetResult facetResult = drillSidewaysResult.facets.getAllChildren(path);
+    FacetResult facetResult =
+        MongotDrillSideways.facetsForDimension(drillSidewaysResult, facetName).getAllChildren(path);
     List<FacetBucket> results = new ArrayList<>();
     for (int i = 0; i < facetResult.labelValues.length; i++) {
       long bucketCount = facetResult.labelValues[i].value.longValue();
@@ -308,7 +306,8 @@ class LuceneMetaResultsBuilder {
       results.add(
           new FacetBucket(
               new BsonString(boundaryDefinition.defaultBucketName().get()),
-              totalCount - facetResult.value.longValue()));
+              MongotDrillSideways.defaultBucketPopulation(drillSidewaysResult, facetName)
+                  - facetResult.value.longValue()));
     }
 
     return new FacetInfo(results);
@@ -389,7 +388,7 @@ class LuceneMetaResultsBuilder {
       var result = facetToDrillSidewaysResultsConverter.apply(entry.getKey());
       if (result.isPresent()) {
         populateFacetBuckets(
-            result.get().facets,
+            MongotDrillSideways.facetsForDimension(result.get(), entry.getKey()),
             entry.getKey(),
             definition.path(),
             definition.numBuckets(),
@@ -441,7 +440,8 @@ class LuceneMetaResultsBuilder {
         result.put(entry.getKey(), new FacetInfo(List.of()));
         continue;
       }
-      Facets facetCounts = drillSidewaysResult.get().facets;
+      Facets facetCounts =
+          MongotDrillSideways.facetsForDimension(drillSidewaysResult.get(), entry.getKey());
 
       Optional<FacetResult> children =
           Optional.ofNullable(facetCounts.getTopChildren(facetDefinition.numBuckets(), lucenePath));
@@ -496,7 +496,8 @@ class LuceneMetaResultsBuilder {
         result.put(entry.getKey(), new FacetInfo(List.of()));
         continue;
       }
-      Facets facetCounts = drillSidewaysResult.get().facets;
+      Facets facetCounts =
+          MongotDrillSideways.facetsForDimension(drillSidewaysResult.get(), entry.getKey());
 
       Optional<FacetResult> children =
           Optional.ofNullable(facetCounts.getTopChildren(facetDefinition.numBuckets(), path));
@@ -522,7 +523,6 @@ class LuceneMetaResultsBuilder {
   private Map<String, FacetInfo> getDrillSidewaysBoundaryFacetResults(
       Map<String, FacetDefinition> facetToDefinition,
       LuceneFacetContext facetContext,
-      long totalCount,
       Optional<FieldPath> returnScope,
       Function<String, Optional<DrillSidewaysResult>> facetToDrillSidewaysResultsConverter)
       throws IOException, InvalidQueryException {
@@ -539,7 +539,7 @@ class LuceneMetaResultsBuilder {
                         entry.getValue(),
                         facetToDrillSidewaysResultsConverter.apply(entry.getKey()).get(),
                         facetContext,
-                        totalCount,
+                        entry.getKey(),
                         returnScope));
   }
 

@@ -79,24 +79,33 @@ final class FirstLastShardMerge {
         new BsonDocument(
             "$ifNull",
             new BsonArray(
-                List.of(new BsonString("$" + valueField(operator, name)), BsonNull.VALUE)));
+                List.of(
+                    new BsonString("$" + builder.wirePartialAlias(valueField(operator, name))),
+                    BsonNull.VALUE)));
 
-    builder.addMetricAccumulator(
-        mergedField, mergeAccumulator(operator, name, winningValue, builder.sortDirections()));
+    builder.addAliasedMetricAccumulator(
+        mergedField, mergeAccumulator(builder, operator, name, winningValue));
     builder.addMetricProjection(name, new BsonString("$$b." + mergedField));
   }
 
   private static BsonDocument mergeAccumulator(
-      Operator operator, String name, BsonValue winningValue, List<Integer> sortDirections) {
+      ShardMergePipelineBuilder builder, Operator operator, String name, BsonValue winningValue) {
+    List<Integer> sortDirections = builder.sortDirections();
     boolean isFirst = operator == Operator.FIRST;
 
     // Rows that hold a winner must sort ahead of the rest for $top and behind them for $bottom, so
     // the flag's direction follows the accumulator rather than the query.
     BsonDocument sortBy =
-        new BsonDocument(hasValueField(operator, name), new BsonInt32(isFirst ? -1 : 1));
+        new BsonDocument(
+            builder.wirePartialAlias(hasValueField(operator, name)),
+            new BsonInt32(isFirst ? -1 : 1));
+    if (!sortDirections.isEmpty()) {
+      builder.prepareSortKey(keyField(operator, name));
+    }
     for (int i = 0; i < sortDirections.size(); i++) {
       sortBy.append(
-          keyField(operator, name) + "." + keyComponent(i), new BsonInt32(sortDirections.get(i)));
+          builder.wirePartialAlias(keyField(operator, name)) + "." + keyComponent(i),
+          new BsonInt32(sortDirections.get(i)));
     }
 
     // With no sort the flag is the whole comparison: every document in a bucket is an equally good

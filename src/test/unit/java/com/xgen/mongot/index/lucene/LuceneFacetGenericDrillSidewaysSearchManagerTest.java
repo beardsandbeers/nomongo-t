@@ -4,12 +4,20 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.xgen.mongot.featureflag.FeatureFlags;
 import com.xgen.mongot.index.analyzer.wrapper.LuceneAnalyzer;
 import com.xgen.mongot.index.definition.IndexDefinition;
+import com.xgen.mongot.index.lucene.GenericDrillSidewaysFactory.FacetQuery;
 import com.xgen.mongot.index.lucene.codec.LuceneCodec;
+import com.xgen.mongot.index.lucene.explain.ProfilingIndexSearcher;
+import com.xgen.mongot.index.lucene.explain.explainers.CollectorTimingFeatureExplainer;
+import com.xgen.mongot.index.lucene.explain.explainers.MetadataFeatureExplainer;
+import com.xgen.mongot.index.lucene.explain.profiler.QueryProfiler;
+import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.index.lucene.searcher.LuceneSearcherFactory;
 import com.xgen.mongot.index.lucene.searcher.LuceneSearcherManager;
 import com.xgen.mongot.index.lucene.searcher.QueryCacheProvider;
@@ -29,11 +37,10 @@ import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.SortedDocValuesField;
 import org.apache.lucene.document.StringField;
-import org.apache.lucene.facet.DrillDownQuery;
-import org.apache.lucene.facet.DrillSideways.ConcurrentDrillSidewaysResult;
+import org.apache.lucene.facet.DrillSideways.DrillSidewaysResult;
+import org.apache.lucene.facet.FacetsCollector;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
-import org.apache.lucene.search.CollectorManager;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreDoc;
@@ -51,7 +58,9 @@ import org.junit.experimental.theories.DataPoints;
 import org.junit.experimental.theories.Theories;
 import org.junit.experimental.theories.Theory;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
+import org.mockito.Mockito;
 import org.mockito.MockitoAnnotations;
 
 @RunWith(Theories.class)
@@ -62,15 +71,15 @@ public class LuceneFacetGenericDrillSidewaysSearchManagerTest {
   private static final String FACET_3 = "brandFacet";
 
   @Mock private MongotDrillSideways mockGenericDrillSideways;
-  @Mock private ConcurrentDrillSidewaysResult mockResult;
+  @Mock private DrillSidewaysResult mockResult;
 
   private LuceneIndexSearcherReference searcherReference;
   private IndexWriter indexWriter;
   private Directory directory;
   private Query testQuery;
 
-  private Map<String, LuceneDrillSideways> facetQueries;
-  private LuceneDrillSideways mockLuceneDrillSideways;
+  private Map<String, FacetQuery> facetQueries;
+  private FacetQuery facetQuery;
 
   @Before
   public void setUp() throws Exception {
@@ -105,13 +114,8 @@ public class LuceneFacetGenericDrillSidewaysSearchManagerTest {
 
     this.testQuery = new MatchAllDocsQuery();
     this.facetQueries = new HashMap<>();
-    DrillDownQuery mockDrillDownQuery = new DrillDownQuery(null, this.testQuery);
-    this.mockLuceneDrillSideways =
-        new LuceneDrillSideways(this.mockGenericDrillSideways, mockDrillDownQuery);
-
-    when(this.mockGenericDrillSideways.searchSafe(
-            any(DrillDownQuery.class), any(CollectorManager.class)))
-        .thenReturn(this.mockResult);
+    this.facetQuery = new FacetQuery(this.mockGenericDrillSideways, this.testQuery);
+    when(this.mockGenericDrillSideways.facetResult(any(), any())).thenReturn(this.mockResult);
   }
 
   @After
@@ -125,10 +129,8 @@ public class LuceneFacetGenericDrillSidewaysSearchManagerTest {
   public void computedFacetFailureRetainsItsPublicType(Optional<NamedExecutorService> executor)
       throws Exception {
     var failure = new ComputedFields.EvaluationException("array operand");
-    when(this.mockGenericDrillSideways.searchSafe(
-            any(DrillDownQuery.class), any(CollectorManager.class)))
-        .thenThrow(failure);
-    this.facetQueries.put(FACET_1, this.mockLuceneDrillSideways);
+    when(this.mockGenericDrillSideways.facetResult(any(), any())).thenThrow(failure);
+    this.facetQueries.put(FACET_1, this.facetQuery);
     var manager =
         new LuceneFacetGenericDrillSidewaysSearchManager(
             this.testQuery, this.facetQueries, Optional.empty(), Optional.empty(), executor);
@@ -139,9 +141,42 @@ public class LuceneFacetGenericDrillSidewaysSearchManagerTest {
   }
 
   @Test
+  public void profiledFacetsDoNotSubmitOverlappingTopLevelSearches() throws Exception {
+    var searcher = this.searcherReference.getIndexSearcher();
+    var profiler = new QueryProfiler();
+    var profiled =
+        new ProfilingIndexSearcher(
+            searcher,
+            profiler,
+            new CollectorTimingFeatureExplainer(),
+            new MetadataFeatureExplainer());
+    var reference = Mockito.mock(LuceneIndexSearcherReference.class);
+    when(reference.getIndexSearcher()).thenReturn(profiled);
+    this.facetQueries.put(FACET_1, this.facetQuery);
+    this.facetQueries.put(FACET_2, this.facetQuery);
+    var executor =
+        Mockito.spy(
+            Executors.singleThreadScheduledExecutor("profiled-facets", new SimpleMeterRegistry()));
+    try {
+      var manager =
+          new LuceneFacetGenericDrillSidewaysSearchManager(
+              this.testQuery,
+              this.facetQueries,
+              Optional.empty(),
+              Optional.empty(),
+              Optional.of(executor));
+      assertThat(manager.initialSearch(reference, 10).facetResults).hasSize(2);
+      verify(executor, Mockito.never()).execute(any());
+      assertThat(profiler.explainInformation(Explain.Verbosity.EXECUTION_STATS)).hasSize(3);
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
   public void initialSearch_saturatedPool_completesAllFacets() throws Exception {
-    this.facetQueries.put(FACET_1, this.mockLuceneDrillSideways);
-    this.facetQueries.put(FACET_2, this.mockLuceneDrillSideways);
+    this.facetQueries.put(FACET_1, this.facetQuery);
+    this.facetQueries.put(FACET_2, this.facetQuery);
     var executor =
         Executors.singleThreadScheduledExecutor("nested-facets", new SimpleMeterRegistry());
     try {
@@ -176,7 +211,7 @@ public class LuceneFacetGenericDrillSidewaysSearchManagerTest {
   public void initialSearch_singleFacet_returnsExpectedResult(
       Optional<NamedExecutorService> concurrentFacetExecutor)
       throws IOException, InvalidQueryException {
-    this.facetQueries.put(FACET_1, this.mockLuceneDrillSideways);
+    this.facetQueries.put(FACET_1, this.facetQuery);
 
     LuceneFacetGenericDrillSidewaysSearchManager searchManager =
         new LuceneFacetGenericDrillSidewaysSearchManager(
@@ -204,9 +239,9 @@ public class LuceneFacetGenericDrillSidewaysSearchManagerTest {
       Optional<NamedExecutorService> concurrentFacetExecutor)
       throws IOException, InvalidQueryException {
     // Arrange
-    this.facetQueries.put(FACET_1, this.mockLuceneDrillSideways);
-    this.facetQueries.put(FACET_2, this.mockLuceneDrillSideways);
-    this.facetQueries.put(FACET_3, this.mockLuceneDrillSideways);
+    this.facetQueries.put(FACET_1, this.facetQuery);
+    this.facetQueries.put(FACET_2, this.facetQuery);
+    this.facetQueries.put(FACET_3, this.facetQuery);
 
     LuceneFacetGenericDrillSidewaysSearchManager searchManager =
         new LuceneFacetGenericDrillSidewaysSearchManager(
@@ -228,6 +263,19 @@ public class LuceneFacetGenericDrillSidewaysSearchManagerTest {
     assertThat(result.facetResults).containsKey(FACET_1);
     assertThat(result.facetResults).containsKey(FACET_2);
     assertThat(result.facetResults).containsKey(FACET_3);
+
+    // Auxiliary facet searches only supply counts. Concurrent facets need independent collectors.
+    ArgumentCaptor<FacetsCollector> collectors = ArgumentCaptor.captor();
+    verify(this.mockGenericDrillSideways, times(3)).facetResult(any(), collectors.capture());
+    assertThat(collectors.getAllValues()).containsNoDuplicates();
+    for (var collector : collectors.getAllValues()) {
+      assertThat(collector.scoreMode().needsScores()).isFalse();
+      assertThat(
+              collector.getMatchingDocs().stream()
+                  .mapToInt(FacetsCollector.MatchingDocs::totalHits)
+                  .sum())
+          .isEqualTo(3);
+    }
   }
 
   @Theory
@@ -260,7 +308,7 @@ public class LuceneFacetGenericDrillSidewaysSearchManagerTest {
       Optional<NamedExecutorService> concurrentFacetExecutor)
       throws IOException, InvalidQueryException {
     // Arrange
-    this.facetQueries.put(FACET_1, this.mockLuceneDrillSideways);
+    this.facetQueries.put(FACET_1, this.facetQuery);
 
     LuceneFacetGenericDrillSidewaysSearchManager searchManager =
         new LuceneFacetGenericDrillSidewaysSearchManager(
@@ -287,7 +335,7 @@ public class LuceneFacetGenericDrillSidewaysSearchManagerTest {
       throws IOException, InvalidQueryException {
     // Arrange
 
-    this.facetQueries.put(FACET_1, this.mockLuceneDrillSideways);
+    this.facetQueries.put(FACET_1, this.facetQuery);
 
     LuceneFacetGenericDrillSidewaysSearchManager searchManager =
         new LuceneFacetGenericDrillSidewaysSearchManager(
@@ -316,7 +364,7 @@ public class LuceneFacetGenericDrillSidewaysSearchManagerTest {
     // Arrange
     Sort sort = new Sort(new SortField("category", SortField.Type.STRING));
 
-    this.facetQueries.put(FACET_1, this.mockLuceneDrillSideways);
+    this.facetQueries.put(FACET_1, this.facetQuery);
 
     LuceneFacetGenericDrillSidewaysSearchManager searchManager =
         new LuceneFacetGenericDrillSidewaysSearchManager(
@@ -339,8 +387,8 @@ public class LuceneFacetGenericDrillSidewaysSearchManagerTest {
   @Test
   public void getMoreTopDocs_happyPath_hasNonNullDocs() throws IOException {
     // Arrange
-    this.facetQueries.put(FACET_1, this.mockLuceneDrillSideways);
-    this.facetQueries.put(FACET_2, this.mockLuceneDrillSideways);
+    this.facetQueries.put(FACET_1, this.facetQuery);
+    this.facetQueries.put(FACET_2, this.facetQuery);
 
     LuceneFacetGenericDrillSidewaysSearchManager searchManager =
         new LuceneFacetGenericDrillSidewaysSearchManager(

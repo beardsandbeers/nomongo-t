@@ -37,8 +37,8 @@ public class NumericRangeQueryFactory {
 
   private static final InclusiveRangeFactory<NumericPoint, Double> DOUBLE_INCLUSIVE_RANGE_FACTORY =
       new InclusiveRangeFactory<>(
-          new DoublePoint(-1.0 * Double.MAX_VALUE),
-          new DoublePoint(Double.MAX_VALUE),
+          new DoublePoint(Double.NEGATIVE_INFINITY),
+          new DoublePoint(Double.POSITIVE_INFINITY),
           RangeBoundToDoubleTransformer::getLower,
           RangeBoundToDoubleTransformer::getUpper);
 
@@ -62,16 +62,31 @@ public class NumericRangeQueryFactory {
    */
   public CheckedBiFunction<FieldPath, Optional<FieldPath>, Query, InvalidQueryException> fromBounds(
       RangeBound<NumericPoint> bound) {
+    // A NaN equality is representable only in the double column. The legacy mixed-type
+    // comparator alone would classify NaN as equal to every integer endpoint.
+    boolean nanSingleton =
+        bound.lowerInclusive()
+            && bound.upperInclusive()
+            && bound.getLower().orElse(null) instanceof DoublePoint lower
+            && Double.isNaN(lower.value())
+            && bound.getLower().equals(bound.getUpper());
+    var longQuery =
+        longQuery(
+            bound,
+            nanSingleton ? Optional.empty() : LONG_INCLUSIVE_RANGE_FACTORY.createRange(bound));
+    var doubleQuery =
+        doubleQuery(
+            bound,
+            nanSingleton
+                ? Optional.of(Range.of(Double.NaN, Double.NaN))
+                : DOUBLE_INCLUSIVE_RANGE_FACTORY.createRange(bound));
     return (path, embeddedRoot) ->
         BooleanComposer.constantScoreDisjunction(
-            longQuery(bound).apply(path, embeddedRoot),
-            doubleQuery(bound).apply(path, embeddedRoot));
+            longQuery.apply(path, embeddedRoot), doubleQuery.apply(path, embeddedRoot));
   }
 
   private BiFunction<FieldPath, Optional<FieldPath>, Query> longQuery(
-      RangeBound<NumericPoint> bounds) {
-    Optional<Range<Long>> inclusiveRange = LONG_INCLUSIVE_RANGE_FACTORY.createRange(bounds);
-
+      RangeBound<NumericPoint> bounds, Optional<Range<Long>> inclusiveRange) {
     return (path, embeddedRoot) ->
         inclusiveRange
             .map(
@@ -110,8 +125,7 @@ public class NumericRangeQueryFactory {
   }
 
   private BiFunction<FieldPath, Optional<FieldPath>, Query> doubleQuery(
-      RangeBound<NumericPoint> bounds) {
-    Optional<Range<Double>> inclusiveRange = DOUBLE_INCLUSIVE_RANGE_FACTORY.createRange(bounds);
+      RangeBound<NumericPoint> bounds, Optional<Range<Double>> inclusiveRange) {
 
     return (path, embeddedRoot) ->
         inclusiveRange

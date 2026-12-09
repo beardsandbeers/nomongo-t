@@ -90,6 +90,39 @@ public class FacetMergingBatchProducerTest {
   }
 
   @Test
+  public void unicodeTiesFollowLuceneOrderAtBothTerminals() throws Exception {
+    String bmp = Character.toString(0xe000);
+    String supplementary = Character.toString(0x10000);
+    var collector =
+        CollectorBuilder.facet()
+            .operator(OperatorBuilder.exists().path("_id").build())
+            .facetDefinitions(
+                Map.of(
+                    "brand",
+                    FacetDefinitionBuilder.string().numBuckets(1).path("brandPath").build()))
+            .build();
+    for (boolean intermediate : List.of(false, true)) {
+      var partitions = new ArrayList<LuceneFacetCollectorMetaBatchProducer>();
+      for (String value : List.of(supplementary, bmp)) {
+        Queue<LuceneMetaBucketProducer> buckets = new LinkedList<>();
+        buckets.add(new MockProducer(List.of(getStringFacetBucket("brand", value, 1))));
+        partitions.add(new LuceneFacetCollectorMetaBatchProducer(1, buckets, collector));
+      }
+      var merged = FacetMergingBatchProducer.create(partitions);
+      if (intermediate) {
+        var rows = getAllBatches(merged).getFirst();
+        Assert.assertEquals(new BsonString(bmp), rows.get(1).asDocument().get("bucket"));
+        Assert.assertEquals(new BsonString(supplementary), rows.get(2).asDocument().get("bucket"));
+      } else {
+        var result = merged.getMetaResultsAndClose(Count.Type.TOTAL);
+        Assert.assertEquals(
+            List.of(new FacetBucket(new BsonString(bmp), 1)),
+            result.facet().orElseThrow().get("brand").buckets());
+      }
+    }
+  }
+
+  @Test
   public void testMergingMultipleProducers() throws Exception {
     FacetMergingBatchProducer mergingBatchProducer =
         FacetMergingBatchProducer.create(
