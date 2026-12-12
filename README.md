@@ -56,6 +56,7 @@ Full-text search, vector search, mappings, and analyzers build on the upstream e
 | --- | --- |
 | Dual ingestion | Configure `syncSource.replicaSet` to run MongoDB replication alongside direct gRPC writes into separate standalone indexes in one process. See [configuration](docs/coexistence-mode.md). |
 | Standalone indexes | Run without MongoDB. Create independent named indexes and write BSON directly through gRPC `Upsert` and `Delete`. Each index owns its content and lifecycle. |
+| Computed search fields | Source builds support `computedFields` to filter and sort by values calculated for one query, such as available places (`capacity - reserved`). If the inputs are in `storedSource`, you can change the formula without rebuilding the index. See the [computed search fields guide](docs/computed-search-fields.md) for setup, syntax, and examples. |
 | Delete by query | `DeleteByQuery` exhausts matching roots in pinned readers, with parallel segment collection, native bulk deletes, dry runs, and no client-supplied document limit. See the [API guide](docs/standalone-mongot.md#delete-by-query). |
 | Inline `join` search predicate | Filter or exclude local documents using matching keys from another index or the same index, while retaining local relevance, sorting, counts, and facets. Eligible string and ObjectId joins retry with ordinal bitmaps when hash membership reaches a key or memory limit, including keys spread across segments. Memory admission scales with the JVM heap and is shared across both APIs. See [join examples](#join-searches-across-indexes), [strategy selection](docs/join-design-guide.md#adaptive-choice-during-join-preparation), and [memory limits](docs/join-design-guide.md#limits-and-errors). |
 | Coupled joins through MongoDB | Source builds support inline joins in `$search` and `$searchMeta` over replicated indexes in the same database and non-sharded mongot deployment. See [syntax, limits, and the authorization caveat](docs/coupled-joins.md). |
@@ -576,6 +577,7 @@ not needed. For client development, install `./clients/python` instead of the Py
 - [Client API and language bindings](clients/README.md)
 - [Server configuration, write semantics, and backpressure](docs/standalone-mongot.md)
 - [Architecture](docs/standalone-mongot-grpc-guide.md)
+- [Computed search fields and expression syntax](docs/computed-search-fields.md) · [Design and compatibility](docs/computed-search-fields-design.md)
 - [Join syntax, mappings, and execution](docs/join-design-guide.md)
 - [Coupled joins through MongoDB and authorization caveat](docs/coupled-joins.md)
 - [Docker images](https://hub.docker.com/r/mybyte/nomongo-t) and [Python packages](https://pypi.org/project/mongot-standalone-client/)
