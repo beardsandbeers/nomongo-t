@@ -32,10 +32,18 @@ import org.jetbrains.annotations.Nullable;
 /** Confirms an expression over the same live, scope-eligible candidates as an ordinary clause. */
 final class ComputedPredicate extends Query {
   private final ComputedBinding fields;
-  private final String path;
+  private final ComputedBinding.BoundField field;
   private final Query scope;
   private final boolean allowRewrite;
   private final Predicate<BsonValue> predicate;
+
+  ComputedBinding binding() {
+    return this.fields;
+  }
+
+  String path() {
+    return this.field.name();
+  }
 
   ComputedPredicate(
       ComputedBinding fields, String path, Query scope, Predicate<BsonValue> predicate) {
@@ -50,7 +58,7 @@ final class ComputedPredicate extends Query {
       boolean allowRewrite) {
     this.allowRewrite = allowRewrite;
     this.fields = fields;
-    this.path = path;
+    this.field = fields.resolve(path);
     this.scope = scope;
     this.predicate = predicate;
   }
@@ -116,7 +124,7 @@ final class ComputedPredicate extends Query {
   @Override
   public Query rewrite(IndexSearcher searcher) throws IOException {
     if (!this.allowRewrite) return this;
-    var constant = this.fields.folded(this.path, false);
+    var constant = this.fields.folded(this.field, false);
     if (constant.isPresent()) {
       this.fields.recordRewrite(false);
       // Preserve the single score contribution even when the scope uses scored postings.
@@ -140,10 +148,13 @@ final class ComputedPredicate extends Query {
           return null;
         }
         var dictionary =
-            allowRewrite ? fields.dictionaryFilter(path, leaf, predicate) : Optional.<Query>empty();
+            ComputedPredicate.this.allowRewrite
+                ? ComputedPredicate.this.fields.dictionaryFilter(
+                    ComputedPredicate.this.field, leaf, ComputedPredicate.this.predicate)
+                : Optional.<Query>empty();
         if (dictionary.isPresent()) {
           Query selected = dictionary.get();
-          fields.recordRewrite(selected instanceof MatchNoDocsQuery);
+          ComputedPredicate.this.fields.recordRewrite(selected instanceof MatchNoDocsQuery);
           if (selected instanceof MatchNoDocsQuery) {
             return null;
           }
@@ -161,12 +172,12 @@ final class ComputedPredicate extends Query {
           return terms == null ? null : constantIntersection(candidates, terms, score(), mode);
         }
         var leafValue =
-            allowRewrite && fields.hasNoSource(leaf)
-                ? fields.folded(path, true)
+            ComputedPredicate.this.allowRewrite && ComputedPredicate.this.fields.hasNoSource(leaf)
+                ? ComputedPredicate.this.fields.folded(ComputedPredicate.this.field, true)
                 : Optional.<BsonValue>empty();
         if (leafValue.isPresent()) {
-          boolean matches = predicate.test(leafValue.get());
-          fields.recordRewrite(!matches);
+          boolean matches = ComputedPredicate.this.predicate.test(leafValue.get());
+          ComputedPredicate.this.fields.recordRewrite(!matches);
           if (!matches) {
             return null;
           }
@@ -183,9 +194,9 @@ final class ComputedPredicate extends Query {
             if (leafValue.isPresent()) {
               return new ConstantScoreScorer(score(), mode, iterator);
             }
-            var values = fields.values(path, leaf);
+            var values = ComputedPredicate.this.fields.values(ComputedPredicate.this.field, leaf);
             var dates =
-                predicate instanceof DateRange
+                ComputedPredicate.this.predicate instanceof DateRange
                     ? ComputedBinding.dateValues(values, leaf.reader().maxDoc())
                     : null;
             var live = leaf.reader().getLiveDocs();
@@ -197,15 +208,16 @@ final class ComputedPredicate extends Query {
                     if (live != null && !live.get(doc)) {
                       return false;
                     }
-                    if (predicate instanceof DateRange range && dates != null) {
+                    if (ComputedPredicate.this.predicate instanceof DateRange range
+                        && dates != null) {
                       return dates.advanceExact(doc) && range.contains(dates.longValue());
                     }
-                    return predicate.test(values.get(doc));
+                    return ComputedPredicate.this.predicate.test(values.get(doc));
                   }
 
                   @Override
                   public float matchCost() {
-                    return 200f + fields.cost(path);
+                    return 200f + ComputedPredicate.this.field.cost();
                   }
                 };
             return new ConstantScoreScorer(score(), mode, confirmation);
@@ -254,7 +266,7 @@ final class ComputedPredicate extends Query {
 
   @Override
   public String toString(String field) {
-    return "computed(" + this.path + ")";
+    return "computed(" + path() + ")";
   }
 
   @Override

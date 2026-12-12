@@ -237,21 +237,37 @@ def check_binary_shard_sort(collection):
         raise TimeoutError("tokenOrder did not become queryable")
 
     def hits(stage, collation, **anchor):
+        project = {
+            "token": {"$meta": "searchSequenceToken"},
+            "matchesLowerA": {"$eq": ["$term", "a"]},
+        }
+        if stage.get("scoreDetails"):
+            project["score"] = {"$meta": "searchScore"}
+            project["details"] = {"$meta": "searchScoreDetails"}
         return list(
             collection.aggregate(
-                [
-                    {"$search": {**stage, **anchor}},
-                    {
-                        "$project": {
-                            "token": {"$meta": "searchSequenceToken"},
-                            "matchesLowerA": {"$eq": ["$term", "a"]},
-                        }
-                    },
-                ],
+                [{"$search": {**stage, **anchor}}, {"$project": project}],
                 collation=collation,
                 batchSize=1,
             )
         )
+
+    # Aggregation $eq follows the requested collation. The indexed condition must
+    # keep the exact token normalizer, including when evaluated through an alias.
+    scored = {
+        "index": index,
+        "computedFields": {
+            "exact": {"$eq": ["$term", "a"]},
+            "bonus": {"$cond": ["$exact", 1, 0]},
+        },
+        "compound": {
+            "must": [{"exists": {"path": "term"}}],
+            "should": [
+                {"equals": {"path": "bonus", "value": 1, "score": {"constant": {"value": 5}}}}
+            ],
+        },
+        "scoreDetails": True,
+    }
 
     for collation in (
         {"locale": "simple"},
@@ -269,11 +285,18 @@ def check_binary_shard_sort(collection):
                     "sort": sort,
                 },
                 {**base, "computedFields": {"gate": 1}, "sort": {"gate": 1, **sort}},
+                {**scored, "sort": sort},
             ):
                 full = hits(stage, collation)
                 assert [row["_id"] for row in full] == expected, (stage, collation, full)
                 lower = {3} if collation["locale"] == "simple" else {-1, 3}
                 assert {r["_id"] for r in full if r["matchesLowerA"]} == lower
+                details = {}
+                if stage.get("scoreDetails"):
+                    for hit in full:
+                        score = 6 if values[hit["_id"]] == "a" else 1
+                        assert hit["score"] == hit["details"]["value"] == score, hit
+                        details[hit["_id"]] = hit["details"]
                 for pos, row in enumerate(full):
                     for key, neighbors in (
                         ("searchAfter", expected[pos + 1 :]),
@@ -287,6 +310,10 @@ def check_binary_shard_sort(collection):
                             row["_id"],
                             continuation,
                         )
+                        if details:
+                            for hit in continuation:
+                                assert hit["details"] == details[hit["_id"]], hit
+                                assert hit["score"] == hit["details"]["value"], hit
 
 
 def check(collection, mixed_version=False, legacy_shard_sort=False, drill_sideways=False):

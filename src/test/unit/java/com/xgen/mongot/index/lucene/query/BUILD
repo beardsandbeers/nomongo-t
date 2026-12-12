@@ -82,6 +82,7 @@ java_test_suite(
         "BooleanRangeQueryFactoryTest.java",
         "BooleanRangeVectorQueryFactoryTest.java",
         "ComputedPredicateTest.java",
+        "CountingTokenReader.java",
         "DateRangeQueryFactoryTest.java",
         "DateRangeVectorQueryFactoryTest.java",
         "EmbeddedDocumentQueryFactoryTest.java",

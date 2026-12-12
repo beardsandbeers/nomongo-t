@@ -447,6 +447,11 @@ public class LuceneSearchQueryFactoryDistributor {
     return new QueryBitSetProducer(EmbeddedDocumentQueryFactory.ROOT_DOCUMENTS_QUERY);
   }
 
+  public ComputedBinding bindComputed(ComputedFields fields, boolean prune, boolean memoize)
+      throws InvalidQueryException {
+    return new ComputedBinding(fields, this.queryFactoryContext, prune, memoize);
+  }
+
   /** Resolves every lossless equality domain, including mixed explicitly mapped _id fields. */
   public List<JoinField> joinFields(FieldPath path) throws InvalidQueryException {
     List<JoinField> fields = new ArrayList<>();

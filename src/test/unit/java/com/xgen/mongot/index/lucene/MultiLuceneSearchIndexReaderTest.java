@@ -51,6 +51,8 @@ import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.index.lucene.merge.InstrumentedConcurrentMergeScheduler;
 import com.xgen.mongot.index.lucene.searcher.LuceneIndexSearcher;
 import com.xgen.mongot.index.lucene.searcher.QueryCacheProvider;
+import com.xgen.mongot.index.lucene.util.LuceneDocumentIdEncoder;
+import com.xgen.mongot.index.lucene.writer.MultiLuceneIndexWriter;
 import com.xgen.mongot.index.query.CollectorQuery;
 import com.xgen.mongot.index.query.DeadlineExceededException;
 import com.xgen.mongot.index.query.InvalidQueryException;
@@ -113,6 +115,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import org.apache.lucene.index.TieredMergePolicy;
 import org.apache.lucene.search.FieldDoc;
+import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.ThreadInterruptedException;
 import org.bson.BsonArray;
 import org.bson.BsonBoolean;
@@ -1482,6 +1485,116 @@ public class MultiLuceneSearchIndexReaderTest {
         assertEquals(
             List.of(5, 4, 2),
             documents.stream().map(doc -> doc.getInt32("_id").getValue()).toList());
+      }
+    }
+  }
+
+  @Test
+  public void query_tokenGatedMultiSelect_keepsDetailsOnSortedHitsAcrossRefills() throws Exception {
+    var stage =
+        BsonDocument.parse(
+            """
+            {computedFields:{domestic:{$eq:['$country','US']},gate:{$cond:['$domestic',1,0]}},
+             sort:{position:1},scoreDetails:true,highlight:{path:'label'},count:{type:'total'},
+             facet:{operator:{compound:{filter:[
+               {equals:{path:'v',value:1,doesNotAffect:'bins'}},
+               {equals:{path:'gate',value:1}}],must:[
+               {text:{path:'label',query:'offer',score:{constant:{value:1}}}},
+               {equals:{path:'v',value:2,score:{constant:{value:7}},doesNotAffect:'bins'}}]}},
+               facets:{bins:{type:'number',path:'v',boundaries:[0,1,2,3]},
+                       positions:{type:'number',path:'position',boundaries:[0,4,8]}}}}
+            """);
+    var definition = MOCK_DYNAMIC_MULTI_FACET_DEFINITION_GENERATION.getIndexDefinition().toBson();
+    definition.put(
+        "mappings",
+        BsonDocument.parse(
+            "{dynamic:true,fields:{country:{type:'token',normalizer:'lowercase'}}}"));
+
+    checkTokenFacetRefills(definition, stage, 1);
+    checkTokenFacetRefills(definition, stage, 2);
+  }
+
+  private void checkTokenFacetRefills(BsonDocument definition, BsonDocument stage, int partitions)
+      throws Exception {
+    definition.put("numPartitions", new BsonInt32(partitions));
+    try (var index =
+        createSearchIndex(
+            IndexGeneration.mockDefinitionGeneration(SearchIndexDefinition.fromBson(definition)),
+            this.concurrentSearchExecutor,
+            FEATURE_FLAGS)) {
+      // Write odd positions first, then even positions. Each four-hit page crosses the two
+      // leaves out of doc order. With two partitions, the tie at each position spans both.
+      var ids = List.of(0, 3, 1, 5, 2, 6, 4, 7, 8, 9, 10, 11, 12, 13, 14, 16);
+      addTokenFacetRows(index, ids, List.of(1, 3, 5, 7), 2);
+      index.getReader().refresh();
+      addTokenFacetRows(index, ids, List.of(0, 2, 4, 6), 1);
+      addDocumentToIndex(
+          BsonDocument.parse("{_id:15,v:1,position:1,country:'CA',label:'offer 15'}"), index);
+      addDocumentToIndex(
+          BsonDocument.parse("{_id:18,v:0,position:1,country:'US',label:'offer 18'}"), index);
+      index.getReader().refresh();
+      var oneHitPages = sortedPage(index, stage);
+      var query =
+          SearchQuery.fromBson(
+              stage,
+              QueryOptimizationFlags.DEFAULT_OPTIONS,
+              new SearchQueryParseOptions(false, false, true, true));
+
+      var result =
+          index
+              .getReader()
+              .query(
+                  query,
+                  new QueryCursorOptions(Optional.empty(), Optional.empty(), true),
+                  new ConstantBatchSizeStrategy(4),
+                  QueryOptimizationFlags.DEFAULT_OPTIONS);
+
+      try (var hits = result.searchBatchProducer) {
+        assertEquals(16L, result.metaResults.count().getTotal().orElseThrow().longValue());
+        var facets = result.metaResults.facet().orElseThrow();
+        assertEquals(
+            List.of(1L, 8L, 8L),
+            facets.get("bins").buckets().stream().map(FacetBucket::getCount).toList());
+        assertEquals(
+            List.of(8L, 8L),
+            facets.get("positions").buckets().stream().map(FacetBucket::getCount).toList());
+        var documents = getResults(4, hits);
+        assertEquals(ids, documents.stream().map(doc -> doc.getInt32("_id").getValue()).toList());
+        assertEquals(oneHitPages, documents);
+        for (int i = 0; i < documents.size(); i++) {
+          var doc = documents.get(i);
+          var token = SequenceToken.of(doc.getString("$searchSequenceToken").getValue());
+          assertEquals(doc.get("_id"), token.id().orElseThrow());
+          assertEquals(i / 2, doc.getDocument("$searchSortValues").getNumber("_0").intValue());
+          double expected = (i / 2) % 2 == 0 ? 1 : 8;
+          assertEquals(expected, doc.getDouble("$searchScore").getValue(), 0);
+          var details = doc.getDocument("$searchScoreDetails");
+          assertEquals(expected, details.getDouble("value").getValue(), 0);
+          Truth.assertThat(details.getArray("details")).isNotEmpty();
+          var highlight = doc.getArray("$searchHighlights").getFirst().asDocument();
+          assertEquals(
+              "offer " + ids.get(i),
+              highlight.getArray("texts").stream()
+                  .map(text -> text.asDocument().getString("value").getValue())
+                  .collect(Collectors.joining()));
+        }
+      }
+    }
+  }
+
+  private void addTokenFacetRows(
+      InitializedSearchIndex index, List<Integer> ids, List<Integer> positions, int value)
+      throws Exception {
+    for (int position : positions) {
+      for (int part = 0; part < 2; part++) {
+        int id = ids.get(2 * position + part);
+        var encoded = LuceneDocumentIdEncoder.encodeDocumentId(new BsonInt32(id));
+        assertEquals(part, MultiLuceneIndexWriter.getIndexPartitionId(new BytesRef(encoded), 2));
+        addDocumentToIndex(
+            BsonDocument.parse(
+                "{_id:%d,v:%d,position:%d,country:'us',label:'offer %d'}"
+                    .formatted(id, value, position, id)),
+            index);
       }
     }
   }

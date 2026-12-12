@@ -7,14 +7,17 @@ import com.xgen.mongot.util.UserFacingException;
 import com.xgen.mongot.util.bson.parser.BsonParseException;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import org.bson.BsonBinaryReader;
 import org.bson.BsonBoolean;
 import org.bson.BsonDocument;
@@ -34,12 +37,16 @@ import org.jetbrains.annotations.Nullable;
 public final class ComputedFields {
   public static final BsonUndefined MISSING = new BsonUndefined();
 
+  /** A test of an indexed token, distinct from a request for the original BSON value. */
+  public record TokenMatch(String path, String literal) {}
+
   private interface Expression {
-    BsonValue evaluate(Function<String, BsonValue> read);
+    BsonValue evaluate(Evaluation read);
   }
 
-  private final Map<String, Expression> expressions;
+  private final Map<String, Evaluator> expressions;
   private final Map<String, Set<String>> inputs;
+  private final Map<String, Set<TokenMatch>> tokenMatches;
   private final BsonDocument declarations;
   private final Map<String, Integer> costs;
   private final Map<String, Kind> kinds;
@@ -115,8 +122,9 @@ public final class ComputedFields {
 
   private ComputedFields(
       BsonDocument declarations,
-      Map<String, Expression> expressions,
+      Map<String, Evaluator> expressions,
       Map<String, Set<String>> inputs,
+      Map<String, Set<TokenMatch>> tokenMatches,
       Map<String, Integer> costs) {
     this.costs = Map.copyOf(costs);
     var known = new HashMap<String, Kind>();
@@ -125,8 +133,9 @@ public final class ComputedFields {
     }
     this.kinds = Map.copyOf(known);
     this.declarations = declarations.clone();
-    this.expressions = Map.copyOf(expressions);
+    this.expressions = Collections.unmodifiableMap(expressions);
     this.inputs = Map.copyOf(inputs);
+    this.tokenMatches = Map.copyOf(tokenMatches);
   }
 
   public static ComputedFields parse(BsonDocument definitions) throws BsonParseException {
@@ -138,8 +147,9 @@ public final class ComputedFields {
       }
       return parse(raw.decode(new BsonDocumentCodec()));
     }
-    var expressions = new LinkedHashMap<String, Expression>();
+    var expressions = new LinkedHashMap<String, Evaluator>();
     var inputs = new HashMap<String, Set<String>>();
+    var tokenMatches = new HashMap<String, Set<TokenMatch>>();
     var parser = new Compiler();
     var costs = new HashMap<String, Integer>();
     var localDepths = new HashMap<String, Integer>();
@@ -153,7 +163,11 @@ public final class ComputedFields {
       var references = new HashMap<String, Integer>();
       int before = parser.nodes;
       parser.maxDepth = 0;
-      expressions.put(name, parser.compile(entry.getValue(), references, 1));
+      parser.tokenMatches.clear();
+      var field = parser.reference(name);
+      field.expression = parser.compile(entry.getValue(), references, 1);
+      expressions.put(field.name, field);
+      tokenMatches.put(name, Set.copyOf(parser.tokenMatches));
       costs.put(name, parser.nodes - before);
       localDepths.put(name, parser.maxDepth);
       inputDepths.put(name, references);
@@ -165,9 +179,11 @@ public final class ComputedFields {
       for (String input : inputs.get(name)) {
         checkAncestors(input, expressions.keySet());
       }
+      // Indexed token paths can name distinct root and child columns. Shadowing depends on
+      // the declaration's mapping scope, which is only available when binding the request.
       height(name, inputDepths, localDepths, heights, new HashSet<>());
     }
-    return new ComputedFields(definitions, expressions, inputs, costs);
+    return new ComputedFields(definitions, expressions, inputs, tokenMatches, costs);
   }
 
   private static void scanContainer(BsonBinaryReader reader, boolean array, int depth, int[] count)
@@ -359,10 +375,14 @@ public final class ComputedFields {
     return this.inputs.get(name);
   }
 
+  public Set<TokenMatch> tokenMatches(String name) {
+    return this.tokenMatches.get(name);
+  }
+
   /** Limit initial memoization to costly expressions with one direct physical dependency. */
   public Optional<String> cacheInput(String name) {
     var dependencies = inputs(name);
-    if (this.costs.get(name) < 8 || dependencies.size() != 1) {
+    if (this.costs.get(name) < 8 || dependencies.size() != 1 || !tokenMatches(name).isEmpty()) {
       return Optional.empty();
     }
     String input = dependencies.iterator().next();
@@ -378,10 +398,42 @@ public final class ComputedFields {
   }
 
   public BsonValue evaluate(String name, Function<String, BsonValue> source) {
-    try {
-      return evaluate(name, source, new HashMap<>());
-    } catch (IllegalArgumentException | ArithmeticException e) {
-      throw evaluationError(name, e);
+    return evaluate(
+        name,
+        source,
+        match -> {
+          var value = source.apply(match.path());
+          return value.isString() && value.asString().getValue().equals(match.literal());
+        });
+  }
+
+  public BsonValue evaluate(
+      String name, Function<String, BsonValue> source, Predicate<TokenMatch> matches) {
+    return evaluator(name).evaluate(source, matches);
+  }
+
+  /** Resolve an external name once before evaluating a sequence of documents. */
+  public Evaluator evaluator(String name) {
+    var field = this.expressions.get(name);
+    return field == null ? new Evaluator(name) : field;
+  }
+
+  /** Shared by all references to one name in a parse. Holds no binding or document state. */
+  public static final class Evaluator {
+    private final String name;
+    // Linked once during parsing, including for forward references. Stored inputs stay unlinked.
+    private @Nullable Expression expression;
+
+    private Evaluator(String name) {
+      this.name = name;
+    }
+
+    public BsonValue evaluate(Function<String, BsonValue> source, Predicate<TokenMatch> matches) {
+      try {
+        return new Evaluation(source, matches).compute(this);
+      } catch (IllegalArgumentException | ArithmeticException e) {
+        throw evaluationError(this.name, e);
+      }
     }
   }
 
@@ -390,29 +442,44 @@ public final class ComputedFields {
         "Error evaluating computed field " + name + ": " + cause.getMessage());
   }
 
-  private BsonValue evaluate(
-      String name, Function<String, BsonValue> source, Map<String, BsonValue> memo) {
-    if (memo.containsKey(name)) {
-      return memo.get(name);
+  private static final class Evaluation {
+    private final Function<String, BsonValue> source;
+    private final Predicate<TokenMatch> matches;
+    // Grow with reached inputs only. Even a memo hit must not compare long declaration names.
+    private final Map<Evaluator, BsonValue> memo = new IdentityHashMap<>(4);
+
+    Evaluation(Function<String, BsonValue> source, Predicate<TokenMatch> matches) {
+      this.source = source;
+      this.matches = matches;
     }
-    var expression = this.expressions.get(name);
-    var value =
-        expression == null
-            ? source.apply(name)
-            : expression.evaluate(input -> evaluate(input, source, memo));
-    if (value.isDecimal128()) {
-      throw new EvaluationException("Unsupported Decimal128 operand at " + name);
+
+    BsonValue read(Evaluator field) {
+      var cached = this.memo.get(field);
+      if (cached != null) {
+        return cached;
+      }
+      var value = compute(field);
+      this.memo.put(field, value);
+      return value;
     }
-    if (expression != null
-        && value != MISSING
-        && !value.isNull()
-        && !value.isNumber()
-        && !value.isDateTime()
-        && !value.isBoolean()) {
-      throw new EvaluationException("Unsupported " + value.getBsonType() + " result at " + name);
+
+    BsonValue compute(Evaluator field) {
+      var name = field.name;
+      var expression = field.expression;
+      var value = expression == null ? this.source.apply(name) : expression.evaluate(this);
+      if (value.isDecimal128()) {
+        throw new EvaluationException("Unsupported Decimal128 operand at " + name);
+      }
+      if (expression != null
+          && value != MISSING
+          && !value.isNull()
+          && !value.isNumber()
+          && !value.isDateTime()
+          && !value.isBoolean()) {
+        throw new EvaluationException("Unsupported " + value.getBsonType() + " result at " + name);
+      }
+      return value;
     }
-    memo.put(name, value);
-    return value;
   }
 
   @Override
@@ -428,18 +495,33 @@ public final class ComputedFields {
   private static final class Compiler {
     private int nodes;
     private int maxDepth;
+    private final Map<String, Evaluator> fields = new HashMap<>();
+    // Keep one key across declarations so both the comparison and its dependency set
+    // refer to the same instance. Binding resolves that key separately in each scope.
+    private final Map<TokenMatch, TokenMatch> tokenKeys = new HashMap<>();
+    private final Set<TokenMatch> tokenMatches = new HashSet<>();
+
+    private Evaluator reference(String name) {
+      return this.fields.computeIfAbsent(name, Evaluator::new);
+    }
+
+    private void countNodes(int count, int depth) throws BsonParseException {
+      this.nodes += count;
+      this.maxDepth = Math.max(this.maxDepth, depth);
+      if (this.nodes > 2048 || depth > 64) {
+        throw invalid("expression size or depth exceeded");
+      }
+    }
 
     Expression compile(BsonValue value, Map<String, Integer> references, int depth)
         throws BsonParseException {
-      this.maxDepth = Math.max(this.maxDepth, depth);
-      if (++this.nodes > 2048 || depth > 64) {
-        throw invalid("expression size or depth exceeded");
-      }
+      countNodes(1, depth);
       if (value.isString() && value.asString().getValue().startsWith("$")) {
         String path = value.asString().getValue().substring(1);
         validatePath(path);
-        references.merge(path, depth, Math::max);
-        return read -> read.apply(path);
+        var input = reference(path);
+        references.merge(input.name, depth, Math::max);
+        return evaluation -> evaluation.read(input);
       }
       if (value.isDecimal128()) {
         throw invalid("Decimal128 literals are unsupported");
@@ -475,6 +557,24 @@ public final class ComputedFields {
       if (!valid) {
         throw invalid("invalid operand count for " + op);
       }
+      if ((op.equals("$eq") || op.equals("$ne"))
+          && args.getFirst().isString()
+          && args.getLast().isString()) {
+        String left = args.getFirst().asString().getValue();
+        String right = args.getLast().asString().getValue();
+        boolean fieldFirst = left.startsWith("$");
+        if (fieldFirst != right.startsWith("$")) {
+          countNodes(2, depth + 1);
+          String path = (fieldFirst ? left : right).substring(1);
+          validatePath(path);
+          var match =
+              this.tokenKeys.computeIfAbsent(
+                  new TokenMatch(path, fieldFirst ? right : left), Function.identity());
+          this.tokenMatches.add(match);
+          boolean equal = op.equals("$eq");
+          return read -> BsonBoolean.valueOf(read.matches.test(match) == equal);
+        }
+      }
       var children = new ArrayList<Expression>();
       for (var child : args) {
         children.add(compile(child, references, depth + 1));
@@ -499,8 +599,7 @@ public final class ComputedFields {
     throw new IllegalArgumentException("Invalid computed condition operand");
   }
 
-  private static BsonValue apply(
-      String op, List<Expression> args, Function<String, BsonValue> read) {
+  private static BsonValue apply(String op, List<Expression> args, Evaluation read) {
     switch (op) {
       case "$cond":
         return args.get(truth(args.getFirst().evaluate(read)) ? 1 : 2).evaluate(read);

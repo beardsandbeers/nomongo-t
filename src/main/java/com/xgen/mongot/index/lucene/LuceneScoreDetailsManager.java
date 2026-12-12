@@ -7,8 +7,9 @@ import com.xgen.mongot.index.lucene.query.custom.WrappedKnnQuery;
 import com.xgen.mongot.index.lucene.streaming.StreamingKnnQuery;
 import com.xgen.mongot.index.query.ComputedFields;
 import com.xgen.mongot.index.query.QueryOptimizationFlags;
+import com.xgen.mongot.util.QueryCancellation;
 import java.io.IOException;
-import java.util.ArrayList;
+import java.lang.ref.Reference;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
@@ -17,7 +18,9 @@ import org.apache.lucene.sandbox.search.TermAutomatonQuery;
 import org.apache.lucene.search.Explanation;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.TopDocs;
+import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -58,38 +61,105 @@ class LuceneScoreDetailsManager {
     if (topDocs.scoreDocs.length == 0) {
       return List.of();
     }
-    @Var ScoreDetailsWrappedQuery wrapped = null;
+    var hits = topDocs.scoreDocs;
+    var results = new ScoreDetails[hits.length];
     String description = this.luceneQuery.toString();
-    var results = new ArrayList<ScoreDetails>(topDocs.scoreDocs.length);
-    @Var Query prepared = null;
-    for (var hit : topDocs.scoreDocs) {
-      Explanation placeholder = Explanation.match(hit.score, description);
-      @Var Explanation detail = placeholder;
+    @Var ScoreDetailsWrappedQuery wrapped = null;
+    @Var int first = 0;
+    @Var Query prepared;
+    // Preparation failure belongs to the next hit in result order. Preserve existing
+    // retries, including reuse of a wrapper whose rewrite failed.
+    while (true) {
       try {
-        if (prepared == null) {
-          if (wrapped == null) {
-            wrapped = ScoreDetailsWrappedQuery.wrap(this.luceneQuery);
-          }
-          prepared = indexSearcher.rewrite(wrapped);
+        if (wrapped == null) {
+          wrapped = ScoreDetailsWrappedQuery.wrap(this.luceneQuery);
         }
-        detail = Optional.ofNullable(indexSearcher.explain(prepared, hit.doc)).orElse(placeholder);
-      } catch (ComputedFields.EvaluationException e) {
-        // Explaining a filter in isolation can choose a different scorer and evaluate an
-        // optional expression that collection skipped. The collector already scored this hit.
-        detail =
-            Explanation.match(hit.score, "Collected score (computed clause details unavailable)");
-      } catch (NullPointerException e) {
-        LOG.atWarn()
-            .addKeyValue("exceptionMessage", e.getMessage())
-            .log(
-                "IndexSearcher.explain raised a NullPointerException when generating score"
-                    + " details.");
-      } catch (IOException | UnsupportedOperationException e) {
-        LOG.warn("Could not generate explanation on query.", e);
+        prepared = indexSearcher.rewrite(wrapped);
+        break;
+      } catch (ComputedFields.EvaluationException
+          | NullPointerException
+          | IOException
+          | UnsupportedOperationException e) {
+        results[first] = fallback(hits[first], description, e);
       }
-      results.add(createScoreDetails(detail));
+      // Failed preparation can consume the whole batch without reaching an explanation.
+      QueryCancellation.check();
+      if (++first == hits.length) {
+        return List.of(results);
+      }
     }
-    return List.copyOf(results);
+
+    var workers =
+        first == 0 && hits.length > 1 && prepared instanceof ScoreDetailsWrappedQuery query
+            ? query.tokenWorkers()
+            : List.of();
+    try {
+      var order = workers.isEmpty() ? null : documentOrder(hits);
+      for (int i = first; i < hits.length; i++) {
+        QueryCancellation.check();
+        int slot = order == null ? i : (int) order[i];
+        var hit = hits[slot];
+        Explanation detail;
+        try {
+          detail = indexSearcher.explain(prepared, hit.doc);
+        } catch (ComputedFields.EvaluationException
+            | NullPointerException
+            | IOException
+            | UnsupportedOperationException e) {
+          results[slot] = fallback(hit, description, e);
+          continue;
+        }
+        results[slot] =
+            detail == null
+                ? new ScoreDetails(hit.score, description, List.of())
+                : createScoreDetails(detail);
+      }
+      return List.of(results);
+    } finally {
+      // Each explain call releases its own accessor. Keep the weakly cached workers
+      // alive between hits, even if the VM collects those accessors during replay.
+      Reference.reachabilityFence(workers);
+    }
+  }
+
+  // Lucene global document IDs group hits by leaf. Preserve the original slot as the
+  // tie-breaker and leave TopDocs in the order used by projection, highlights and paging.
+  private static long @Nullable [] documentOrder(ScoreDoc[] hits) {
+    for (int i = 1; i < hits.length; i++) {
+      if ((i & 255) == 0) {
+        QueryCancellation.check();
+      }
+      if (hits[i].doc < hits[i - 1].doc) {
+        var order = new long[hits.length];
+        for (int slot = 0; slot < hits.length; slot++) {
+          if ((slot & 255) == 0) {
+            QueryCancellation.check();
+          }
+          order[slot] = ((long) hits[slot].doc << 32) | slot;
+        }
+        QueryCancellation.check();
+        Arrays.sort(order);
+        return order;
+      }
+    }
+    return null;
+  }
+
+  private static ScoreDetails fallback(ScoreDoc hit, String description, Exception cause) {
+    if (cause instanceof ComputedFields.EvaluationException) {
+      // An isolated filter can reach an optional expression skipped during collection.
+      return new ScoreDetails(
+          hit.score, "Collected score (computed clause details unavailable)", List.of());
+    }
+    if (cause instanceof NullPointerException) {
+      LOG.atWarn()
+          .addKeyValue("exceptionMessage", cause.getMessage())
+          .log(
+              "IndexSearcher.explain raised a NullPointerException when generating score details.");
+    } else {
+      LOG.warn("Could not generate explanation on query.", cause);
+    }
+    return new ScoreDetails(hit.score, description, List.of());
   }
 
   private static ScoreDetails createScoreDetails(Explanation explanation) {

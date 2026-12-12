@@ -9,9 +9,14 @@ import com.xgen.mongot.index.lucene.query.util.WrappedToChildBlockJoinQuery;
 import com.xgen.mongot.index.lucene.query.util.WrappedToParentBlockJoinQuery;
 import com.xgen.mongot.index.lucene.query.weights.WrappedExplainWeight;
 import java.io.IOException;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.queries.function.FunctionScoreQuery;
+import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.ConstantScoreQuery;
@@ -123,6 +128,40 @@ public class ScoreDetailsWrappedQuery extends Query {
   @Override
   public void visit(QueryVisitor visitor) {
     this.luceneQuery.visit(visitor);
+  }
+
+  /**
+   * Strong references for the duration of a batch of explanations on the calling thread. Only
+   * predicates still present after rewrite participate. A sort can use the same binding without any
+   * of its token comparisons being needed during explanation.
+   */
+  public List<?> tokenWorkers() {
+    if (!this.computed) {
+      return List.of();
+    }
+    var visited = new IdentityHashMap<ComputedBinding, Set<String>>();
+    var workers = new IdentityHashMap<ComputedBinding, ComputedBinding.Worker>();
+    visit(
+        new QueryVisitor() {
+          @Override
+          public QueryVisitor getSubVisitor(BooleanClause.Occur occur, Query parent) {
+            return this;
+          }
+
+          @Override
+          public void visitLeaf(Query query) {
+            if (query instanceof ComputedPredicate predicate) {
+              var binding = predicate.binding();
+              if (!workers.containsKey(binding)
+                  && binding.usesTokens(
+                      predicate.path(),
+                      visited.computeIfAbsent(binding, unused -> new HashSet<>()))) {
+                workers.put(binding, binding.currentWorker());
+              }
+            }
+          }
+        });
+    return List.copyOf(workers.values());
   }
 
   @Override

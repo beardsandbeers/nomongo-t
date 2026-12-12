@@ -404,6 +404,52 @@ def check_token_pages(collection, query, expected_ids, identity="_id"):
         assert len(previous) == 1 and previous[0][identity] == expected, previous
 
 
+def check_indexed_token_scores(collection):
+    # Channels are indexed as tokens but excluded from storedSource. Document 418
+    # has both tokens and 433 has neither, giving every hit a distinct score.
+    stage = {
+        "index": "pickup",
+        "computedFields": {
+            "locker": {"$eq": ["$channels", "locker"]},
+            "counter": {"$cond": [{"$eq": ["counter", "$channels"]}, 1, 0]},
+        },
+        "compound": {
+            "must": [{"exists": {"path": "capacity"}}],
+            "should": [
+                {"equals": {"path": field, "value": value, "score": {"constant": {"value": score}}}}
+                for field, value, score in (("locker", True, 2), ("counter", 1, 5))
+            ],
+        },
+        "scoreDetails": True,
+        "sort": {"available": 1, "_id": 1},
+        "returnStoredSource": True,
+    }
+    project = {
+        "$project": {
+            "channels": 1,
+            "score": {"$meta": "searchScore"},
+            "details": {"$meta": "searchScoreDetails"},
+            "token": {"$meta": "searchSequenceToken"},
+        }
+    }
+
+    def page(**anchor):
+        return list(collection.aggregate([{"$search": {**stage, **anchor}}, project], batchSize=2))
+
+    full = page()
+    assert [(r["_id"], r["score"]) for r in full] == [(417, 3), (433, 1), (418, 8)], full
+    for row in full:
+        assert "channels" not in row and row["details"]["value"] == row["score"], row
+    for key, anchor, expected in (
+        ("searchAfter", full[0], full[1:]),
+        ("searchBefore", full[-1], full[:-1][::-1]),
+    ):
+        actual = page(**{key: anchor["token"]})
+        assert [(r["_id"], r["score"], r["details"]) for r in actual] == [
+            (r["_id"], r["score"], r["details"]) for r in expected
+        ], actual
+
+
 def check_computed_scoped_sort(client, collection, owners):
     for key, bounds, ids in [
         ("windows.freePlaces", {"gte": 7}, [433, 418, 417]),
@@ -564,6 +610,7 @@ def check_computed_scoped_facet(collection):
 
 
 def check_virtual_fields(client, collection, owners, physical_order, facet, expected_meta):
+    check_indexed_token_scores(collection)
     if not check_computed_scoped_sort(client, collection, owners):
         print("Skipped embedded sort checks because scoped sorting is disabled", flush=True)
     if not check_computed_scoped_facet(collection):

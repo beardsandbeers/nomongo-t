@@ -7,6 +7,7 @@ import com.google.errorprone.annotations.Var;
 import com.sun.management.ThreadMXBean;
 import com.xgen.mongot.util.bson.parser.BsonParseException;
 import java.lang.management.ManagementFactory;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.Callable;
@@ -14,10 +15,12 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 import org.bson.BsonBinary;
+import org.bson.BsonBoolean;
 import org.bson.BsonDateTime;
 import org.bson.BsonDocument;
 import org.bson.BsonInt32;
 import org.bson.BsonInt64;
+import org.bson.BsonString;
 import org.bson.RawBsonDocument;
 import org.bson.codecs.BsonDocumentCodec;
 import org.junit.Test;
@@ -84,6 +87,67 @@ public class ComputedFieldsTest {
           .hasMessageThat()
           .contains("expected a scalar");
     }
+  }
+
+  @Test
+  public void parse_tokenEquality_preservesLiteralAndFieldRoles() throws Exception {
+    var declarations =
+        RawBsonDocument.parse(
+            """
+            {rate:{$cond:[{$eq:['$country','US']},10,0]},other:{$ne:['US','$country']}}
+            """);
+
+    var fields = ComputedFields.parse(declarations);
+
+    assertThat(fields.toBson()).isEqualTo(declarations);
+    assertThat(fields.kind("rate")).isEqualTo(ComputedFields.Kind.NUMBER);
+    assertThat(fields.kind("other")).isEqualTo(ComputedFields.Kind.BOOLEAN);
+    assertThat(fields.evaluate("rate", path -> new BsonString("US"))).isEqualTo(new BsonInt32(10));
+    assertThat(fields.evaluate("other", path -> ComputedFields.MISSING).asBoolean().getValue())
+        .isTrue();
+    assertThat(fields.tokenMatches("rate"))
+        .containsExactly(new ComputedFields.TokenMatch("country", "US"));
+  }
+
+  @Test
+  public void parse_repeatedTokenTests_shareExactKeysWithinOneParse() throws Exception {
+    var declarations =
+        RawBsonDocument.parse(
+            """
+            {both:{$and:[{$eq:['$country','US']},{$eq:['US','$country']}]},
+             other:{$ne:['US','$country']},alias:'$both',
+             distinct:{$or:[{$eq:['$country','us']},{$eq:['$another','US']},
+                            {$eq:['$country','Aa']},{$eq:['$country','BB']}]}}
+            """);
+    var fields = ComputedFields.parse(declarations);
+    var key = fields.tokenMatches("both").iterator().next();
+    var seen = new ArrayList<ComputedFields.TokenMatch>();
+
+    var both = fields.evaluate("alias", path -> ComputedFields.MISSING, seen::add);
+    var other = fields.evaluate("other", path -> ComputedFields.MISSING, seen::add);
+    var reparsed = ComputedFields.parse(fields.toBson());
+
+    assertThat(both.asBoolean().getValue()).isTrue();
+    assertThat(other.asBoolean().getValue()).isFalse();
+    assertThat(fields.cost("both")).isEqualTo(7);
+    assertThat(fields.tokenMatches("both")).hasSize(1);
+    assertThat(fields.tokenMatches("other").iterator().next()).isSameInstanceAs(key);
+    assertThat(seen).hasSize(3);
+    seen.forEach(match -> assertThat(match).isSameInstanceAs(key));
+    assertThat(fields.tokenMatches("distinct")).hasSize(4);
+    assertThat(fields.tokenMatches("distinct")).doesNotContain(key);
+    assertThat(reparsed).isEqualTo(fields);
+    assertThat(reparsed.tokenMatches("both").iterator().next()).isNotSameInstanceAs(key);
+  }
+
+  @Test
+  public void parse_tokenComparison_rejectsUnsupportedStringUses() {
+    assertThrows(
+        BsonParseException.class,
+        () -> ComputedFields.parse(BsonDocument.parse("{v:{$lt:['$country','US']}}")));
+    assertThrows(
+        BsonParseException.class,
+        () -> ComputedFields.parse(BsonDocument.parse("{v:{$cond:[true,'US','CA']}}")));
   }
 
   @Test
@@ -160,6 +224,61 @@ public class ComputedFieldsTest {
       assertThat(table.admit(key, key)).isTrue();
       assertThat(table.get(key)).isEqualTo(key);
     }
+  }
+
+  @Test
+  public void evaluate_collidingForwardReferences_shareOnlyIdenticalNames() throws Exception {
+    var prefix = "x".repeat(4094);
+    var first = prefix + "Aa";
+    var second = prefix + "BB";
+    var definitions =
+        new BsonDocument("result", BsonDocument.parse("{$or:['$" + first + "','$" + second + "']}"))
+            .append("again", new BsonString("$" + first))
+            .append(first, BsonBoolean.FALSE)
+            .append(second, BsonBoolean.TRUE);
+    var fields = ComputedFields.parse(new RawBsonDocument(definitions, new BsonDocumentCodec()));
+    var declared = fields.names().stream().filter(first::equals).findFirst().orElseThrow();
+    var referenced =
+        fields.inputs("result").stream().filter(first::equals).findFirst().orElseThrow();
+
+    var result = fields.evaluate("result", path -> ComputedFields.MISSING);
+    var other = fields.evaluate(first, path -> ComputedFields.MISSING);
+
+    assertThat(first.hashCode()).isEqualTo(second.hashCode());
+    assertThat(result).isEqualTo(BsonBoolean.TRUE);
+    assertThat(other).isEqualTo(BsonBoolean.FALSE);
+    assertThat(referenced).isSameInstanceAs(declared);
+    assertThat(fields.inputs("again").iterator().next()).isSameInstanceAs(declared);
+    assertThat(fields.evaluator(first)).isSameInstanceAs(fields.evaluator(referenced));
+    assertThat(fields.evaluator(first)).isNotSameInstanceAs(fields.evaluator(second));
+  }
+
+  @Test
+  public void evaluate_sharedPhysicalInput_reusesOneReadAcrossDeclarationsPerDocument()
+      throws Exception {
+    var fields =
+        ComputedFields.parse(
+            RawBsonDocument.parse(
+                """
+                {sum:{$add:['$a','$b','$a']},a:'$units',b:{$add:['$units',1]}}
+                """));
+    var reads = new ArrayList<String>();
+    var input = fields.inputs("a").iterator().next();
+    var sum = fields.evaluator("sum");
+
+    var first = sum.evaluate(path -> recordRead(reads, path), match -> false);
+    var second = sum.evaluate(path -> recordRead(reads, path), match -> false);
+
+    assertThat(first).isEqualTo(new BsonInt32(4));
+    assertThat(second).isEqualTo(new BsonInt32(7));
+    assertThat(reads).containsExactly("units", "units");
+    assertThat(fields.inputs("b").iterator().next()).isSameInstanceAs(input);
+    reads.forEach(path -> assertThat(path).isSameInstanceAs(input));
+  }
+
+  private static BsonInt32 recordRead(List<String> reads, String path) {
+    reads.add(path);
+    return new BsonInt32(reads.size());
   }
 
   @Test

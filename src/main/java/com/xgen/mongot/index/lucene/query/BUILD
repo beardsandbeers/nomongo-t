@@ -11,6 +11,7 @@ java_library(
         "ComputedBinding.java",
         "ComputedParentJoin.java",
         "ComputedPredicate.java",
+        "ComputedTokenLookup.java",
         "DateNearQueryFactory.java",
         "DateRangeQueryFactory.java",
         "EmbeddedDocumentQueryFactory.java",

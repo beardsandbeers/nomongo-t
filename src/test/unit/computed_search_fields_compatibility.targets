@@ -109,6 +109,7 @@
 //src/test/unit/java/com/xgen/mongot/index/lucene:LuceneAggregationSearchManagerTest
 //src/test/unit/java/com/xgen/mongot/server/command/search:ShardedSearchPlannerTest
 //src/test/unit/java/com/xgen/mongot/index/lucene/query/sort/comparator:ScopeFiltersTest
+//src/test/unit/java/com/xgen/mongot/index/lucene:ComputedTokenScoreDetailsTest
 //src/test/unit/java/com/xgen/mongot/index/lucene:LuceneScoreDetailsManagerTest
 //src/test/unit/java/com/xgen/mongot/index/query/operators:OperatorEmbeddedRootValidatorTest
 //src/test/unit/java/com/xgen/mongot/index/lucene:LuceneOperatorSearchManagerTest
