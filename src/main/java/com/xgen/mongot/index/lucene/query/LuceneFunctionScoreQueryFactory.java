@@ -118,6 +118,12 @@ class LuceneFunctionScoreQueryFactory {
 
     FieldPath path = pathExpression.path();
     double undefinedValue = pathExpression.undefined();
+    if (this.queryFactoryContext
+        .getFieldDefinitionResolver()
+        .hasEmptyNumericPath(path, singleQueryContext.getEmbeddedRoot())) {
+      return PathValuesSource.create(
+          DoubleValuesSource.constant(undefinedValue), undefinedValue, path);
+    }
 
     NumericFieldOptions.Representation representation =
         this.queryFactoryContext

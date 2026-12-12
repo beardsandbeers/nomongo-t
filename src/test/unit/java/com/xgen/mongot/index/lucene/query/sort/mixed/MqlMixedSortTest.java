@@ -426,9 +426,7 @@ public class MqlMixedSortTest {
         w.commit();
       }
 
-      // Segment 2: docs in descending sort order (int 20 before int 5) to match how a
-      // sorted index stores them. getComparableProviders uses a K-way merge that relies on
-      // within-segment docID order matching the configured sort direction.
+      // Segment 2 stores descending values. Lucene applies the direction to the supplied ranks.
       try (IndexWriter w = new IndexWriter(dir, new IndexWriterConfig())) {
         Document doc0 = new Document();
         doc0.add(new SortedNumericDocValuesField(intField, 20));
@@ -447,13 +445,13 @@ public class MqlMixedSortTest {
         IndexSorter.ComparableProvider[] providers =
             indexSorter.getComparableProviders(leafReaders);
 
-        // Descending BSON order: string "hello" > int 20 > int 5
+        // Merge providers encode natural order even for a descending index.
         long rankString = providers[0].getAsComparableLong(0);
         long rankInt20 = providers[1].getAsComparableLong(0);
         long rankInt5 = providers[1].getAsComparableLong(1);
 
-        assertThat(rankString).isLessThan(rankInt20);
-        assertThat(rankInt20).isLessThan(rankInt5);
+        assertThat(rankString).isGreaterThan(rankInt20);
+        assertThat(rankInt20).isGreaterThan(rankInt5);
       }
     }
   }

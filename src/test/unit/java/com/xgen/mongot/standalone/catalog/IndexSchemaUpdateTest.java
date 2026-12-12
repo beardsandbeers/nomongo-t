@@ -70,6 +70,35 @@ public class IndexSchemaUpdateTest {
   }
 
   @Test
+  public void fromBson_sortedAnalyzerUpdateFrom013_preservesGeneration() throws Exception {
+    // IndexSchemaUpdate.toBson() from 0.13.0. Read the stored transition independently of
+    // today's writer, which also runs the compatibility classifier before serializing.
+    String generation =
+        """
+        {index:{indexID:{$oid:'0123456789abcdef01234567'},name:'test',database:'__push',
+          lastObservedCollectionName:'test',
+          collectionUUID:{$binary:{base64:'PHZaF+9IMMyB5ZsOLwTzLw==',subType:'04'}},
+          numPartitions:1,mappings:{dynamic:false,fields:{title:[
+            {type:'string',%s indexOptions:'offsets',store:true,norms:'include'},{type:'token'}]}},
+          indexFeatureVersion:4,sort:{title:{order:1.0,noData:'lowest'}},
+          definitionVersion:{$numberLong:'%d'},definitionVersionCreatedAt:'2026-12-11T23:14:45Z',
+          materializedViewNameFormatVersion:{$numberLong:'1'}},
+          analyzers:[],generation:{userVersion:7,formatVersion:6}}
+        """;
+    var record =
+        new BsonDocument("source", BsonDocument.parse(generation.formatted("", 1)))
+            .append(
+                "target",
+                BsonDocument.parse(generation.formatted("searchAnalyzer:'lucene.keyword',", 2)));
+
+    var update = IndexSchemaUpdate.fromBson(record);
+
+    assertThat(update.target().getGenerationId()).isEqualTo(update.source().getGenerationId());
+    assertThat(update.target().getIndexDefinition().getDefinitionVersion()).hasValue(2L);
+    assertThat(update.toBson()).isEqualTo(record);
+  }
+
+  @Test
   public void fromBson_changedOwner_rejectsCompatibleMappingWithDifferentIdentity()
       throws Exception {
     var source = generation(parse("original", 1, BEFORE));

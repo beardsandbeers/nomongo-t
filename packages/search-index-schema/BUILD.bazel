@@ -3,6 +3,9 @@ load("@npm_search_index_schema//:defs.bzl", "npm_link_all_packages")
 
 npm_link_all_packages(name = "node_modules")
 
+# Java tests compare the server's definition parser with these schema examples.
+exports_files(["test/index-definitions.json"])
+
 js_library(
     name = "scripts_lib",
     srcs = glob(["scripts/**/*.js"]),

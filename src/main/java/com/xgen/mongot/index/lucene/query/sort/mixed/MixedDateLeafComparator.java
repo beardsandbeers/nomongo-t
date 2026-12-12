@@ -55,8 +55,13 @@ class MixedDateLeafComparator implements MixedLeafFieldComparator {
   }
 
   @Override
-  public BsonValue getCurrentValue() {
-    return new BsonDateTime(this.curr);
+  public long indexKey() {
+    return this.curr;
+  }
+
+  @Override
+  public BsonValue decodeKey(long key) {
+    return new BsonDateTime(key);
   }
 
   @Override

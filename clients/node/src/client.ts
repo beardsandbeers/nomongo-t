@@ -101,8 +101,14 @@ export class StandaloneClient {
   getIndex(request: GetIndexRequest): Promise<IndexDescription__Output> {
     return this.call((metadata, options, callback) => this.catalog.getIndex(request, metadata, options, callback));
   }
-  getIndexMappings(request: GetIndexMappingsRequest): Promise<GetIndexMappingsResponse__Output> {
-    return this.call((metadata, options, callback) => this.catalog.getIndexMappings(request, metadata, options, callback));
+  async getIndexMappings(request: GetIndexMappingsRequest): Promise<GetIndexMappingsResponse__Output> {
+    const message = { ...request };
+    const response = await this.call<GetIndexMappingsResponse__Output>((metadata, options, callback) =>
+      this.catalog.getIndexMappings(message, metadata, options, callback));
+    if (message.returnDefinitionBson && !response.definitionBson?.length) {
+      throw new Error('Server does not support raw BSON mapping export');
+    }
+    return response;
   }
   listIndexes(request: ListIndexesRequest): Promise<ListIndexesResponse__Output> {
     const ownership = request.ownership === 'INDEX_OWNERSHIP_UNSPECIFIED' ? 0 : request.ownership;

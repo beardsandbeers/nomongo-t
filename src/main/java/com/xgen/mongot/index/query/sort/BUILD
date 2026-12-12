@@ -12,6 +12,7 @@ java_library(
         "SequenceToken.java",
         "Sort.java",
         "SortBetaV1.java",
+        "SortKeyMetadata.java",
         "SortOptions.java",
         "SortOrder.java",
         "SortSelector.java",

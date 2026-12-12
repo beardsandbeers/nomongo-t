@@ -196,14 +196,21 @@ impl Client {
         &mut self,
         message: GetIndexMappingsRequest,
     ) -> Result<GetIndexMappingsResponse, Status> {
+        let raw = message.return_definition_bson;
         let mut request = Request::new(message);
         request.set_timeout(self.timeout);
-        Ok(self
+        let response = self
             .catalog
             .get_index_mappings(request)
             .await
             .map_err(normalize_status)?
-            .into_inner())
+            .into_inner();
+        if raw && response.definition_bson.is_empty() {
+            return Err(Status::unimplemented(
+                "Server does not support raw BSON mapping export",
+            ));
+        }
+        Ok(response)
     }
     pub async fn get_index_stats(
         &mut self,

@@ -27,6 +27,16 @@ class ReadContractTest(unittest.TestCase):
         client.catalog = SimpleNamespace(ListIndexes=method)
         return client
 
+    def test_raw_export_rejects_ignored_option_on_old_server(self):
+        client = self.client(Method(()))
+        old_response = api.GetIndexMappingsResponse(definition_json="{}")
+        client.catalog.GetIndexMappings = lambda request, **opts: old_response
+        request = api.GetIndexMappingsRequest(index_id="ix")
+        self.assertIs(client.get_index_mappings(request), old_response)
+        request.return_definition_bson = True
+        with self.assertRaisesRegex(RuntimeError, "does not support"):
+            client.get_index_mappings(request)
+
     def test_explicit_target_rejects_old_server_without_legacy_fallback(self):
         method = Method(())
         request = api.SearchMetaRequest(target_index_id="0123456789abcdef01234567")

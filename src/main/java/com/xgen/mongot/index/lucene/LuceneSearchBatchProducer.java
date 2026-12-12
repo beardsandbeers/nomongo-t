@@ -21,7 +21,6 @@ import com.xgen.mongot.index.lucene.explain.explainers.ResultMaterializationFeat
 import com.xgen.mongot.index.lucene.explain.timing.ExplainTimings;
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.index.lucene.explain.tracing.ExplainQueryState;
-import com.xgen.mongot.index.lucene.field.FieldName;
 import com.xgen.mongot.index.lucene.query.pushdown.MqlComparator;
 import com.xgen.mongot.index.lucene.query.pushdown.project.ProjectFactory;
 import com.xgen.mongot.index.lucene.query.pushdown.project.ProjectStage;
@@ -29,6 +28,7 @@ import com.xgen.mongot.index.lucene.query.sort.LuceneSortFactory;
 import com.xgen.mongot.index.lucene.query.util.MetaIdRetriever;
 import com.xgen.mongot.index.query.DeadlineExceededException;
 import com.xgen.mongot.index.query.sort.SequenceToken;
+import com.xgen.mongot.index.query.sort.SortKeyMetadata;
 import com.xgen.mongot.trace.Tracing;
 import com.xgen.mongot.util.Bytes;
 import com.xgen.mongot.util.Check;
@@ -735,7 +735,7 @@ class LuceneSearchBatchProducer implements BatchProducer {
       }
       ImmutableSet.Builder<Integer> builder = ImmutableSet.builder();
       for (int i = 0; i < topFieldDocs.fields.length; i++) {
-        if (FieldName.isNullnessFieldName(topFieldDocs.fields[i].getField())) {
+        if (SortKeyMetadata.isNullness(topFieldDocs.fields[i])) {
           builder.add(i);
         }
       }

@@ -58,6 +58,14 @@ abstract class MixedNumericLeafComparator implements MixedLeafFieldComparator {
   }
 
   @Override
+  public long indexKey() throws IOException {
+    return this.dv.longValue();
+  }
+
+  @Override
+  public abstract BsonValue decodeKey(long key);
+
+  @Override
   public int nextDoc() throws IOException {
     return this.dv.nextDoc();
   }

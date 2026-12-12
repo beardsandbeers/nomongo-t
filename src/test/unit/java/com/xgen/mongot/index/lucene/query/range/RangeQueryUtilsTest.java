@@ -187,6 +187,28 @@ public class RangeQueryUtilsTest {
   }
 
   @Test
+  public void dateSortColumnWithAdditionalScalarAlias_preventsRangeMergeInItsScope()
+      throws IOException {
+    FieldPath path = FieldPath.parse("items.a.b");
+    var child = Optional.of(FieldPath.parse("items"));
+    var scalar = FieldName.TypeField.DATE.getLuceneFieldName(path, child);
+    var sorted = FieldName.TypeField.DATE_V2.getLuceneFieldName(path, child);
+    try (Directory dir = new MMapDirectory(TestUtils.getTempFolder().getRoot().toPath());
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      Document doc = new Document();
+      doc.add(new LongPoint(scalar, 500L));
+      doc.add(new LongPoint(sorted, 500L));
+      doc.add(new LongPoint(sorted, 2_500L));
+      writer.addDocument(doc);
+      try (var reader = DirectoryReader.open(writer)) {
+        assertFalse(RangeQueryUtils.hasNoArrayData(reader, dateBounds(), List.of(path), child));
+        assertTrue(
+            RangeQueryUtils.hasNoArrayData(reader, dateBounds(), List.of(path), Optional.empty()));
+      }
+    }
+  }
+
+  @Test
   public void multiValuedDateData_isNotSingleValuedForRangeMerge() throws IOException {
     FieldPath path = FieldPath.parse("a");
     String dateField = FieldName.TypeField.DATE_MULTIPLE.getLuceneFieldName(path, Optional.empty());

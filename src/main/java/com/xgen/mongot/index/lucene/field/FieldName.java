@@ -152,7 +152,7 @@ public class FieldName {
      * </ul>
      */
     NUMBER_DOUBLE_V2("doubleV2"),
-    /** Indexes array fields as LongPoint */
+    /** Lookup points for array elements and additional scalar BSON spellings of a double field. */
     NUMBER_DOUBLE_MULTIPLE("doubleMultiple"),
     /** Indexes NumericDocValuesField for scalar fields. */
     NUMBER_DOUBLE_FACET("doubleFacet"),
@@ -170,7 +170,7 @@ public class FieldName {
      * </ul>
      */
     NUMBER_INT64_V2("int64V2"),
-    /** Indexes array fields as NumericDocValuesField and LongPoint */
+    /** Lookup points for array elements and additional scalar BSON spellings of an int64 field. */
     NUMBER_INT64_MULTIPLE("int64Multiple"),
     /** Indexes NumericDocValuesField for scalar fields. */
     NUMBER_INT64_FACET("int64Facet"),
@@ -670,9 +670,8 @@ public class FieldName {
   private static final String NULLNESS_FIELD_PREFIX = MetaField.NULLNESS.getLuceneFieldName() + "/";
 
   /**
-   * Returns true if the given Lucene field name identifies a {@code $meta/nullness} sort field
-   * (e.g. {@code "$meta/nullness/age"}). Used to strip nullness positions from {@code
-   * $searchSortValues} before sending results to mongos for merge-sort.
+   * Tests the spelling of a {@code $meta/nullness} field. Mixed sort fields can use the same
+   * spelling for a user key, so this alone cannot identify a hidden sort position.
    */
   public static boolean isNullnessFieldName(@Nullable String luceneFieldName) {
     return luceneFieldName != null && luceneFieldName.startsWith(NULLNESS_FIELD_PREFIX);

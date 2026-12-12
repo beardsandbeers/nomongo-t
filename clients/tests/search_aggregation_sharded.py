@@ -20,12 +20,13 @@ def check_aggregation_merge(collection):
                 "rank": rank,
                 "day": day,
                 "amount": Int64(amounts.get(i, 0)),
+                **({"label": rank} if i > 0 else {}),
             }
             for i, group, tags, rank in [
-                (-3, "A", ["x", "y"], "10"),
+                (-3, "A", ["", "x", "y"], "10"),
                 (1, "A", ["x", "y"], "2"),
                 (-2, "a", [], "a"),
-                (2, "a", [], "B"),
+                (2, "a", [""], "B"),
                 (3, "a", [], "c"),
                 (-1, "B", ["z"], "c"),
             ]
@@ -51,6 +52,8 @@ def check_aggregation_merge(collection):
                                     "group": token,
                                     "tags": token,
                                     "rank": token,
+                                    "label": token,
+                                    **{f"tie{i}": number for i in range(32)},
                                     "amount": number,
                                     "day": {"type": "date"},
                                 },
@@ -100,6 +103,41 @@ def check_aggregation_merge(collection):
             )
             assert result["count"]["total"] == 6, result
             return result["facet"]
+
+        # Only the final key distinguishes documents. The middle bucket spans both shards
+        # and its first document has no label. The last bucket lies wholly on one shard.
+        by_id = {
+            "type": "number",
+            "path": "_id",
+            "boundaries": [-5, -4, 2, 4],
+            "aggregations": {
+                "head": {"type": "first", "path": "label"},
+                "tail": {"type": "last", "path": "label"},
+            },
+        }
+        for width in (31, 32):
+            for direction in (1, -1):
+                order = {f"tie{i}": -direction if i % 2 else direction for i in range(width - 1)}
+                order["_id"] = direction
+                buckets = query({"byId": by_id}, sort=order)["byId"]["buckets"]
+                winners = [(bucket["_id"], bucket["head"], bucket["tail"]) for bucket in buckets]
+                expected = (
+                    [(-5, None, None), (-4, None, "2"), (2, "B", "c")]
+                    if direction == 1
+                    else [(-5, None, None), (-4, "2", None), (2, "c", "B")]
+                )
+                assert winners == expected, (width, direction, winners)
+
+        for width in (32, 33):
+            order = {f"tie{i}": 1 for i in range(width - 1)}
+            order["_id"] = 1
+            hits = {"index": index, "sort": order, "exists": {"path": "_id"}}
+            try:
+                ids = [row["_id"] for row in collection.aggregate([{"$search": hits}])]
+            except OperationFailure as exc:
+                assert width == 33 and exc.code == 13103, (width, exc)
+            else:
+                assert width == 32 and ids == [-3, -2, -1, 1, 2, 3], (width, ids)
 
         def terms(path, **rest):
             return {"type": "string", "path": path, **rest}
@@ -157,6 +195,14 @@ def check_aggregation_merge(collection):
         assert meta["facet"]["top"]["buckets"] == [{"_id": "10", "count": 1}], meta
 
         count = {"type": "count"}
+        # The empty tag ties x and y in frequency and sorts before them. Both public
+        # collectors must return the requested number of nonempty buckets.
+        for metrics, key in (({}, "count"), ({"aggregations": {"docs": count}}, "docs")):
+            for limit in (1, 2):
+                facet = terms("tags", numBuckets=limit, **metrics)
+                buckets = query({"top": facet})["top"]["buckets"]
+                assert buckets == [{"_id": tag, key: 2} for tag in ("x", "y")[:limit]], buckets
+
         child = terms("tags", aggregations={"v": count})
         tree = {"root": terms("group", facets={"child": child})}
         root = query(tree)["root"]["buckets"]

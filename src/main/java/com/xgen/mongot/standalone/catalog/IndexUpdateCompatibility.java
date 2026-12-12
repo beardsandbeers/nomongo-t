@@ -52,6 +52,9 @@ public final class IndexUpdateCompatibility {
     byte[] newBytes = StandaloneDefinitionValidator.normalize(after);
     if (before.getType() == IndexDefinition.Type.SEARCH
         && after.getType() == IndexDefinition.Type.SEARCH) {
+      if (!before.asSearchDefinition().hasSameIndexSort(after.asSearchDefinition())) {
+        return new Result(Kind.REBUILD_REQUIRED, List.of("Index sort changed"));
+      }
       var oldMappings = before.asSearchDefinition().getMappings().fieldTypeToBson();
       var newMappings = after.asSearchDefinition().getMappings().fieldTypeToBson();
       // Literal dotted keys can alias ordinary nested paths in the flattened resolver. Compare

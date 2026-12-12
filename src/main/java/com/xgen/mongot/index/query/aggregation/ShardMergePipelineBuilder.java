@@ -237,9 +237,8 @@ public final class ShardMergePipelineBuilder {
     return this.sortDirections;
   }
 
-  void prepareSortKey(String wireKey) {
-    String alias = wirePartialAlias(wireKey);
-    this.metricSortKeys.put(alias, ShardMergeKey.encodeComponents(new BsonString("$" + alias)));
+  void setMetricSortKey(String alias, BsonDocument expression) {
+    this.metricSortKeys.put(alias, expression);
   }
 
   private String requireCurrentFacetAlias() {

@@ -44,6 +44,7 @@ public class AggregationRegistry {
         Optional<BsonValue> defaultKey,
         Optional<TypeField> typeField,
         Optional<FieldDefinition> fieldDefinition,
+        boolean roundIntegerOperands,
         Optional<NumericBucketOrdinals> bucketOrdinals)
         implements GroupingArgs {
       public BoundaryArgs(
@@ -52,6 +53,24 @@ public class AggregationRegistry {
           Optional<TypeField> typeField,
           Optional<FieldDefinition> fieldDefinition) {
         this(boundaries, defaultKey, typeField, fieldDefinition, Optional.empty());
+      }
+
+      public BoundaryArgs(
+          List<? extends BsonValue> boundaries,
+          Optional<BsonValue> defaultKey,
+          Optional<TypeField> typeField,
+          Optional<FieldDefinition> fieldDefinition,
+          Optional<NumericBucketOrdinals> bucketOrdinals) {
+        this(
+            boundaries,
+            defaultKey,
+            typeField,
+            fieldDefinition,
+            fieldDefinition
+                .flatMap(FieldDefinition::numberFieldDefinition)
+                .filter(number -> number.options().indexesIntegersAsDoubles())
+                .isPresent(),
+            bucketOrdinals);
       }
     }
   }

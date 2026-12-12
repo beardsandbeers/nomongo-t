@@ -1,10 +1,9 @@
 package com.xgen.mongot.index.lucene.query.custom;
 
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
-import com.xgen.mongot.index.lucene.field.FieldName;
 import java.io.IOException;
-import java.util.Arrays;
 import java.util.Objects;
+import java.util.Optional;
 import org.apache.lucene.index.FilterLeafReader;
 import org.apache.lucene.index.LeafMetaData;
 import org.apache.lucene.index.LeafReader;
@@ -19,41 +18,19 @@ import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
+import org.apache.lucene.search.SortedNumericSortField;
 import org.apache.lucene.search.Weight;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * Wraps an {@link IndexSortSortedNumericDocValuesRangeQuery} so its binary-search fast path can
- * fire even when the index sort's primary field is a {@code $meta/nullness} prefix field rather
- * than the range-queried value field.
- *
- * <h2>Why this class exists</h2>
- *
- * <p>{@code IndexSortSortedNumericDocValuesRangeQuery}'s fast path is gated, internally, on {@code
- * reader.getMetaData().sort().getSort()[0]} matching the queried field by name. That check is
- * {@code private} and reads directly from {@code context.reader()} — there is no public extension
- * point to change which sort field index it consults.
- *
- * <p>For {@code NUMBER_INT64_V2}/{@code DATE_V2} fields, {@code LuceneIndexSortFactory} prepends an
- * auxiliary {@code MqlNullnessSortField} *before* the real value field in the index's actual {@link
- * Sort} array (since nullness can't be encoded into the long space for these two types). So
- * whenever nullness prefixing applies, {@code getSort()[0]} is the nullness field, not the value
- * field — and the fast path never fires for a range query on the value field, even though the value
- * field is, in effect, sorted.
- *
- * <h2>How this class fixes it, without touching Lucene or the query's own logic</h2>
- *
- * <p>Every internal check the wrapped query performs reads {@code context.reader()....} fresh, once
- * per segment, from the {@link LeafReaderContext} handed to {@code scorerSupplier}. This class
- * intercepts that call and substitutes a {@link LeafReaderContext} whose reader delegates
- * everything to the real segment reader <em>except</em> {@link LeafReader#getMetaData()}, which
- * reports the real index sort with every {@code $meta/nullness} entry dropped ({@link
- * FieldName#isNullnessFieldName(String)}) — i.e. exactly what the index sort would look like if the
- * value field were its own primary sort field.
+ * Uses Lucene's sorted numeric range query on leaves whose primary native sort orders the queried
+ * column. A genuine int64/date nullness companion can precede that column. Mixed index sort fields
+ * persist their user-supplied names, which can coincide with either internal name.
  */
 public final class NullnessAwareIndexSortRangeQuery extends Query {
 
   private final IndexSortSortedNumericDocValuesRangeQuery delegate;
+  private final Optional<String> primaryNullnessField;
 
   /**
    * Whether the sorted index was detected speeding up the range query on at least one segment. It
@@ -72,9 +49,10 @@ public final class NullnessAwareIndexSortRangeQuery extends Query {
    */
   private volatile boolean useIndexSort;
 
-  public NullnessAwareIndexSortRangeQuery(IndexSortSortedNumericDocValuesRangeQuery delegate) {
+  public NullnessAwareIndexSortRangeQuery(
+      IndexSortSortedNumericDocValuesRangeQuery delegate, Optional<String> primaryNullnessField) {
     this.delegate = Objects.requireNonNull(delegate, "delegate");
-    this.useIndexSort = false;
+    this.primaryNullnessField = primaryNullnessField;
   }
 
   @Override
@@ -88,7 +66,7 @@ public final class NullnessAwareIndexSortRangeQuery extends Query {
     // metadata at all, so there's nothing left for this wrapper to do; only re-wrap if it rewrote
     // into another instance of the same class.
     if (rewritten instanceof IndexSortSortedNumericDocValuesRangeQuery rewrittenDelegate) {
-      return new NullnessAwareIndexSortRangeQuery(rewrittenDelegate);
+      return new NullnessAwareIndexSortRangeQuery(rewrittenDelegate, this.primaryNullnessField);
     }
     return rewritten;
   }
@@ -96,48 +74,79 @@ public final class NullnessAwareIndexSortRangeQuery extends Query {
   @Override
   public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost)
       throws IOException {
-    Weight realWeight = this.delegate.createWeight(searcher, scoreMode, boost);
-    if (Explain.getQueryInfo().isEmpty()) {
-      return this.nullnessDroppingWeight(realWeight);
+    Weight fallback = this.delegate.getFallbackQuery().createWeight(searcher, scoreMode, boost);
+    if (this.primaryNullnessField.isEmpty()) {
+      return fallback;
     }
+    Weight optimized = this.delegate.createWeight(searcher, scoreMode, boost);
+    boolean explain = Explain.getQueryInfo().isPresent();
 
-    // Whether IndexSortSortedNumericDocValuesRangeQuery took its fast path is hidden inside a
-    // private method, so infer it from the optimized scorer's cost differing from the fallback's.
-    // Detection is one-directional: a mismatch proves the fast path ran, a match proves nothing.
-    // See useIndexSort for the known false negatives.
-    Weight fallbackWeight =
-        this.delegate.getFallbackQuery().createWeight(searcher, scoreMode, boost);
-    return new FilterWeight(realWeight) {
+    // Per-document matches and explanations use the ordinary range too. FilterWeight forwards
+    // them directly to its inner weight, independently of scorerSupplier.
+    return new FilterWeight(this, fallback) {
       @Override
       @Nullable
       public ScorerSupplier scorerSupplier(LeafReaderContext context) throws IOException {
-        LeafReader wrapped = new NullnessDroppingLeafReader(context.reader());
-        ScorerSupplier realScorerSupplier = realWeight.scorerSupplier(wrapped.getContext());
-        if (realScorerSupplier == null) {
-          return null;
+        LeafReaderContext sorted = sortedContext(context, false);
+        if (sorted == null) {
+          return fallback.scorerSupplier(context);
         }
+        ScorerSupplier scorer = optimized.scorerSupplier(sorted);
+        if (explain && scorer != null) {
+          ScorerSupplier ordinary = fallback.scorerSupplier(context);
+          if (ordinary != null && scorer.cost() != ordinary.cost()) {
+            NullnessAwareIndexSortRangeQuery.this.useIndexSort = true;
+          }
+        }
+        return scorer;
+      }
 
-        // The fallback deliberately gets the unmodified context: it is a plain range query with no
-        // index sort dependency, so its cost estimate stays honest.
-        ScorerSupplier fallbackScorerSupplier = fallbackWeight.scorerSupplier(context);
-        if (fallbackScorerSupplier != null
-            && realScorerSupplier.cost() != fallbackScorerSupplier.cost()) {
-          NullnessAwareIndexSortRangeQuery.this.useIndexSort = true;
-        }
-        return realScorerSupplier;
+      @Override
+      public int count(LeafReaderContext context) throws IOException {
+        LeafReaderContext sorted = sortedContext(context, true);
+        return sorted == null ? fallback.count(context) : optimized.count(sorted);
       }
     };
   }
 
-  private Weight nullnessDroppingWeight(Weight realWeight) {
-    return new FilterWeight(realWeight) {
-      @Override
-      @Nullable
-      public ScorerSupplier scorerSupplier(LeafReaderContext context) throws IOException {
-        LeafReader wrapped = new NullnessDroppingLeafReader(context.reader());
-        return realWeight.scorerSupplier(wrapped.getContext());
-      }
-    };
+  @Nullable
+  private LeafReaderContext sortedContext(LeafReaderContext context, boolean counting)
+      throws IOException {
+    LeafReader reader = context.reader();
+    Sort sort = reader.getMetaData().sort();
+    if (sort == null) {
+      return null;
+    }
+    SortField[] fields = sort.getSort();
+    boolean unprefixed = isNativeLong(fields[0], this.delegate.getField());
+    boolean prefixed =
+        fields.length >= 2
+            && isNativeLong(fields[0], this.primaryNullnessField.orElseThrow())
+            && isNativeLong(fields[1], this.delegate.getField())
+            && fields[0].getReverse() == fields[1].getReverse();
+    if (!unprefixed && !prefixed) {
+      return null;
+    }
+    var points = reader.getPointValues(this.delegate.getField());
+    if (points == null || points.size() != points.getDocCount()) {
+      return null;
+    }
+    // Count's doc-values binary search includes missing documents. A nullness prefix or a block
+    // sort only guarantees the order of the documents carrying this column.
+    if (counting
+        && (prefixed || reader.getMetaData().hasBlocks())
+        && points.getDocCount() != reader.maxDoc()) {
+      return null;
+    }
+    return unprefixed
+        ? context
+        : new PrimarySortLeafReader(reader, new Sort(fields[1])).getContext();
+  }
+
+  private static boolean isNativeLong(SortField field, String name) {
+    return field instanceof SortedNumericSortField numeric
+        && numeric.getNumericType() == SortField.Type.LONG
+        && name.equals(numeric.getField());
   }
 
   @Override
@@ -156,12 +165,14 @@ public final class NullnessAwareIndexSortRangeQuery extends Query {
   @Override
   public boolean equals(Object obj) {
     return sameClassAs(obj)
-        && this.delegate.equals(((NullnessAwareIndexSortRangeQuery) obj).delegate);
+        && this.delegate.equals(((NullnessAwareIndexSortRangeQuery) obj).delegate)
+        && this.primaryNullnessField.equals(
+            ((NullnessAwareIndexSortRangeQuery) obj).primaryNullnessField);
   }
 
   @Override
   public int hashCode() {
-    return 31 * classHash() + this.delegate.hashCode();
+    return Objects.hash(classHash(), this.delegate, this.primaryNullnessField);
   }
 
   /**
@@ -173,28 +184,20 @@ public final class NullnessAwareIndexSortRangeQuery extends Query {
     return this.useIndexSort;
   }
 
-  /**
-   * A {@link LeafReader} that delegates all data access to the wrapped reader unchanged, except
-   * {@link #getMetaData()}, which reports the real index sort with every {@code $meta/nullness}
-   * entry dropped. See the class-level javadoc of {@link NullnessAwareIndexSortRangeQuery} for why
-   * this is a faithful, not lossy, description of the real physical document order.
-   */
-  private static final class NullnessDroppingLeafReader extends FilterLeafReader {
+  /** Exposes the verified value column as Lucene's primary sort field. */
+  private static final class PrimarySortLeafReader extends FilterLeafReader {
+    private final LeafMetaData metaData;
 
-    NullnessDroppingLeafReader(LeafReader in) {
+    PrimarySortLeafReader(LeafReader in, Sort sort) {
       super(in);
+      LeafMetaData real = in.getMetaData();
+      this.metaData =
+          new LeafMetaData(real.createdVersionMajor(), real.minVersion(), sort, real.hasBlocks());
     }
 
     @Override
     public LeafMetaData getMetaData() {
-      LeafMetaData real = this.in.getMetaData();
-      Sort realSort = Objects.requireNonNull(real.sort(), "index sort");
-      SortField[] filtered =
-          Arrays.stream(realSort.getSort())
-              .filter(sortField -> !FieldName.isNullnessFieldName(sortField.getField()))
-              .toArray(SortField[]::new);
-      return new LeafMetaData(
-          real.createdVersionMajor(), real.minVersion(), new Sort(filtered), real.hasBlocks());
+      return this.metaData;
     }
 
     // Both cache helpers return null: this is a short-lived, per-call wrapper that alters

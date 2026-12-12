@@ -137,9 +137,34 @@ depends on available memory, disk space, file descriptors, and workload.
 `GetIndexMappings` exports a ready search index's configured mappings merged with dynamic types
 found in Lucene metadata, with `dynamic: false` at every document level. It returns the mappings
 and a complete reusable public index definition as Extended JSON, along with the generation and
-active revision. Readers are refreshed before the snapshot. The `catalog` role and index access
+active revision. Readers are refreshed before the snapshot. If an in-place schema update crosses
+the snapshot, the server retries once using the requested generation. A second such update
+returns `UNAVAILABLE` and the client can retry the export. The `catalog` role and index access
 are required. See [the mapping export example](../clients/README.md#export-a-dynamic-mapping) for
 creating a static index and the limits of metadata-based inference.
+
+For a copy you intend to recreate, set `return_definition_bson: true` and pass the response's
+`definition_bson` bytes directly to `CreateIndex`. This preserves literal field names such as
+`$date` that a JSON reader can interpret as type tags. It also preserves the priority of sort
+keys such as `"10"` followed by `"2"` that JavaScript objects enumerate in numeric order.
+The response includes only the requested encoding. An older server can ignore the request
+option and return empty bytes. The matching clients detect this. Check for nonempty bytes
+when using a generated stub directly.
+
+A static export can include two standalone options when projecting a dynamic mapping would
+change the meaning of dotted names.
+
+- `"indexSortSourcePaths":{"r.s":[["r","s"]]}` selects the nested declaration for the
+  physical index sort. `[["r.s"]]` selects a literal dotted name. If several spellings
+  contributed, keep their order. The selection applies to the named sort key only. Both
+  spellings remain searchable. The separate `mappings_json` omits this top-level option.
+- `"mappings":{"returnScopeSourcePaths":[["r.a"]], ...}` preserves which embedded declaration
+  determines whether a query may return children from `r.a`. Each declaration retains its
+  own stored fields. Re-exporting a static mapping keeps explicit selections in their
+  original order, even when the default would select the same declaration.
+
+Keep these options with the exported definition. They require a standalone reader that
+supports catalog version 9. Native catalog create and update commands reject them.
 
 Upsert carries an `index_id` and an ordered batch of complete BSON documents. Every document
 requires an `_id` (string, ObjectId, int32 or int64). Replacing the same ID removes the previous
@@ -253,17 +278,56 @@ Previously indexed highlight projections may lack the evidence to tell an unstor
 from a stored empty string. Reingest those documents to apply the corrected budget to them.
 
 Numeric facets on a shared dotted path read both `int64` and `double` representations. For example,
-if one document has `{"a.b":2,"a":{"b":3}}`, it counts once in the range `[0,5)`. Values in
-different ranges count once in each range. Bucket boundaries retain their BSON precision even when
-only one representation was observed before export. Exported number mappings carry
+`{"a.b":2}` and `{"a":{"b":3}}` both count in the range `[0,5)`, whichever spelling declares
+the `numberFacet`. A document with values in different ranges counts once in each range. Bucket
+boundaries retain their BSON precision even when only one representation was observed before
+export. Exported number mappings carry
 `"numericComparison":"bson"` when the source uses mixed numeric comparisons. This preserves bucket
 boundaries, sort order and extrema on a static replay. Ordinary single-representation fields keep
 their existing boundary arithmetic at every depth. Exports from earlier generations can specify
 `"numericComparison":"legacyInt64"` or `"legacyDouble"` to preserve their sort policy and
-single-column score lookup. If the source accepts an integer equality join but no eligible integers
+single-column score lookup. See [Sorting mixed numbers on older indexes](#sorting-mixed-numbers-on-older-indexes)
+for the pagination limitations of both policies.
+
+If the source accepts an integer equality join but no eligible integers
 were observed at an exported path, `mappings.emptyIntegerJoinPaths` records that empty domain.
+An export can also include `mappings.roundedDoublePaths` when an unobserved BSON spelling
+permitted integers in a double column. Each entry names the public `path` and, for an embedded query,
+its `embeddedRoot`. Replay uses the original rounding for physical numeric queries and facet
+boundaries. The exported field declarations still determine which BSON values are indexed.
+An exported `numberFacet` can carry `facetComparison` to preserve the source's boundary
+ordering, rounding and validation. Ordinary facets and boundary groups with a count metric
+then accept the same edges and count the same documents as the source. Readers also honor
+`mappings.exactDoubleFacetPaths` from exports that recorded a separate double-only check.
+When the source facet read several columns at a dotted path and the exported spellings leave a
+replay that would read one column with simple range arithmetic, `mappings.multiColumnFacetPaths`
+records the path. Replay then encodes the boundaries for each column as the source did, so a
+request that the source accepted also succeeds on the replay.
+When a legacy facet survives at a dotted path and the only modern numeric spelling was
+unobserved, `mappings.emptyNumericPaths` preserves its eligibility for scores and metrics.
+For example, a numeric score uses its configured `undefined` value, `sum` over the empty
+input returns zero, and `avg` returns null. A boundary group can still count real legacy
+facet values. Future writes index only the spellings declared in the static mapping.
+Replay requires a reader that understands this metadata. If an earlier static export omitted
+the dynamic spelling, export again from the source index to recover its comparison behavior.
 Forward and backward pagination tokens retain the numeric order of the issuing query. Restart
-pagination when the server reports a token from an incompatible ordering.
+pagination when the server reports a token from an incompatible ordering. Older readers could
+skip hits on a mixed-type sorted index. After upgrading, a token from such a page still resumes
+after its encoded key. Start again from the first page to recover earlier skipped hits.
+
+Storing scalar values under both spellings of a dotted path in one document, as in
+`{"a.b":1,"a":{"b":10}}`, is not supported. When both values are numbers indexed in the same
+representation, they share one lookup key. `equals`, `in` and `range` then match only the value
+that comes first in the document, while facets, sorting and metrics read both values. Dates follow
+the same rule with default settings. When the dynamic feature flag
+`mongot.featureFlag.numericV2Semantics` is enabled, date lookups read every date in the document
+and match either value. Numeric lookups keep the first-value rule under that flag. Use one
+spelling per document, or put the values in an array under one spelling. A lookup matches every
+element of that array. Spellings that index different numeric
+representations keep separate lookup keys. Two required range filters can then match different
+values in one document, while a single range with both bounds needs one value within the range.
+On an int64 mapping that accepts doubles, a source value of `1.5` stores the key `1`. A lookup
+for `1` matches it and a lookup for `1.5` misses it.
 
 A `sum` or `avg` metric skips a document with multiple
 numeric values at the metric path. Highlighting reads the stored string values for the requested
@@ -291,6 +355,35 @@ field-specific analyzer. Rebuild the affected index to export a static mapping w
 The supported quantization settings are `none` (default), `scalar`, and `binary`.
 The ordinary vector encoding and similarity rules apply. Dimensions range from 1 to 8192.
 Binary quantization requires a multiple of eight in both dimension modes.
+
+#### Sorting mixed numbers on older indexes
+
+New indexes use exact BSON ordering by default when different spellings of a path store
+both `int64` and `double` values. The default storage representation for `number` fields
+is still `double`.
+
+The writer uses exact comparisons for a mixed numeric index sort during flush and merge.
+An upgrade leaves existing segments in place. Readers account for older physical ordering
+when sorting hits and computing `first` and `last`. This can require scanning additional rows.
+A reader that predates the fix can still skip hits on a mixed sort, even on an index whose
+catalog version it accepts. Restart pagination if the server rejects an older token that
+includes an incompatible internal sort key.
+
+Check the `number` declarations for the path in `GetIndexMappings`. Older indexes and
+replayed definitions can carry `"numericComparison":"legacyDouble"` or `"legacyInt64"`.
+Both policies convert the integer to a double when comparing across types. For example,
+the integer `9007199254740993` then ties with the double `9007199254740992.0`, even though
+the two corresponding integers sort distinctly.
+
+On such a mixed path, `GetMore` can repeat hits indefinitely and `searchAfter` or
+`searchBefore` can skip or repeat rows, even with a unique tie-breaker. Distributing rows
+across shards can also change the order and which documents win `first` and `last`.
+
+To use exact ordering with an exported definition, set `"numericComparison":"bson"` on
+every `number` declaration for the affected path. Keep each declaration's `representation`.
+Create a new index, reingest the source documents and restart pagination from the first page.
+Check any function scores, boosts and `min`/`max` results that use this path. BSON mode can
+read both scalar columns for scoring and compares mixed numeric extrema exactly.
 
 ### Delete by query
 
@@ -383,6 +476,12 @@ must remain unchanged. Adding an explicit field under a dynamic mapping is curre
 because it replaces the implicit mapping. Vector mapping changes and additions of embedded,
 autocomplete, geo, or legacy facet representations also use the rebuild path in this release.
 
+On a field mapped as both `token` and `string`, changing only the string's `searchAnalyzer`
+preserves the token sort and indexed documents. Changing key priority, direction, missing-value
+placement or the physical column used by a sort requires a rebuild. A full export can omit
+a redundant `indexSortSourcePaths` selection when the same physical sort follows from the
+mapping. Retrying that equivalent static definition keeps the index ID and revision.
+
 A closed document under a dynamic ancestor can still share a public path with a literal dotted key.
 For example, with `dynamic:true` at the root and `dynamic:false` on `doc`, adding `doc.x` as an
 ordinary string preserves content. Adding `doc.x` as `number` with `representation:"int64"` requires
@@ -444,6 +543,24 @@ that already skipped updates to a literal key such as `"a.0.b"` or a GeoJSON com
 `loc.coordinates`, rebuild the affected index from MongoDB using native synchronization.
 Restarting from the previous checkpoint cannot recover the skipped update. A standalone index
 requires its own source corpus for a rebuild.
+Catalog version 7 identifies generations that store separate facet columns for the BSON
+spellings of a dotted path. Release 0.13.0 reads catalogs up to version 7. Catalog version 8
+identifies definitions with numeric replay metadata: a `numberFacet` with `facetComparison`, or
+a nonempty `mappings.emptyNumericPaths`, `mappings.multiColumnFacetPaths`,
+`mappings.roundedDoublePaths` or `mappings.exactDoubleFacetPaths`. Release 0.13.0 refuses to
+start with a version-8 catalog. `numericComparison` and `mappings.emptyIntegerJoinPaths` remain
+readable at version 6. To roll back to 0.13.0 after creating such an index, restore a stopped
+backup taken before it was created.
+
+Catalog version 9 covers `indexSortSourcePaths` and `mappings.returnScopeSourcePaths`.
+Native catalog create and update commands reject the replay options that require versions
+8 or 9. Native catalogs have no minimum reader version check, and older readers can omit
+an entire index from listings when they encounter an unknown option.
+
+The minimum version includes initialization records and both sides of migrations and schema
+updates. It can fall after the last reference is removed. Release 0.13.0 rejects version 9.
+For a downgrade, use a compatible stopped backup. Removing the version number or a selection
+can change the physical column that a sorted generation expects on reopen.
 
 If `indexes.json` is missing and the journal still contains a live or staged locally owned
 generation, startup stops before altering the journal or deleting index files. Restore the

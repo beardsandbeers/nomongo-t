@@ -7,10 +7,12 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableListMultimap;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.xgen.mongot.index.analyzer.definition.CustomAnalyzerDefinition;
 import com.xgen.mongot.index.analyzer.definition.StockAnalyzerNames;
 import com.xgen.mongot.index.analyzer.definition.StockNormalizerName;
+import com.xgen.mongot.index.lucene.field.FieldName.TypeField;
 import com.xgen.mongot.index.query.sort.Sort;
 import com.xgen.mongot.index.version.IndexEngine;
 import com.xgen.mongot.index.version.IndexFormatVersion;
@@ -163,7 +165,7 @@ public final class SearchIndexDefinition implements IndexDefinition {
   private final Supplier<Boolean> hasDynamicMappings =
       Suppliers.memoize(() -> hasDynamicMappings(getMappings()));
 
-  private static boolean hasDynamicMappings(HierarchicalFieldDefinition scope) {
+  static boolean hasDynamicMappings(HierarchicalFieldDefinition scope) {
     return scope.dynamic().isEnabled()
         || scope.fields().values().stream()
             .anyMatch(
@@ -178,10 +180,11 @@ public final class SearchIndexDefinition implements IndexDefinition {
                             .isPresent());
   }
 
-  private final Supplier<Boolean> carriesBsonPathSyntax =
+  private final Supplier<Boolean> replayRequiresBsonPathLayout =
       Suppliers.memoize(
           () ->
               !getMappings().emptyIntegerJoinPaths().isEmpty()
+                  || !getMappings().roundedDoublePaths().isEmpty()
                   || hasReplayFieldOptions(getMappings())
                   || getTypeSetsMap().values().stream()
                       .flatMap(set -> set.types().stream())
@@ -190,8 +193,21 @@ public final class SearchIndexDefinition implements IndexDefinition {
                               type instanceof NumberFieldDefinition number
                                   && number.comparison().isPresent()));
 
+  private boolean carriesFacetComparisonSyntax() {
+    return ordinaryDocuments(getMappings())
+        .flatMap(scope -> scope.fields().values().stream())
+        .anyMatch(
+            field ->
+                field
+                    .numberFacetFieldDefinition()
+                    .flatMap(NumberFacetFieldDefinition::facetComparison)
+                    .isPresent());
+  }
+
   public boolean carriesBsonPathSyntax() {
-    return this.carriesBsonPathSyntax.get();
+    // Omitted facet checks need a reader that understands the mapping, even on a legacy layout.
+    return !getMappings().exactDoubleFacetPaths().isEmpty()
+        || this.replayRequiresBsonPathLayout.get();
   }
 
   private static boolean hasReplayFieldOptions(HierarchicalFieldDefinition scope) {
@@ -240,6 +256,8 @@ public final class SearchIndexDefinition implements IndexDefinition {
   private final Optional<StoredSourceDefinition> storedSource;
   private final Optional<List<TypeSetDefinition>> typeSets;
   private final Optional<Sort> sort;
+  private final Supplier<Map<FieldPath, FieldDefinition>> indexSortFields =
+      Suppliers.memoize(this::resolveIndexSortFields);
   private final Map<String, TypeSetDefinition> typeSetsMap;
   private final Optional<Long> definitionVersion;
   private final Optional<Instant> definitionVersionCreatedAt;
@@ -314,11 +332,8 @@ public final class SearchIndexDefinition implements IndexDefinition {
                             CollectionUtils.toMapUnsafe(
                                 TypeSetDefinition::name, Function.identity())))
             .orElse(Collections.emptyMap());
-    var scopes = ImmutableListMultimap.<String, EmbeddedScope>builder();
-    if (hasEmbeddedFields()) {
-      collectEmbeddedScopes(this.mappings, Optional.empty(), ImmutableList.of(), scopes);
-    }
-    this.embeddedScopes = scopes.build();
+    this.embeddedScopes =
+        hasEmbeddedFields() ? collectEmbeddedScopes(this.mappings) : ImmutableListMultimap.of();
     this.definitionVersion = definitionVersion;
     this.definitionVersionCreatedAt = definitionVersionCreatedAt;
     this.definitionVersionId = definitionVersionId;
@@ -423,7 +438,7 @@ public final class SearchIndexDefinition implements IndexDefinition {
       return withMappingVersion(MappingVersion.FACET_ALIASES);
     }
     return withMappingVersion(
-        carriesBsonPathSyntax()
+        this.replayRequiresBsonPathLayout.get()
                 || this.hasAliasedFields.get()
                 || usesNamedTypeSet()
                 || declaresVectorTypeSet()
@@ -431,6 +446,42 @@ public final class SearchIndexDefinition implements IndexDefinition {
                 || (this.hasDynamicMappings.get() && hasLiteralDot(this.mappings))
             ? MappingVersion.BSON_PATHS
             : MappingVersion.LEGACY);
+  }
+
+  /**
+   * Resolves fields for another mapping of this index, such as a static export. Checks that relate
+   * the mapping to index-level options, including the sort, are not applied.
+   */
+  public SearchIndexDefinition withMappingForResolution(DocumentFieldDefinition mapping) {
+    return withMappingForResolution(mapping, Optional.empty());
+  }
+
+  /** Simulates the writer for the complete, validated export, including any sort selection. */
+  public SearchIndexDefinition withMappingForResolution(
+      DocumentFieldDefinition mapping, Optional<Sort> sort) {
+    return create(
+        this.indexId,
+        this.name,
+        this.database,
+        this.lastObservedCollectionName,
+        this.collectionUuid,
+        this.view,
+        this.numPartitions,
+        mapping,
+        this.analyzerName,
+        this.searchAnalyzerName,
+        this.analyzers,
+        this.indexFeatureVersion,
+        this.synonyms,
+        this.storedSource,
+        this.typeSets,
+        sort,
+        this.definitionVersion,
+        this.definitionVersionCreatedAt,
+        this.definitionVersionId,
+        this.indexIdAtCreationTime,
+        this.autoEmbeddingDefinitionVersion,
+        this.materializedViewNameFormatVersion);
   }
 
   private static boolean hasLiteralDot(HierarchicalFieldDefinition scope) {
@@ -603,7 +654,7 @@ public final class SearchIndexDefinition implements IndexDefinition {
     DocumentFieldDefinition mappings = parser.getField(Fields.MAPPINGS).unwrap();
     Optional<List<TypeSetDefinition>> typeSets = parser.getField(Fields.TYPE_SETS).unwrap();
     validateTypeSetReferences(typeSets, mappings);
-    Optional<Sort> sort = parser.getField(Fields.SORT).unwrap();
+    Optional<Sort> sort = IndexSortValidator.parseSort(parser, Fields.SORT, mappings);
     IndexSortValidator.validateSort(sort, mappings);
     validateAutoEmbedPathsDoNotOverlapMappings(mappings);
 
@@ -669,6 +720,9 @@ public final class SearchIndexDefinition implements IndexDefinition {
         .field(IndexDefinition.Fields.STORED_SOURCE, this.storedSource)
         .field(Fields.TYPE_SETS, this.typeSets)
         .field(Fields.SORT, this.sort)
+        .fieldOmitDefaultValue(
+            IndexSortValidator.SOURCE_PATHS,
+            this.sort.map(Sort::indexSortSourcePaths).orElse(Map.of()))
         .field(IndexDefinition.Fields.DEFINITION_VERSION, this.definitionVersion)
         .field(
             IndexDefinition.Fields.DEFINITION_VERSION_CREATED_AT,
@@ -769,6 +823,80 @@ public final class SearchIndexDefinition implements IndexDefinition {
 
   public Optional<List<TypeSetDefinition>> getTypeSets() {
     return this.typeSets;
+  }
+
+  public enum StandaloneReplayRequirement {
+    NONE,
+    NUMERIC,
+    SOURCE_PATHS
+  }
+
+  /** Highest reader requirement for replay metadata, independent of the mapping version. */
+  public StandaloneReplayRequirement getStandaloneReplayRequirement() {
+    if (this.sort.filter(sort -> !sort.indexSortSourcePaths().isEmpty()).isPresent()
+        || !this.mappings.returnScopeSourcePaths().isEmpty()) {
+      return StandaloneReplayRequirement.SOURCE_PATHS;
+    }
+    if (!this.mappings.emptyNumericPaths().isEmpty()
+        || !this.mappings.multiColumnFacetPaths().isEmpty()
+        || !this.mappings.roundedDoublePaths().isEmpty()
+        || !this.mappings.exactDoubleFacetPaths().isEmpty()
+        || carriesFacetComparisonSyntax()) {
+      return StandaloneReplayRequirement.NUMERIC;
+    }
+    return StandaloneReplayRequirement.NONE;
+  }
+
+  /** Authoritative catalogs have no minimum reader version fence for these options. */
+  public void validateNativeReplayCompatibility() throws InvalidIndexDefinitionException {
+    switch (getStandaloneReplayRequirement()) {
+      case NONE -> {}
+      case NUMERIC ->
+          throw new InvalidIndexDefinitionException(
+              "Numeric replay options require a standalone catalog");
+      case SOURCE_PATHS ->
+          throw new InvalidIndexDefinitionException(
+              "indexSortSourcePaths and returnScopeSourcePaths require a standalone catalog");
+    }
+  }
+
+  /** Compare ordered keys and their writer columns. Mapping compatibility is checked separately. */
+  public boolean hasSameIndexSort(SearchIndexDefinition other) {
+    return this.sort.map(Sort::fields).equals(other.sort.map(Sort::fields))
+        && (this.sort.isEmpty() || indexSortColumns().equals(other.indexSortColumns()));
+  }
+
+  private Map<FieldPath, Optional<TypeField>> indexSortColumns() {
+    var capabilities = getIndexCapabilities(IndexFormatVersion.CURRENT);
+    return Maps.transformEntries(
+        getIndexSortFields(),
+        (path, field) -> IndexSortValidator.nativeSortColumn(path, field, capabilities));
+  }
+
+  /** Only the physical sort uses these selections. All declarations remain available to queries. */
+  public Map<FieldPath, FieldDefinition> getIndexSortFields() {
+    return this.indexSortFields.get();
+  }
+
+  private Map<FieldPath, FieldDefinition> resolveIndexSortFields() {
+    if (this.sort.isEmpty()) {
+      return Map.of();
+    }
+    var sort = this.sort.get();
+    try {
+      var selections = IndexSortValidator.resolveSources(sort, this.mappings);
+      var fields = ImmutableMap.<FieldPath, FieldDefinition>builder();
+      for (var key : sort.fields()) {
+        String name = key.field().toString();
+        var definition = selections.getOrDefault(name, this.staticFieldDefinitions.get(name));
+        if (definition != null) {
+          fields.put(key.field(), definition);
+        }
+      }
+      return fields.buildOrThrow();
+    } catch (BsonParseException invalid) {
+      throw new IllegalStateException("Invalid index sort sources", invalid);
+    }
   }
 
   public Optional<Sort> getSort() {
@@ -887,11 +1015,22 @@ public final class SearchIndexDefinition implements IndexDefinition {
     return this.hasTypeSetVectorFields.get();
   }
 
+  public boolean hasDynamicMappings() {
+    return this.hasDynamicMappings.get();
+  }
+
   public boolean requiresMappingObservations() {
     // Static fields already carry their exact declarations. Dynamic scopes and colliding embedded
     // roots need the per-document evidence that is lost when Lucene flattens their field names.
     return this.hasDynamicMappings.get()
         || this.embeddedScopes.size() > this.embeddedScopes.keySet().size();
+  }
+
+  static ImmutableListMultimap<String, EmbeddedScope> collectEmbeddedScopes(
+      DocumentFieldDefinition mapping) {
+    var scopes = ImmutableListMultimap.<String, EmbeddedScope>builder();
+    collectEmbeddedScopes(mapping, Optional.empty(), ImmutableList.of(), scopes);
+    return scopes.build();
   }
 
   private static void collectEmbeddedScopes(
@@ -978,7 +1117,11 @@ public final class SearchIndexDefinition implements IndexDefinition {
    */
   public void validateSortDefinition() throws InvalidIndexDefinitionException {
     try {
-      IndexSortValidator.validateSortFields(this.sort, this.staticFieldDefinitions);
+      if (this.sort.filter(s -> !s.indexSortSourcePaths().isEmpty()).isPresent()) {
+        IndexSortValidator.validateSort(this.sort, this.mappings);
+      } else {
+        IndexSortValidator.validateSortFields(this.sort, this.staticFieldDefinitions);
+      }
     } catch (BsonParseException e) {
       throw new InvalidIndexDefinitionException(e.getMessage());
     }
@@ -1150,7 +1293,8 @@ public final class SearchIndexDefinition implements IndexDefinition {
     otherBson.remove(IndexDefinition.Fields.DEFINITION_VERSION_CREATED_AT.getName());
     thisBson.remove(IndexDefinition.Fields.DEFINITION_VERSION_ID.getName());
     otherBson.remove(IndexDefinition.Fields.DEFINITION_VERSION_ID.getName());
-    return thisBson.equals(otherBson);
+    // BSON document equality ignores compound sort priority.
+    return hasSameIndexSort(other) && thisBson.equals(otherBson);
   }
 
   @Override

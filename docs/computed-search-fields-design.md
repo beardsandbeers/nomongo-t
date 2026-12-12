@@ -1,6 +1,6 @@
 # Query-scoped computed fields for MongoDB Search
 
-The [implementation repair plan](computed-search-fields-repair-plan.md) records the changes, affected callers, regression fixtures and measured limits.
+The [compatibility decisions](#numeric-lookup-and-ordering-decisions) govern numeric lookups, sorting and replay. The [repair outcomes](computed-search-fields-repair-plan.md#repair-outcomes) record the failures, regression checks and remaining compatibility limits.
 
 Declare virtual fields with `computedFields` inside `$search` or `$searchMeta`. Use the resulting name in the ordinary `path` or sort position. A declaration belongs to one query and its cursor. It requires no index rebuild or schema change when its operands already exist in the appropriate stored source.
 
@@ -126,6 +126,20 @@ With all three windows opening at 09:00 UTC on the same day, the expected result
 | Path lists and specialized consumers | Bind each member of a supported path list separately and preserve the operator’s existing combination and scoring rules. Keep wildcard expansion and named string multis on their existing typed paths, excluding leaves shadowed in that scope. Apply the same binding to score functions, facet/metric operands and embedded sort predicates that consume numeric/date fields. If a reader has no virtual implementation yet, fail planning when it would consume a virtual field. |
 
 Binding belongs to the request. The shared mapping and `FieldPath.equals` serve ingestion and ordinary queries too: the latter compares dotted strings, including paths built from distinct BSON segments. Keep exact source segments separately from the public Search name. Validate all declared dependencies, including forward references and stored-source coverage, once per pinned mapping. For types known from the expression, reject incompatible uses at bind time. When a stored input’s type is unknown, evaluate to a tagged BSON value: a numeric range accepts numeric results and a date range accepts dates. In a sort that can produce either, use one BSON comparator across leaves. An empty leaf or an all-null partition cannot determine the comparator for other partitions. [SearchFieldDefinitionResolver](../src/main/java/com/xgen/mongot/index/definition/SearchFieldDefinitionResolver.java) · [FieldPath](../src/main/java/com/xgen/mongot/util/FieldPath.java) · [BSON path identity](bson-path-alias-design.md)
+
+### Numeric lookup and ordering decisions
+
+These rules apply to indexed fields even when a query also declares computed fields. A computed expression reads its source BSON value, which can differ from the key stored in the index.
+
+| Decision | Reason and regression check |
+| --- | --- |
+| Compare an `int64` lookup operand exactly with the stored key. | An `int64` mapping accepting doubles stores a source `1.5` as `1`. Truncating the query operand too would create false matches. `equals: 1` matches, while `equals: 1.5` and `in: [1.5]` miss. The same membership must hold with range acceleration enabled. [Numeric lookup fixture](../clients/tests/search_numeric_membership.py) |
+| Keep first-scalar lookup for two spellings sharing one numeric representation. | The lookup column stores the first scalar in BSON order. Facets, metrics and sort selectors may see additional values. Dates use the first scalar by default and all dates with `NUMERIC_V2_SEMANTICS`. The two-spelling limitation is independent of ordinary array membership. [Standalone alias rules](standalone-mongot.md#bson-path-aliases) |
+| Use exact BSON order by default on new mixed `int64` and `double` paths. | The integer `9007199254740993` sorts after the double `9007199254740992.0` even if a secondary key favors the integer. Check both directions, cursor exhaustion, keyset pages and first/last winners with rows together and split across shards. [Comparison selection](../src/main/java/com/xgen/mongot/index/definition/SearchFieldDefinitionResolver.java) |
+| Give the mixed index writer a total order at flush and merge. | Use exact BSON numeric comparison for physical ranks. Keep the query's comparison policy and its null selector when collecting hits, paging and merging first/last winners. A physical sort descriptor alone cannot establish the order of historical segments. [Mixed writer regressions](../src/test/unit/java/com/xgen/mongot/index/lucene/query/sort/mixed/MqlMixedIndexSorterTest.java) |
+| Preserve `legacyDouble` and `legacyInt64` for older generations and explicit replays. | These are comparison and score-column policies. The default `number` storage representation is still `double`. Changing the shared policy can change scores and extrema and invalidate tokens. Both legacy policies can repeat or skip hits near 2^53. Migrating a static definition requires consistent `bson` settings on every affected spelling and a fresh traversal. [Limitation and migration](standalone-mongot.md#sorting-mixed-numbers-on-older-indexes) |
+
+**Reader and writer compatibility.** A generic mixed sort descriptor loses information about which values the writer selected and how it ordered them. Use the query comparator on those segments, including after reopen. Accept the extra collection work until the physical order can be verified. Test the order of stored IDs in each leaf separately from the query results. A compatible token resumes after its encoded key. If an earlier reader skipped hits before that key, recovering them requires starting at the first page. Reject a token whose numeric order is incompatible. [Sort construction](../src/main/java/com/xgen/mongot/index/lucene/query/sort/LuceneSortFactory.java)
 
 ## Execution
 

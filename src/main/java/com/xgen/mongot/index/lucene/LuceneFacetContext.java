@@ -12,6 +12,7 @@ import com.xgen.mongot.index.definition.FacetableStringFieldDefinition;
 import com.xgen.mongot.index.definition.FieldDefinition;
 import com.xgen.mongot.index.definition.FieldTypeDefinition;
 import com.xgen.mongot.index.definition.NumberFacetFieldDefinition;
+import com.xgen.mongot.index.definition.NumberFacetFieldDefinition.Comparison;
 import com.xgen.mongot.index.definition.NumberFieldDefinition;
 import com.xgen.mongot.index.definition.NumericFieldDefinition;
 import com.xgen.mongot.index.definition.NumericFieldOptions;
@@ -19,9 +20,9 @@ import com.xgen.mongot.index.definition.SearchFieldDefinitionResolver;
 import com.xgen.mongot.index.definition.SearchIndexCapabilities;
 import com.xgen.mongot.index.definition.StringFacetFieldDefinition;
 import com.xgen.mongot.index.lucene.field.FieldName;
-import com.xgen.mongot.index.lucene.util.LuceneDoubleConversionUtils;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.ReturnScope;
+import com.xgen.mongot.index.query.aggregation.BoundaryEncoder;
 import com.xgen.mongot.index.query.aggregation.NumericBucketOrdinals;
 import com.xgen.mongot.index.query.collectors.AggregationFacetDefinition;
 import com.xgen.mongot.index.query.collectors.FacetCollector;
@@ -31,6 +32,7 @@ import com.xgen.mongot.util.Check;
 import com.xgen.mongot.util.CheckedStream;
 import com.xgen.mongot.util.FieldPath;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Optional;
@@ -167,6 +169,18 @@ public class LuceneFacetContext {
       case FacetDefinition.NumericFacetDefinition numericFacetDefinition:
         NumericFieldDefinition numericTypeDef =
             getNumberFacetFieldDefinition(numericFacetDefinition, returnScope);
+        var numericPath = FieldPath.parse(numericFacetDefinition.path());
+        if (returnScope.isEmpty() && numericPath.isNested()) {
+          // The merged query definition can pair one spelling's number with another spelling's
+          // numberFacet. The writer selects the active column for each spelling separately.
+          var spellings =
+              rootNumericFacetTypes(
+                  this.fieldDefinitionResolver.getQueryFieldDefinitions(
+                      numericPath, Optional.empty()));
+          if (spellings.size() == 1) {
+            return spellings.iterator().next();
+          }
+        }
 
         if (numericTypeDef.options().representation()
             == NumericFieldOptions.Representation.DOUBLE) {
@@ -219,11 +233,11 @@ public class LuceneFacetContext {
   Optional<NumericBucketOrdinals> aggregationBoundaryOrdinals(
       FacetDefinition.BoundaryFacetDefinition<?> facet,
       Optional<FieldPath> scope,
-      FieldName.TypeField aggregationType) {
+      Optional<FieldName.TypeField> aggregationType) {
     try {
       var primary = getBoundaryFacetFieldType(facet, scope);
       var columns = boundaryBucketOrdinals(facet, scope, primary);
-      if (columns.isPresent() || primary == aggregationType) {
+      if (columns.isPresent() || aggregationType.filter(primary::equals).isPresent()) {
         return columns;
       }
       // A dual number mapping with different options writes both columns. The
@@ -247,8 +261,8 @@ public class LuceneFacetContext {
       throw new InvalidQueryException(
           "Cannot aggregate on field \""
               + facet.path()
-              + "\" because it uses a legacy stringFacet mapping. Search aggregation requires a"
-              + " token field.");
+              + "\" because aggregation does not support legacy stringFacet labels. A stringFacet"
+              + " mapping takes precedence over a token mapping on the same path.");
     }
     for (var child : facet.facets().values()) {
       validateAggregationGroup(child, scope);
@@ -261,17 +275,27 @@ public class LuceneFacetContext {
       FieldName.TypeField primary)
       throws InvalidQueryException {
     var path = FieldPath.parse(facet.path());
-    var types = boundaryFacetTypes(facet, path, root, primary);
+    var types = boundaryFacetTypes(facet.getType(), path, root, primary);
     boolean useAliasColumn =
         root.isEmpty()
             && path.isNested()
             && types.stream().anyMatch(type -> needsFacetAliasColumn(path, type));
-    if (!useAliasColumn && (types.size() < 2 || types.stream().allMatch(v2Types::contains))) {
+    boolean numeric = facet instanceof FacetDefinition.NumericFacetDefinition;
+    boolean exact = numeric && facetComparison(path, root, types) == Comparison.BSON;
+    boolean hasLegacy = types.stream().anyMatch(type -> !v2Types.contains(type));
+    if (numeric && root.isEmpty() && path.isNested()) {
+      // numericBucketOrdinals derives exactness from the search policy and would ignore an
+      // explicit facetComparison. A replay of a source that read several facet columns keeps
+      // the source's per-column edge arithmetic.
+      if (!useAliasColumn
+          && !exact
+          && types.size() == 1
+          && !this.fieldDefinitionResolver.hasMultiColumnFacetPath(path)) {
+        return Optional.empty();
+      }
+    } else if (!useAliasColumn && !(exact && hasLegacy) && (types.size() < 2 || !hasLegacy)) {
       return numericBucketOrdinals(facet, root, primary);
     }
-    boolean exact =
-        facet instanceof FacetDefinition.NumericFacetDefinition
-            && usesExactFacetBoundaries(path, root, types);
     var columns = new ArrayList<NumericBucketOrdinals.Column>();
     for (var type : types) {
       columns.add(boundaryColumn(facet, path, type, exact));
@@ -280,7 +304,7 @@ public class LuceneFacetContext {
   }
 
   private EnumSet<FieldName.TypeField> boundaryFacetTypes(
-      FacetDefinition.BoundaryFacetDefinition<?> facet,
+      FacetDefinition.Type facetType,
       FieldPath path,
       Optional<FieldPath> root,
       FieldName.TypeField primary) {
@@ -290,24 +314,118 @@ public class LuceneFacetContext {
     // Each spelling contributes using the same precedence as a single-spelling mapping.
     var types = EnumSet.noneOf(FieldName.TypeField.class);
     for (var field : this.fieldDefinitionResolver.getQueryFieldDefinitions(path, root)) {
-      if (facet instanceof FacetDefinition.DateFacetDefinition) {
+      if (facetType == FacetDefinition.Type.DATE) {
         if (field.dateFieldDefinition().isPresent()) {
           types.add(FieldName.TypeField.DATE_V2);
         } else if (field.dateFacetFieldDefinition().isPresent()) {
           types.add(FieldName.TypeField.DATE_FACET);
         }
       } else {
-        var modern = field.numberFieldDefinition();
-        var legacy = field.numberFacetFieldDefinition();
-        if (SearchFieldDefinitionResolver.usesLegacyNumberFacet(field)) {
-          types.add(numericFacetType(legacy.orElseThrow()));
-        } else {
-          modern.map(LuceneFacetContext::numericFacetType).ifPresent(types::add);
-        }
+        activeNumericFacetType(field).ifPresent(types::add);
       }
     }
 
     return types.isEmpty() ? EnumSet.of(primary) : types;
+  }
+
+  /** Whether a root dotted numeric facet reads several columns or one shared by spellings. */
+  boolean readsSeveralRootFacetColumns(FieldPath path) {
+    var types =
+        rootNumericFacetTypes(
+            this.fieldDefinitionResolver.getQueryFieldDefinitions(path, Optional.empty()));
+    return types.size() > 1 || types.stream().anyMatch(type -> needsFacetAliasColumn(path, type));
+  }
+
+  /**
+   * Whether a root dotted numeric facet reads one column with direct range arithmetic when the
+   * mapping does not list it in {@code multiColumnFacetPaths}.
+   */
+  boolean readsOneRootFacetColumnDirectly(FieldPath path) {
+    var root = Optional.<FieldPath>empty();
+    var types =
+        rootNumericFacetTypes(this.fieldDefinitionResolver.getQueryFieldDefinitions(path, root));
+    return types.size() == 1
+        && types.stream().noneMatch(type -> needsFacetAliasColumn(path, type))
+        && facetComparison(path, root, types) != Comparison.BSON;
+  }
+
+  private static boolean declaresFacetComparison(Collection<FieldDefinition> fields) {
+    return fields.stream()
+        .anyMatch(
+            field ->
+                field
+                    .numberFacetFieldDefinition()
+                    .flatMap(NumberFacetFieldDefinition::facetComparison)
+                    .isPresent());
+  }
+
+  private static EnumSet<FieldName.TypeField> rootNumericFacetTypes(
+      Collection<FieldDefinition> fields) {
+    var types = EnumSet.noneOf(FieldName.TypeField.class);
+    for (var field : fields) {
+      activeNumericFacetType(field).ifPresent(types::add);
+    }
+    return types;
+  }
+
+  private static Optional<FieldName.TypeField> activeNumericFacetType(FieldDefinition field) {
+    return SearchFieldDefinitionResolver.usesLegacyNumberFacet(field)
+        ? field.numberFacetFieldDefinition().map(LuceneFacetContext::numericFacetType)
+        : field.numberFieldDefinition().map(LuceneFacetContext::numericFacetType);
+  }
+
+  /** Resolves the validation obligations of a root facet from its eligible BSON spellings. */
+  static Comparison rootFacetComparison(
+      Collection<FieldDefinition> fields,
+      boolean hasSearchComparison,
+      boolean frozenRounded,
+      boolean frozenDoubleOnly) {
+    var types = EnumSet.noneOf(FieldName.TypeField.class);
+    var searchRepresentations = EnumSet.noneOf(NumericFieldOptions.Representation.class);
+    @Var boolean roundsModern = frozenRounded;
+    for (var field : fields) {
+      var explicit =
+          field.numberFacetFieldDefinition().flatMap(NumberFacetFieldDefinition::facetComparison);
+      if (explicit.isPresent()) {
+        return explicit.get();
+      }
+      activeNumericFacetType(field).ifPresent(types::add);
+      field
+          .numberFieldDefinition()
+          .ifPresent(n -> searchRepresentations.add(n.options().representation()));
+      roundsModern |=
+          SearchFieldDefinitionResolver.contributesRoundedModernDoubleFacet(
+              field, Optional.empty());
+    }
+    if (frozenRounded) {
+      types.add(FieldName.TypeField.NUMBER_DOUBLE_V2);
+    }
+    return inferComparison(
+        types,
+        searchRepresentations.size() > 1,
+        hasSearchComparison,
+        roundsModern,
+        frozenDoubleOnly);
+  }
+
+  boolean roundsDoubleFacetOperands(
+      FieldPath path, Optional<FieldPath> scope, FieldName.TypeField type) {
+    return switch (type) {
+      case NUMBER_DOUBLE_V2 ->
+          this.fieldDefinitionResolver.roundsModernDoubleFacetOperands(path, scope);
+      case NUMBER_DOUBLE_FACET ->
+          getFacetField(
+                  path,
+                  scope,
+                  field ->
+                      SearchFieldDefinitionResolver.usesLegacyNumberFacet(field)
+                          ? field
+                              .numberFacetFieldDefinition()
+                              .filter(legacy -> legacy.options().indexesIntegersAsDoubles())
+                          : Optional.empty())
+              .isPresent();
+      default -> false;
+    };
   }
 
   private static FieldName.TypeField numericFacetType(NumericFieldDefinition field) {
@@ -364,6 +482,7 @@ public class LuceneFacetContext {
     if (exact) {
       return NumericBucketOrdinals.Column.exactNumeric(name, type, numeric.boundaries());
     }
+    boolean roundIntegerOperands = roundsDoubleFacetOperands(path, Optional.empty(), type);
     for (var value : numeric.boundaries()) {
       if (representation == NumericFieldOptions.Representation.INT64
           && value.isDouble()
@@ -371,16 +490,21 @@ public class LuceneFacetContext {
         // These trailing edges are beyond every int64 value, including Long.MAX_VALUE.
         break;
       }
-      edges.add(getNumericRangeValue(value, representation, type));
+      edges.add(getNumericRangeValue(value, type, roundIntegerOperands));
     }
     var encoded = edges.build();
+    validateEncodedOrder(encoded, type);
+    return new NumericBucketOrdinals.Column(name, encoded);
+  }
+
+  private static void validateEncodedOrder(ImmutableLongArray encoded, FieldName.TypeField type)
+      throws InvalidQueryException {
     for (int i = 1; i < encoded.length(); i++) {
       if (encoded.get(i - 1) > encoded.get(i)) {
         throw new InvalidQueryException(
             "Facet boundaries are out of order for the " + type + " representation");
       }
     }
-    return new NumericBucketOrdinals.Column(name, encoded);
   }
 
   private void validateFacetAliasColumn(FieldPath path) throws InvalidQueryException {
@@ -392,20 +516,53 @@ public class LuceneFacetContext {
     }
   }
 
-  private boolean usesExactFacetBoundaries(
+  private Comparison facetComparison(
       FieldPath path, Optional<FieldPath> root, EnumSet<FieldName.TypeField> types) {
-    if (types.stream().map(LuceneFacetContext::numericRepresentation).distinct().count() > 1) {
-      return true;
+    boolean hasSearchComparison =
+        this.fieldDefinitionResolver.usesExactNumericBoundaries(path, root);
+    boolean frozenRounded = this.fieldDefinitionResolver.hasFrozenRoundedDoublePath(path, root);
+    boolean frozenDoubleOnly =
+        this.fieldDefinitionResolver.hasFrozenExactDoubleFacetPath(path, root);
+    if (root.isEmpty() && path.isNested()) {
+      var fields = this.fieldDefinitionResolver.getQueryFieldDefinitions(path, root);
+      // An explicit facetComparison applies even when every active column is modern.
+      if (types.stream().anyMatch(type -> !v2Types.contains(type))
+          || declaresFacetComparison(fields)) {
+        return rootFacetComparison(fields, hasSearchComparison, frozenRounded, frozenDoubleOnly);
+      }
     }
-    if (types.stream().noneMatch(v2Types::contains)) {
-      return false;
+    var validationTypes = EnumSet.copyOf(types);
+    if (frozenRounded) {
+      validationTypes.add(FieldName.TypeField.NUMBER_DOUBLE_V2);
     }
-    // A legacy facet can shadow one of two V2 search representations. Only the columns
-    // selected for faceting count here. A replay with a single V2 representation can
-    // still carry the comparison policy of its original mixed mapping.
-    return (types.stream().allMatch(v2Types::contains)
-            || !this.fieldDefinitionResolver.hasBothNumericRepresentations(path, root))
-        && this.fieldDefinitionResolver.usesExactNumericBoundaries(path, root);
+    return inferComparison(
+        validationTypes,
+        this.fieldDefinitionResolver.hasBothNumericRepresentations(path, root),
+        hasSearchComparison,
+        this.fieldDefinitionResolver.roundsModernDoubleFacetOperands(path, root),
+        frozenDoubleOnly);
+  }
+
+  private static Comparison inferComparison(
+      EnumSet<FieldName.TypeField> types,
+      boolean mixedSearch,
+      boolean hasSearchComparison,
+      boolean roundsModern,
+      boolean frozenDoubleOnly) {
+    // A shadowed search column does not participate in a facet. An exported V2-only path
+    // can still carry the explicit comparison rule of a formerly mixed source.
+    if (types.stream().map(LuceneFacetContext::numericRepresentation).distinct().count() > 1
+        || (types.stream().anyMatch(v2Types::contains)
+            && (types.stream().allMatch(v2Types::contains) || !mixedSearch)
+            && hasSearchComparison)) {
+      return Comparison.BSON;
+    }
+    if (types.contains(FieldName.TypeField.NUMBER_DOUBLE_V2) || frozenDoubleOnly) {
+      return roundsModern
+          ? Comparison.MAPPED_WITH_DOUBLE_ROUNDING
+          : Comparison.MAPPED_WITH_DOUBLE_CEILING;
+    }
+    return Comparison.MAPPED;
   }
 
   static LongRange[] ordinalRanges(FacetDefinition.BoundaryFacetDefinition<?> facet) {
@@ -423,71 +580,41 @@ public class LuceneFacetContext {
     List<? extends BsonValue> boundaries = boundaryFacetDefinition.boundaries();
     FieldName.TypeField typeField = getBoundaryFacetFieldType(boundaryFacetDefinition, returnScope);
     checkState(boundaries.size() > 1, "facet boundaries must have at least 2 boundaries.");
+    boolean roundIntegerOperands =
+        roundsDoubleFacetOperands(
+            FieldPath.parse(boundaryFacetDefinition.path()), returnScope, typeField);
     LongRange[] result = new LongRange[boundaries.size() - 1];
     for (int i = 1; i < boundaries.size(); i++) {
       result[i - 1] =
           new LongRange(
               boundaries.get(i - 1).toString(),
-              getRangeValue(boundaries.get(i - 1), boundaryFacetDefinition, typeField, returnScope),
+              getRangeValue(boundaries.get(i - 1), typeField, roundIntegerOperands),
               true,
-              getRangeValue(boundaries.get(i), boundaryFacetDefinition, typeField, returnScope),
-              isOverflowingDouble(boundaries.get(i), boundaryFacetDefinition, returnScope));
+              getRangeValue(boundaries.get(i), typeField, roundIntegerOperands),
+              isOverflowingDouble(boundaries.get(i), typeField));
     }
 
     return result;
   }
 
   private long getRangeValue(
-      BsonValue value,
-      FacetDefinition facetDefinition,
-      FieldName.TypeField typeField,
-      Optional<FieldPath> returnScope)
-      throws InvalidQueryException {
+      BsonValue value, FieldName.TypeField type, boolean roundIntegerOperands) {
     return switch (value.getBsonType()) {
       case DATE_TIME -> value.asDateTime().getValue();
       case INT32, INT64, DOUBLE ->
-          getNumericRangeValue(
-              value.asNumber(),
-              getNumberFacetFieldDefinition(
-                      (FacetDefinition.NumericFacetDefinition) facetDefinition, returnScope)
-                  .options()
-                  .representation(),
-              typeField);
+          getNumericRangeValue(value.asNumber(), type, roundIntegerOperands);
       default -> {
-        logger.error("Unexpected facet type for range value: {}", facetDefinition.getType());
-        yield Check.unreachable("Unexpected facet type for range value");
+        logger.error("Unexpected range boundary type: {}", value.getBsonType());
+        yield Check.unreachable("Unexpected range boundary type");
       }
     };
   }
 
-  /** Returns the numeric range value based on representation */
   private long getNumericRangeValue(
-      BsonNumber number,
-      NumericFieldOptions.Representation representation,
-      FieldName.TypeField typeField) {
-    return switch (representation) {
-      case DOUBLE -> getDoubleNumericRangeValue(number, typeField);
+      BsonNumber number, FieldName.TypeField type, boolean roundIntegerOperands) {
+    return switch (numericRepresentation(type)) {
+      case DOUBLE -> BoundaryEncoder.encodeDoubleBoundary(number, type, roundIntegerOperands);
       case INT64 -> getInt64NumericRangeValue(number);
-    };
-  }
-
-  /** Returns numeric range value for a given number depending on the typeField */
-  private long getDoubleNumericRangeValue(BsonNumber number, FieldName.TypeField typeField) {
-    return switch (number.getBsonType()) {
-      case INT32, INT64 ->
-          v2Types.contains(typeField)
-              ? LuceneDoubleConversionUtils.toMqlSortableLong(
-                  LuceneDoubleConversionUtils.ceilingDouble(number.longValue()))
-              : LuceneDoubleConversionUtils.toLong(
-                  LuceneDoubleConversionUtils.ceilingDouble(number.longValue()));
-      case DOUBLE ->
-          v2Types.contains(typeField)
-              ? LuceneDoubleConversionUtils.toMqlSortableLong(number.asDouble().getValue())
-              : LuceneDoubleConversionUtils.toLong(number.asDouble().getValue());
-      default -> {
-        logger.error("Unexpected BsonType for double numeric range: {}", number.getBsonType());
-        yield Check.unreachable("Unexpected BsonType for double numeric range");
-      }
     };
   }
 
@@ -506,18 +633,9 @@ public class LuceneFacetContext {
     };
   }
 
-  private boolean isOverflowingDouble(
-      BsonValue value,
-      FacetDefinition.BoundaryFacetDefinition<? extends BsonValue> facetDefinition,
-      Optional<FieldPath> returnScope)
-      throws InvalidQueryException {
-    return facetDefinition.getType() == FacetDefinition.Type.NUMBER
-        && getNumberFacetFieldDefinition(
-                    (FacetDefinition.NumericFacetDefinition) facetDefinition, returnScope)
-                .options()
-                .representation()
-            == NumericFieldOptions.Representation.INT64
-        && value.isDouble()
+  private boolean isOverflowingDouble(BsonValue value, FieldName.TypeField type) {
+    return value.isDouble()
+        && numericRepresentation(type) == NumericFieldOptions.Representation.INT64
         && value.asDouble().getValue() >= 0x1.0p63;
   }
 
@@ -572,11 +690,12 @@ public class LuceneFacetContext {
     var path = FieldPath.parse(facetDefinition.path());
     var types =
         boundaryFacetTypes(
-            facetDefinition,
+            facetDefinition.getType(),
             path,
             returnScope,
             getBoundaryFacetFieldType(facetDefinition, returnScope));
-    boolean exact = usesExactFacetBoundaries(path, returnScope, types);
+    var comparison = facetComparison(path, returnScope, types);
+    boolean exact = comparison == Comparison.BSON;
     var error = facetDefinition.boundaryOrderError(exact);
     if (error.isPresent()) {
       throw new InvalidQueryException(error.get());
@@ -586,17 +705,51 @@ public class LuceneFacetContext {
       return;
     }
     for (var type : types) {
-      var representation = numericRepresentation(type);
-      if (facetDefinition.boundaries().stream()
-              .map(value -> getNumericRangeValue(value, representation, type))
-              .distinct()
-              .count()
-          < facetDefinition.boundaries().size()) {
-        throw new InvalidQueryException(
-            "Cannot use multiple consecutive boundaries that resolve to the same number.  This can "
-                + "happen when resolving very large or very small numbers, depending on the chosen "
-                + "representation for the field.");
-      }
+      validateDistinctBoundaries(
+          facetDefinition, type, roundsDoubleFacetOperands(path, returnScope, type));
+    }
+    // A comparison rule can require the other double rule than the active modern column uses.
+    boolean modernDouble = types.contains(FieldName.TypeField.NUMBER_DOUBLE_V2);
+    boolean modernRounds =
+        modernDouble
+            && roundsDoubleFacetOperands(path, returnScope, FieldName.TypeField.NUMBER_DOUBLE_V2);
+    if (comparison == Comparison.MAPPED_WITH_DOUBLE_ROUNDING && !modernRounds) {
+      validateFrozenDoubleBoundaries(facetDefinition, true);
+    }
+    if ((comparison == Comparison.MAPPED_WITH_DOUBLE_CEILING && (!modernDouble || modernRounds))
+        || this.fieldDefinitionResolver.hasFrozenExactDoubleFacetPath(path, returnScope)) {
+      validateFrozenDoubleBoundaries(facetDefinition, false);
+    }
+  }
+
+  private void validateFrozenDoubleBoundaries(
+      FacetDefinition.NumericFacetDefinition facetDefinition, boolean round)
+      throws InvalidQueryException {
+    // Validate the source column's ordering as well as collisions. A modern column's NaN
+    // sorts before finite values even when the remaining legacy column sorts it last.
+    var type = FieldName.TypeField.NUMBER_DOUBLE_V2;
+    validateDistinctBoundaries(facetDefinition, type, round);
+    var edges = ImmutableLongArray.builder();
+    facetDefinition
+        .boundaries()
+        .forEach(value -> edges.add(getNumericRangeValue(value, type, round)));
+    validateEncodedOrder(edges.build(), type);
+  }
+
+  private void validateDistinctBoundaries(
+      FacetDefinition.NumericFacetDefinition facetDefinition,
+      FieldName.TypeField type,
+      boolean roundIntegerOperands)
+      throws InvalidQueryException {
+    if (facetDefinition.boundaries().stream()
+            .map(value -> getNumericRangeValue(value, type, roundIntegerOperands))
+            .distinct()
+            .count()
+        < facetDefinition.boundaries().size()) {
+      throw new InvalidQueryException(
+          "Cannot use multiple consecutive boundaries that resolve to the same number.  This can "
+              + "happen when resolving very large or very small numbers, depending on the chosen "
+              + "representation for the field.");
     }
   }
 

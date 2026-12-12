@@ -16,6 +16,10 @@ async function fixture(t, acknowledged = false) {
   const seen = [];
   const server = new grpc.Server();
   server.addService(api.CatalogService.service, {
+    getIndexMappings(call, callback) {
+      seen.push(call.request);
+      callback(null, { definitionJson: '{}' });
+    },
     listIndexes(call, callback) {
       seen.push({ request: call.request, contract: call.metadata.get(contractKey) });
       if (acknowledged) {
@@ -35,6 +39,18 @@ async function fixture(t, acknowledged = false) {
   t.after(() => client.close());
   return { client, seen };
 }
+
+test('getIndexMappings checks the requested format even if the caller reuses the request', async t => {
+  const { client, seen } = await fixture(t);
+  const request = { indexId: 'ix', returnDefinitionBson: true };
+
+  const raw = client.getIndexMappings(request);
+  request.returnDefinitionBson = false;
+
+  await assert.rejects(raw, /does not support raw BSON/);
+  assert.equal((await client.getIndexMappings(request)).definitionJson, '{}');
+  assert.deepEqual(seen.map(call => call.returnDefinitionBson), [true, false]);
+});
 
 for (const [name, request] of [
   ['omitted', {}],

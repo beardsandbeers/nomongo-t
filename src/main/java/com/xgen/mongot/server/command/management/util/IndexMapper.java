@@ -212,20 +212,21 @@ public class IndexMapper {
   /** Two indexes definitions are equivalent if all properties except ID are equal. */
   public static boolean areEquivalent(IndexDefinition idx1, IndexDefinition idx2) {
     if (idx1.getType() == Type.SEARCH && idx2.getType() == Type.SEARCH) {
-      return Stream.<Function<SearchIndexDefinition, Object>>of(
-              SearchIndexDefinition::getAnalyzerName,
-              SearchIndexDefinition::getAnalyzers,
-              SearchIndexDefinition::getMappings,
-              SearchIndexDefinition::getSearchAnalyzerName,
-              SearchIndexDefinition::getStoredSource,
-              SearchIndexDefinition::getTypeSets,
-              SearchIndexDefinition::getSynonyms,
-              SearchIndexDefinition::getNumPartitions)
-          .allMatch(
-              getter ->
-                  getter
-                      .apply(idx1.asSearchDefinition())
-                      .equals(getter.apply(idx2.asSearchDefinition())));
+      return idx1.asSearchDefinition().hasSameIndexSort(idx2.asSearchDefinition())
+          && Stream.<Function<SearchIndexDefinition, Object>>of(
+                  SearchIndexDefinition::getAnalyzerName,
+                  SearchIndexDefinition::getAnalyzers,
+                  SearchIndexDefinition::getMappings,
+                  SearchIndexDefinition::getSearchAnalyzerName,
+                  SearchIndexDefinition::getStoredSource,
+                  SearchIndexDefinition::getTypeSets,
+                  SearchIndexDefinition::getSynonyms,
+                  SearchIndexDefinition::getNumPartitions)
+              .allMatch(
+                  getter ->
+                      getter
+                          .apply(idx1.asSearchDefinition())
+                          .equals(getter.apply(idx2.asSearchDefinition())));
     } else if (idx1.getType() == Type.VECTOR_SEARCH && idx2.getType() == Type.VECTOR_SEARCH) {
       return Stream.<Function<VectorIndexDefinition, Object>>of(
               VectorIndexDefinition::getFields,

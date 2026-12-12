@@ -352,6 +352,13 @@ class ConfigManagerChangePlanner {
       reasons.add(IndexChangeReason.SEARCH_ANALYZER.getDescription());
     }
 
+    if (!existing.hasSameIndexSort(desired)) {
+      reasons.add(IndexChangeReason.SORT.getDescription());
+    }
+    if (!existing.getTypeSetsMap().equals(desired.getTypeSetsMap())) {
+      reasons.add(IndexChangeReason.TYPE_SETS.getDescription());
+    }
+
     if (!existing.getMappings().equals(desired.getMappings())) {
       reasons.add(IndexChangeReason.MAPPINGS.getDescription());
     }

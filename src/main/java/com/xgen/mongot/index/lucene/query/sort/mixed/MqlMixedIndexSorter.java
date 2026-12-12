@@ -1,208 +1,280 @@
 package com.xgen.mongot.index.lucene.query.sort.mixed;
 
 import com.google.errorprone.annotations.Var;
-import com.xgen.mongot.index.query.sort.NullEmptySortPosition;
-import com.xgen.mongot.index.query.sort.SortSelector;
 import com.xgen.mongot.index.query.sort.UserFieldSortOptions;
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Comparator;
 import java.util.List;
+import java.util.PrimitiveIterator;
+import java.util.stream.IntStream;
 import org.apache.lucene.index.IndexSorter;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.search.DocIdSetIterator;
+import org.apache.lucene.util.IntroSorter;
 import org.apache.lucene.util.PriorityQueue;
 import org.apache.lucene.util.packed.PackedInts;
 import org.apache.lucene.util.packed.PackedLongValues;
 import org.bson.BsonValue;
 
 /**
- * {@link IndexSorter} for multi-type fields. Both code paths delegate to {@link
- * MixedLeafFieldComparator} via {@link #createSortedLeaves}:
- *
- * <ul>
- *   <li>{@link #getDocComparator} — called during segment flush. Iterates each leaf via {@link
- *       MixedLeafFieldComparator#nextDoc()} to materialize a per-doc {@code BsonValue[]}. Leaves
- *       are processed in reverse bracket order so the most competitive type overwrites last.
- *   <li>{@link #getComparableProviders} — called during segment merge. Uses lazy per-doc reading
- *       via {@link MixedLeafFieldComparator#hasValue}/{@link
- *       MixedLeafFieldComparator#getCurrentValue()} and K-way merge with a {@link PriorityQueue}.
- * </ul>
+ * Index sorting needs a transitive ordering, including when a long is adjacent to a double above
+ * 2^53. The query comparator independently chooses its generation's numeric comparison policy.
  */
 class MqlMixedIndexSorter implements IndexSorter {
-
   private final MqlMixedSort parent;
-  private final UserFieldSortOptions userOpts;
-  private final NullEmptySortPosition nullPos;
-  private final BsonValue missingValue;
-  private final boolean reverse;
-  private final SortSelector selector;
+  private final UserFieldSortOptions options;
+  private final int direction;
 
-  MqlMixedIndexSorter(MqlMixedSort parent, UserFieldSortOptions userOpts) {
+  MqlMixedIndexSorter(MqlMixedSort parent, UserFieldSortOptions options) {
     this.parent = parent;
-    this.userOpts = userOpts;
-    this.nullPos = userOpts.nullEmptySortPosition();
-    this.missingValue = this.nullPos.getNullMissingSortValue();
-    this.reverse = parent.getReverse();
-    this.selector = userOpts.selector();
+    this.options = options;
+    this.direction = parent.getReverse() ? -1 : 1;
   }
 
-  /**
-   * Materializes per-doc values from a segment by iterating each type column via {@link
-   * MixedLeafFieldComparator#nextDoc()}, which works for both buffered (flush-time) and committed
-   * readers. Leaves from {@link #createSortedLeaves} are iterated in reverse so that the most
-   * competitive bracket overwrites last (MIN → lowest bracket last; MAX → highest bracket last).
-   */
   @Override
   public DocComparator getDocComparator(LeafReader reader, int maxDoc) throws IOException {
-    BsonValue[] values = new BsonValue[maxDoc];
-    Arrays.fill(values, this.missingValue);
-
-    MixedLeafFieldComparator[] leaves = createSortedLeaves(reader);
-    for (int i = leaves.length - 1; i >= 0; i--) {
-      MixedLeafFieldComparator leaf = leaves[i];
-      for (int doc = leaf.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = leaf.nextDoc()) {
-        values[doc] = leaf.getCurrentValue();
-      }
-    }
-
-    return (docID1, docID2) -> {
-      int cmp = SortUtil.mqlMixedCompare(values[docID1], values[docID2], this.nullPos);
-      return this.reverse ? -cmp : cmp;
-    };
+    return new LeafKeys(reader, maxDoc);
   }
 
   /**
-   * Cursor over a single segment's documents in docID order. Wraps sorted leaf comparators and
-   * exposes a single {@link #currentValue} per document, resolved by bracket priority (first leaf
-   * with a value wins).
+   * Flush-time buffered columns only support nextDoc. Store a column ID and a local key per doc. In
+   * particular, storing the ordinal keeps memory independent of token lengths. Column zero
+   * represents missing and only participates in comparisons after selection.
    */
-  private static class SegmentCursor {
-    final int segmentIndex;
-    private final MixedLeafFieldComparator[] leaves;
-    private final BsonValue missingValue;
-    private final int maxDoc;
-    int currentDoc;
-    BsonValue currentValue;
+  private final class LeafKeys implements DocComparator {
+    private final MixedLeafFieldComparator[] columns;
+    private final byte[] selected;
+    private final long[] keys;
 
-    SegmentCursor(
-        int segmentIndex, MixedLeafFieldComparator[] leaves, int maxDoc, BsonValue missingValue)
-        throws IOException {
-      this.segmentIndex = segmentIndex;
-      this.leaves = leaves;
-      this.missingValue = missingValue;
-      this.maxDoc = maxDoc;
-      this.currentDoc = 0;
-      this.currentValue = readValue(0);
-    }
+    LeafKeys(LeafReader reader, int maxDoc) throws IOException {
+      var factories = MqlMixedIndexSorter.this.parent.createMixedFieldComparators();
+      var options = MqlMixedIndexSorter.this.options;
+      var comparator = CompositeComparator.create(factories, options, 1, true);
+      this.columns = new MixedLeafFieldComparator[factories.length + 1];
+      this.columns[0] = new MixedEmptyLeafComparator(options.nullEmptySortPosition());
+      this.selected = new byte[maxDoc];
+      this.keys = new long[maxDoc];
 
-    boolean advance() throws IOException {
-      if (++this.currentDoc >= this.maxDoc) {
-        return false;
-      }
-      this.currentValue = readValue(this.currentDoc);
-      return true;
-    }
-
-    private BsonValue readValue(int doc) throws IOException {
-      for (MixedLeafFieldComparator leaf : this.leaves) {
-        if (leaf.hasValue(doc)) {
-          return leaf.getCurrentValue();
+      for (int i = 0; i < factories.length; ++i) {
+        var factory = factories[i];
+        int priority =
+            SortUtil.getBracketPriority(factory.getBsonType(), options.nullEmptySortPosition());
+        var leaf = factory.getLeaf(comparator, reader.getContext(), priority);
+        if (leaf.isEmpty()) {
+          continue;
+        }
+        byte column = (byte) (i + 1);
+        var iterator = leaf.get();
+        this.columns[column] = iterator;
+        for (int doc = iterator.nextDoc();
+            doc != DocIdSetIterator.NO_MORE_DOCS;
+            doc = iterator.nextDoc()) {
+          long candidate = iterator.indexKey();
+          if (this.selected[doc] == 0
+              || comparator.selectMultiplier
+                      * compare(column, candidate, this.selected[doc], this.keys[doc])
+                  < 0) {
+            this.selected[doc] = column;
+            this.keys[doc] = candidate;
+          }
         }
       }
-      return this.missingValue;
+    }
+
+    private int compare(byte a, long left, byte b, long right) {
+      if (a == b) {
+        return Long.compare(left, right);
+      }
+      var first = this.columns[a];
+      var second = this.columns[b];
+      if (first instanceof MixedNumericLeafComparator x
+          && second instanceof MixedNumericLeafComparator y) {
+        return SortUtil.compareWithinBracketUnsafe(x.decodeKey(left), y.decodeKey(right), true);
+      }
+      // The remaining columns have distinct brackets except for explicit null and missing.
+      return Integer.compare(first.getBracketPriority(), second.getBracketPriority());
+    }
+
+    @Override
+    public int compare(int a, int b) {
+      return MqlMixedIndexSorter.this.direction
+          * compare(this.selected[a], this.keys[a], this.selected[b], this.keys[b]);
+    }
+
+    BsonValue value(int doc) throws IOException {
+      return this.columns[this.selected[doc]].decodeKey(this.keys[doc]);
     }
   }
 
   /**
-   * Creates leaf comparators for a segment, sorted by bracket priority so the first matching leaf
-   * yields the most competitive value (MIN → ascending brackets first; MAX → descending brackets
-   * first). Reuses the bracket-ordering logic from {@link CompositeComparator#create}.
-   */
-  private MixedLeafFieldComparator[] createSortedLeaves(LeafReader reader) throws IOException {
-    MixedFieldComparator[] comparators = this.parent.createMixedFieldComparators();
-
-    int selectMultiplier = this.selector == SortSelector.MIN ? 1 : -1;
-    Arrays.sort(
-        comparators,
-        Comparator.comparingInt(
-            c -> selectMultiplier * SortUtil.getBracketPriority(c.getBsonType(), this.nullPos)));
-
-    CompositeComparator composite = CompositeComparator.create(comparators, this.userOpts, 1);
-
-    List<MixedLeafFieldComparator> leaves = new ArrayList<>(comparators.length);
-    for (MixedFieldComparator c : comparators) {
-      c.getLeaf(
-              composite,
-              reader.getContext(),
-              SortUtil.getBracketPriority(c.getBsonType(), this.nullPos))
-          .ifPresent(leaves::add);
-    }
-    return leaves.toArray(MixedLeafFieldComparator[]::new);
-  }
-
-  /**
-   * Builds per-segment rank arrays via K-way merge over already-sorted segments. Each segment's
-   * documents are in sort order by docID, so iterating docIDs 0..maxDoc-1 yields values in sort
-   * order. A {@link PriorityQueue} of size K merges these K sorted streams in O(N log K) time. Uses
-   * {@link PriorityQueue#updateTop()} (one sift-down per doc) instead of poll+add. Ranks use {@link
-   * PackedLongValues} for memory efficiency.
+   * Lucene reverses each field when merging, so supply natural ranks even for descending sorts.
+   * Equal values must share a rank across all segments for later sort keys to break ties.
    */
   @Override
   public ComparableProvider[] getComparableProviders(List<? extends LeafReader> readers)
       throws IOException {
-    PackedLongValues.Builder[] builders = new PackedLongValues.Builder[readers.size()];
-    for (int i = 0; i < readers.size(); i++) {
-      // MONOTONIC encoding exploits the fact that ranks are assigned in non-decreasing order
-      // within each segment, so deltas between consecutive values are small and compress well.
-      // FAST mode trades slightly more memory for faster random access during the merge.
-      builders[i] = PackedLongValues.monotonicBuilder(PackedInts.FAST);
-    }
-
-    PriorityQueue<SegmentCursor> pq =
+    PriorityQueue<SegmentCursor> queue =
         new PriorityQueue<>(Math.max(1, readers.size())) {
           @Override
           protected boolean lessThan(SegmentCursor a, SegmentCursor b) {
-            int cmp =
-                SortUtil.mqlMixedCompare(
-                    a.currentValue, b.currentValue, MqlMixedIndexSorter.this.nullPos);
-            return MqlMixedIndexSorter.this.reverse ? cmp > 0 : cmp < 0;
+            return compare(a.value, b.value) < 0;
           }
         };
-
+    long total = readers.stream().mapToLong(LeafReader::maxDoc).sum();
+    int bits = PackedInts.bitsRequired(total);
+    var providers = new ComparableProvider[readers.size()];
+    var orderedRanks = new PackedLongValues.Builder[readers.size()];
     for (int i = 0; i < readers.size(); i++) {
-      LeafReader reader = readers.get(i);
-      if (reader.maxDoc() > 0) {
-        pq.add(
-            new SegmentCursor(i, createSortedLeaves(reader), reader.maxDoc(), this.missingValue));
-      }
-    }
-
-    @Var long currentRank = 0;
-    while (pq.size() > 0) {
-      SegmentCursor cursor = pq.top();
-      builders[cursor.segmentIndex].add(currentRank++);
-      if (cursor.advance()) {
-        pq.updateTop();
+      var reader = readers.get(i);
+      int count = reader.maxDoc();
+      if (count == 0) {
+        providers[i] = doc -> 0;
+      } else if (isSorted(reader)) {
+        var ranks = PackedLongValues.monotonicBuilder(PackedInts.FAST);
+        orderedRanks[i] = ranks;
+        queue.add(
+            new SegmentCursor(
+                sequentialKeys(reader),
+                IntStream.range(0, count).iterator(),
+                (doc, rank) -> ranks.add(rank)));
       } else {
-        pq.pop();
+        var leaf = new LeafKeys(reader, count);
+        var ranks = PackedInts.getMutable(count, bits, PackedInts.FAST);
+        providers[i] = ranks::get;
+        queue.add(new SegmentCursor(leaf::value, sortedDocs(leaf, count), ranks::set));
       }
     }
 
-    ComparableProvider[] providers = new ComparableProvider[readers.size()];
-    for (int i = 0; i < readers.size(); i++) {
-      PackedLongValues segRanks = builders[i].build();
-      providers[i] = docID -> segRanks.get(docID);
+    @Var long rank = this.direction < 0 ? total : 0;
+    @Var BsonValue previous = null;
+    while (queue.size() > 0) {
+      var cursor = queue.top();
+      if (previous != null && compare(previous, cursor.value) != 0) {
+        rank += this.direction;
+      }
+      previous = cursor.value;
+      cursor.ranks.set(cursor.docId, rank);
+      if (cursor.advance()) {
+        queue.updateTop();
+      } else {
+        queue.pop();
+      }
+    }
+    for (int i = 0; i < orderedRanks.length; ++i) {
+      if (orderedRanks[i] != null) {
+        providers[i] = orderedRanks[i].build()::get;
+      }
     }
     return providers;
   }
 
+  private int compare(BsonValue a, BsonValue b) {
+    return this.direction
+        * SortUtil.mqlMixedCompare(a, b, this.options.nullEmptySortPosition(), true);
+  }
+
+  @FunctionalInterface
+  private interface KeyReader {
+    BsonValue value(int doc) throws IOException;
+  }
+
+  @FunctionalInterface
+  private interface RankWriter {
+    void set(int doc, long rank);
+  }
+
+  private KeyReader sequentialKeys(LeafReader reader) throws IOException {
+    var comparator =
+        CompositeComparator.create(
+            this.parent.createMixedFieldComparators(), this.options, 1, true);
+    var leaf = comparator.getLeafComparator(reader.getContext());
+    // MultiSorter projects each child docID to its enclosing parent. Repeat the parent key
+    // here so missing child values do not force an otherwise ordered leaf to materialize.
+    String parent = reader.getFieldInfos().getParentField();
+    if (reader.getMetaData().hasBlocks() && parent != null) {
+      var parents = reader.getNumericDocValues(parent);
+      return doc -> {
+        if (parents.docID() < doc) {
+          leaf.copy(0, parents.advance(doc));
+        }
+        return comparator.value(0);
+      };
+    }
+    return doc -> {
+      leaf.copy(0, doc);
+      return comparator.value(0);
+    };
+  }
+
+  private boolean isSorted(LeafReader reader) throws IOException {
+    var keys = sequentialKeys(reader);
+    @Var BsonValue previous = keys.value(0);
+    for (int doc = 1; doc < reader.maxDoc(); ++doc) {
+      BsonValue value = keys.value(doc);
+      if (compare(previous, value) > 0) {
+        return false;
+      }
+      previous = value;
+    }
+    return true;
+  }
+
   /**
-   * Required by SPI but unused — MqlMixedSort is never persisted via Lucene's SortFieldProvider
-   * mechanism. Returns "SortField" so Lucene's built-in provider can handle serialization across
-   * segment flushes.
+   * A segment is ordered by the full tuple of root keys. A secondary column can decrease when the
+   * leading key changes. Historical leaves can also be misordered. Stream a column in docID order
+   * only if its selected values actually follow that order.
    */
+  private static final class SegmentCursor {
+    private final RankWriter ranks;
+    private final KeyReader keys;
+    private final PrimitiveIterator.OfInt docs;
+    private int docId;
+    private BsonValue value;
+
+    SegmentCursor(KeyReader keys, PrimitiveIterator.OfInt docs, RankWriter ranks)
+        throws IOException {
+      this.ranks = ranks;
+      this.keys = keys;
+      this.docs = docs;
+      advance();
+    }
+
+    boolean advance() throws IOException {
+      if (!this.docs.hasNext()) {
+        return false;
+      }
+      this.docId = this.docs.nextInt();
+      this.value = this.keys.value(this.docId);
+      return true;
+    }
+  }
+
+  private static PrimitiveIterator.OfInt sortedDocs(DocComparator keys, int maxDoc) {
+    int[] order = IntStream.range(0, maxDoc).toArray();
+    new IntroSorter() {
+      private int pivot;
+
+      @Override
+      protected void swap(int i, int j) {
+        int id = order[i];
+        order[i] = order[j];
+        order[j] = id;
+      }
+
+      @Override
+      protected void setPivot(int i) {
+        this.pivot = order[i];
+      }
+
+      @Override
+      protected int comparePivot(int j) {
+        return keys.compare(this.pivot, order[j]);
+      }
+    }.sort(0, maxDoc);
+    return Arrays.stream(order).iterator();
+  }
+
+  /** Keep the existing on-disk descriptor. It cannot certify the order of historical leaves. */
   @Override
   public String getProviderName() {
     return "SortField";

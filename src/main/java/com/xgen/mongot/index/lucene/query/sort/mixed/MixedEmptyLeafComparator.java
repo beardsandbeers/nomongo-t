@@ -40,8 +40,12 @@ class MixedEmptyLeafComparator implements MixedLeafFieldComparator {
   }
 
   @Override
-  public BsonValue getCurrentValue() {
-    // This method is never called because hasValue() above returns false
+  public long indexKey() {
+    return 0;
+  }
+
+  @Override
+  public BsonValue decodeKey(long key) {
     return this.nullPosition.getNullMissingSortValue();
   }
 

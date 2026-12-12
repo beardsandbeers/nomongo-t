@@ -270,6 +270,30 @@ public class IndexSortUtilsTest {
   // --- expandedSortAlignsWithIndexSort tests ---
 
   @Test
+  public void expandedSortAligns_nativeMarkerCannotStandInForSameNamedUserKey() {
+    var literal = userSortField("$meta/nullness/a");
+    var primary = userSortField("a");
+    var physical = new Sort(nullnessSortField("a"), valueSortField("$type:int64V2/a"));
+    assertThat(IndexSortUtils.expandedSortAlignsWithIndexSort(List.of(literal, primary), physical))
+        .isFalse();
+  }
+
+  @Test
+  public void expandedSortAligns_userKeyNamedLikeNullness_retainsItsPosition() {
+    var literal = userSortField("$meta/nullness/a");
+    var primary = userSortField("a");
+    var physical =
+        new Sort(
+            new MqlMixedSort(literal, Optional.empty()),
+            nullnessSortField("a"),
+            valueSortField("$type:int64V2/a"));
+    assertThat(IndexSortUtils.expandedSortAlignsWithIndexSort(List.of(primary), physical))
+        .isFalse();
+    assertThat(IndexSortUtils.expandedSortAlignsWithIndexSort(List.of(literal, primary), physical))
+        .isTrue();
+  }
+
+  @Test
   public void expandedSortAligns_singleFieldAligned_returnsTrue() {
     List<MongotSortField> queryFields = List.of(userSortField("a"));
     Sort indexSort = new Sort(nullnessSortField("a"), valueSortField("$type:int64V2/a"));
@@ -640,7 +664,7 @@ public class IndexSortUtilsTest {
   }
 
   @Test
-  public void usesIndexSort_survivesSerializationBoundary_mqlMixedSort() throws IOException {
+  public void usesIndexSort_reopenedMixedSort_disallowsEarlyTermination() throws IOException {
     MongotSortField mongotField =
         new MongotSortField(FieldPath.newRoot("f"), UserFieldSortOptions.DEFAULT_ASC);
     MqlMixedSort valueField = new MqlMixedSort(mongotField, Optional.empty());
@@ -667,9 +691,10 @@ public class IndexSortUtilsTest {
         SortField[] deserialized = deserializedSort.get().getSort();
         assertThat(deserialized[0]).isNotInstanceOf(MqlMixedSort.class);
 
-        Sort freshQuerySort = new Sort(new MqlMixedSort(mongotField, Optional.empty()));
-
-        assertThat(IndexSortUtils.usesIndexSort(freshQuerySort, deserializedSort.get())).isTrue();
+        Sort freshQuerySort = new Sort(MqlMixedSort.forQuery(mongotField, Optional.empty()));
+        assertThat(IndexSortUtils.usesIndexSort(indexSort, deserializedSort.get())).isTrue();
+        assertThat(IndexSortUtils.usesIndexSort(freshQuerySort, deserializedSort.get())).isFalse();
+        assertThat(deserialized[0].equals(freshQuerySort.getSort()[0])).isFalse();
       }
     }
   }

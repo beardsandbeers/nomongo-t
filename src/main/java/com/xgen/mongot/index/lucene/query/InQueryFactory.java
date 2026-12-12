@@ -1,5 +1,6 @@
 package com.xgen.mongot.index.lucene.query;
 
+import com.google.common.base.Suppliers;
 import com.xgen.mongot.featureflag.Feature;
 import com.xgen.mongot.featureflag.dynamic.DynamicFeatureFlagRegistry;
 import com.xgen.mongot.featureflag.dynamic.DynamicFeatureFlags;
@@ -162,12 +163,20 @@ class InQueryFactory {
             .filter(NumericPoint::hasExactLongRepresentation)
             .mapToLong(NumericPoint::getLongValueRepresentation)
             .toArray();
-    long[] doubles =
+    long[] exactDoubles =
         values.stream()
             .map(NumericValue::point)
             .filter(NumericPoint::hasExactDoubleRepresentation)
             .mapToLong(NumericPoint::getDoubleValueRepresentation)
             .toArray();
+    boolean hasInexactIntegers = exactDoubles.length < values.size();
+    var roundedDoubles =
+        Suppliers.memoize(
+            () ->
+                values.stream()
+                    .map(NumericValue::point)
+                    .mapToLong(NumericPoint::getDoubleValueRepresentation)
+                    .toArray());
     Optional<FieldPath> embeddedRoot = singleQueryContext.getEmbeddedRoot();
 
     List<Query> queries =
@@ -188,6 +197,13 @@ class InQueryFactory {
                           TypeField.NUMBER_INT64_MULTIPLE.getLuceneFieldName(path, embeddedRoot),
                           longs);
 
+                  long[] doubles =
+                      hasInexactIntegers
+                              && this.factoryContext
+                                  .getFieldDefinitionResolver()
+                                  .roundsIntegerOperandsForDoubleColumn(path, embeddedRoot)
+                          ? roundedDoubles.get()
+                          : exactDoubles;
                   Query numberDoubleQuery =
                       this.factoryContext
                               .getFeatureFlags()

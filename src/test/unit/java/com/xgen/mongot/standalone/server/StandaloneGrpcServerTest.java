@@ -26,7 +26,9 @@ import com.xgen.mongot.index.SearchIndexReader.SearchProducerAndMetaResults;
 import com.xgen.mongot.index.Variables;
 import com.xgen.mongot.index.definition.IndexDefinitionGeneration;
 import com.xgen.mongot.index.lucene.field.FieldName;
+import com.xgen.mongot.index.lucene.util.LuceneDocumentIdEncoder;
 import com.xgen.mongot.index.lucene.vector.Similarity;
+import com.xgen.mongot.index.lucene.writer.MultiLuceneIndexWriter;
 import com.xgen.mongot.index.query.QueryExecutionContext;
 import com.xgen.mongot.index.query.QueryOptimizationFlags;
 import com.xgen.mongot.index.query.SearchQuery;
@@ -82,8 +84,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -95,10 +99,20 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
+import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.MultiDocValues;
+import org.apache.lucene.index.SegmentInfos;
+import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.SortField;
+import org.apache.lucene.store.FSDirectory;
+import org.apache.lucene.util.BytesRef;
 import org.bson.BsonArray;
+import org.bson.BsonBoolean;
 import org.bson.BsonDocument;
 import org.bson.BsonInt32;
+import org.bson.BsonInt64;
+import org.bson.BsonNull;
 import org.bson.BsonString;
 import org.bson.BsonValue;
 import org.bson.RawBsonDocument;
@@ -1632,6 +1646,62 @@ public class StandaloneGrpcServerTest {
         List.of(),
         100,
         DynamicFeatureFlagConfig.Scope.MONGOT_CLUSTER);
+  }
+
+  @Test
+  public void mappingUpdate_sortedQueryAnalyzerAuto_preservesGenerationAndHits() throws Exception {
+    assertSortedQueryAnalyzerUpdate(IndexUpdateMode.INDEX_UPDATE_MODE_AUTO);
+  }
+
+  @Test
+  public void mappingUpdate_sortedQueryAnalyzerRequirePreserve_keepsGenerationAndHits()
+      throws Exception {
+    assertSortedQueryAnalyzerUpdate(IndexUpdateMode.INDEX_UPDATE_MODE_REQUIRE_PRESERVE);
+  }
+
+  private void assertSortedQueryAnalyzerUpdate(IndexUpdateMode mode) throws Exception {
+    String definition =
+        "{mappings:{fields:{title:[{type:'token'},{type:'string'%s}]}},sort:{title:%d}}";
+    Path directory = data();
+    String id;
+    String generation;
+    try (var f = new Fixture(directory)) {
+      id = f.create("sorted-title", definition.formatted("", 1));
+      generation = f.ready(id, 1).getGenerationId();
+      f.upsert(id, "{_id:1,title:'Coffee'}");
+      assertThat(hitIds(f.results(id, "COFFEE"))).containsExactly(1);
+
+      // Reversing the token sort must still be rejected without mutating revision 1.
+      var update = UpdateIndexRequest.newBuilder().setIndexId(id).setExpectedRevision(1);
+      var reversed =
+          update
+              .setUpdateMode(IndexUpdateMode.INDEX_UPDATE_MODE_REQUIRE_PRESERVE)
+              .setDefinitionBson(bson(definition.formatted("", -1)))
+              .build();
+      var error = assertThrows(StatusRuntimeException.class, () -> f.catalog.updateIndex(reversed));
+      assertThat(error.getStatus().getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+      assertThat(f.ready(id, 1).getGenerationId()).isEqualTo(generation);
+      assertThat(hitIds(f.results(id, "COFFEE"))).containsExactly(1);
+
+      f.catalog.updateIndex(
+          update
+              .setUpdateMode(mode)
+              .setDefinitionBson(bson(definition.formatted(",searchAnalyzer:'lucene.keyword'", 1)))
+              .build());
+
+      assertThat(f.ready(id, 2).getGenerationId()).isEqualTo(generation);
+      assertThat(hitIds(f.results(id, "COFFEE"))).isEmpty();
+      assertThat(hitIds(f.results(id, "coffee"))).containsExactly(1);
+      f.upsert(id, "{_id:2,title:'Coffee'}");
+    }
+
+    try (var f = new Fixture(directory)) {
+      assertThat(f.ready(id, 2).getGenerationId()).isEqualTo(generation);
+      assertThat(hitIds(f.results(id, "COFFEE"))).isEmpty();
+      assertThat(hitIds(f.results(id, "coffee"))).containsExactly(1, 2);
+      assertThat(hitIds(f.query(id, "{equals:{path:'title',value:'Coffee'}}")))
+          .containsExactly(1, 2);
+    }
   }
 
   @Test
@@ -5307,6 +5377,731 @@ public class StandaloneGrpcServerTest {
           + "NumberLong('9007199254740993'),NumberLong('9007199254740994')]}";
 
   @Test
+  public void search_mixedZeroEndpoints_preserveDoubleLookupThroughRangeMerge() throws Exception {
+    var flags = DynamicFeatureFlagRegistry.communityDefault();
+    try (var f =
+        new Fixture(
+            StandaloneConfig.development(data(), 0),
+            new io.grpc.Metadata(),
+            FeatureFlags.communityDefaults(),
+            flags)) {
+      var index = f.create("zeros", "{mappings:{fields:{v:{type:'number',indexIntegers:false}}}}");
+      upsertAll(
+          f, index, List.of("{_id:1,v:0.0}", "{_id:2,v:-0.0}", "{_id:3,v:1.0}", "{_id:4,v:-1.0}"));
+      String lower = "{range:{path:'v',gte:NumberLong('0')}}";
+      String upper = "{range:{path:'v',lte:-0.0}}";
+      String split = "compound:{filter:[" + lower + "," + upper + "]}";
+      assertThat(hitIds(f.query(index, "{" + split + "}"))).containsExactly(1, 2);
+
+      flags.updateDynamicFeatureFlags(
+          List.of(
+              enabledFlag(DynamicFeatureFlags.QUERY_OPTIMIZER),
+              enabledFlag(DynamicFeatureFlags.RANGE_BOUNDS_MERGE_OPTIMIZATION),
+              enabledFlag(DynamicFeatureFlags.ENABLE_COMPUTED_FIELDS)));
+      for (String prefix : List.of("computedFields:{unused:1},", "")) {
+        assertThat(hitIds(f.query(index, "{" + prefix + split + "}"))).containsExactly(1, 2);
+        assertThat(
+                hitIds(
+                    f.query(
+                        index, "{" + prefix + "compound:{filter:[" + upper + "," + lower + "]}}")))
+            .containsExactly(1, 2);
+      }
+      assertThat(hitIds(f.query(index, "{range:{path:'v',gte:NumberLong('0'),lte:-0.0}}")))
+          .containsExactly(1, 2);
+      assertThat(hitIds(f.query(index, "{range:{path:'v',gt:-0.0,lte:0.0}}"))).isEmpty();
+      var reversed =
+          assertThrows(
+              StatusRuntimeException.class,
+              () -> f.query(index, "{range:{path:'v',gte:0.0,lte:-0.0}}"));
+      assertThat(reversed.getMessage()).contains("greater than");
+      assertThat(
+              hitIds(
+                  f.query(
+                      index, "{computedFields:{zero:-0.0},range:{path:'zero',gte:0.0,lte:-0.0}}")))
+          .containsExactly(1, 2, 3, 4);
+    }
+  }
+
+  @Test
+  public void search_rangeMergeAcrossScalarAliases_preservesIndependentFilters() throws Exception {
+    var flags = DynamicFeatureFlagRegistry.communityDefault();
+    try (var f =
+        new Fixture(
+            StandaloneConfig.development(data(), 0),
+            new io.grpc.Metadata(),
+            FeatureFlags.communityDefaults(),
+            flags)) {
+      var index =
+          f.create(
+              "aliases",
+              "{storedSource:true,mappings:{fields:{"
+                  + "'a.b':{type:'number',representation:'int64'},"
+                  + "a:{type:'document',fields:{b:{type:'number'}}}}}}");
+      upsertAll(
+          f,
+          index,
+          List.of(
+              "{_id:1,'a.b':1,a:{b:10.0}}", "{_id:2,'a.b':[1],a:{b:10.0}}", "{_id:3,a:{b:5.0}}"));
+      String lower = "{range:{path:'a.b',gte:4}}";
+      String upper = "{range:{path:'a.b',lte:6}}";
+      String filters = "compound:{filter:[" + lower + "," + upper + "]}";
+      assertThat(hitIds(f.query(index, "{" + filters + "}"))).containsExactly(1, 2, 3);
+
+      flags.updateDynamicFeatureFlags(
+          List.of(
+              enabledFlag(DynamicFeatureFlags.QUERY_OPTIMIZER),
+              enabledFlag(DynamicFeatureFlags.RANGE_BOUNDS_MERGE_OPTIMIZATION),
+              enabledFlag(DynamicFeatureFlags.ENABLE_COMPUTED_FIELDS)));
+      assertThat(hitIds(f.query(index, "{range:{path:'a.b',gte:4,lte:6}}"))).containsExactly(3);
+      assertThat(hitIds(f.query(index, "{computedFields:{unused:1}," + filters + "}")))
+          .containsExactly(1, 2, 3);
+      assertThat(hitIds(f.query(index, "{" + filters + "}"))).containsExactly(1, 2, 3);
+      assertThat(hitIds(f.query(index, "{compound:{filter:[" + upper + "," + lower + "]}}")))
+          .containsExactly(1, 2, 3);
+    }
+  }
+
+  @Test
+  public void search_dateRangeWithTypedNameCollision_preservesMembershipAcrossApis()
+      throws Exception {
+    var flags = DynamicFeatureFlagRegistry.communityDefault();
+    try (var f =
+        new Fixture(
+            StandaloneConfig.development(data(), 0),
+            new io.grpc.Metadata(),
+            FeatureFlags.withDefaults().enable(Feature.SORTED_INDEX).build(),
+            flags)) {
+      var index =
+          f.create(
+              "dates",
+              """
+              {mappings:{fields:{d:{type:'date'},'$type:dateV2/d':[{type:'number'},{type:'boolean'}]}},
+               sort:{'$type:dateV2/d':1}}
+              """);
+      upsertVisibleBatch(
+          f,
+          index,
+          IntStream.rangeClosed(1, 900)
+              .mapToObj(
+                  id ->
+                      "{_id:%1$d,d:{$date:%1$d},'$type:dateV2/d':%2$s}"
+                          .formatted(id, id % 2 == 0 ? "true" : "1"))
+              .toList());
+      String range = "range:{path:'d',gte:{$date:201},lte:{$date:401}}";
+      var query = bson("{" + range + "}");
+      var expected = IntStream.rangeClosed(201, 401).boxed().toList();
+
+      for (boolean optimized : List.of(false, true)) {
+        flags.updateDynamicFeatureFlags(
+            optimized
+                ? List.of(
+                    enabledFlag(DynamicFeatureFlags.NUMERIC_V2_SEMANTICS),
+                    enabledFlag(DynamicFeatureFlags.INDEX_SORT_RANGE_QUERY_OPTIMIZATION_ENABLED))
+                : List.of(enabledFlag(DynamicFeatureFlags.NUMERIC_V2_SEMANTICS)));
+        var hits =
+            f.queries.search(
+                QueryRequest.newBuilder()
+                    .setIndexId(index)
+                    .setQueryBson(query)
+                    .setBatchSize(900)
+                    .build());
+        var meta =
+            f.queries.searchMeta(
+                SearchMetaRequest.newBuilder()
+                    .setTargetIndexId(index)
+                    .setQueryBson(bson("{" + range + ",count:{type:'total'}}"))
+                    .build());
+        var preview =
+            f.docs.deleteByQuery(
+                DeleteByQueryRequest.newBuilder()
+                    .setIndexId(index)
+                    .setSearchQueryBson(query)
+                    .setDryRun(true)
+                    .build());
+
+        assertThat(hitIds(new RawBsonDocument(hits.getBatchBson().toByteArray())))
+            .containsExactlyElementsIn(expected);
+        assertThat(
+                new RawBsonDocument(meta.getMetadataBson().toByteArray())
+                    .getDocument("count")
+                    .getNumber("total")
+                    .intValue())
+            .isEqualTo(expected.size());
+        assertThat(preview.getMatchedCount()).isEqualTo(expected.size());
+      }
+    }
+  }
+
+  @Test
+  public void search_indexSortedInt64UsesTheStoredLookupKeyForNaN() throws Exception {
+    var flags = DynamicFeatureFlagRegistry.communityDefault();
+    try (var f =
+        new Fixture(
+            StandaloneConfig.development(data(), 0),
+            new io.grpc.Metadata(),
+            FeatureFlags.withDefaults().enable(Feature.SORTED_INDEX).build(),
+            flags)) {
+      var index =
+          f.create(
+              "sorted-integers",
+              "{sort:{n:1},mappings:{fields:{n:{type:'number',representation:'int64'}}}}");
+      String min = "NumberLong('-9223372036854775808')";
+      upsertAll(
+          f,
+          index,
+          List.of(
+              "{_id:1,n:NaN}",
+              "{_id:2,n:0}",
+              "{_id:3,n:" + min + "}",
+              "{_id:4,n:[NaN,1.5]}",
+              "{_id:5,n:1}"));
+      for (boolean optimized : List.of(false, true)) {
+        if (optimized) {
+          flags.updateDynamicFeatureFlags(
+              List.of(
+                  enabledFlag(DynamicFeatureFlags.NUMERIC_V2_SEMANTICS),
+                  enabledFlag(DynamicFeatureFlags.INDEX_SORT_RANGE_QUERY_OPTIMIZATION_ENABLED)));
+        }
+        var queries =
+            Map.of(
+                "{in:{path:'n',value:[0]}}",
+                List.of(1, 2, 4),
+                "{equals:{path:'n',value:0}}",
+                List.of(1, 2, 4),
+                "{range:{path:'n',lt:0}}",
+                List.of(3),
+                "{equals:{path:'n',value:" + min + "}}",
+                List.of(3),
+                "{equals:{path:'n',value:1.5}}",
+                List.<Integer>of(),
+                "{range:{path:'n',gte:1}}",
+                List.of(4, 5));
+        for (var entry : queries.entrySet()) {
+          assertWithMessage("optimized=%s %s", optimized, entry.getKey())
+              .that(hitIds(f.query(index, entry.getKey())))
+              .containsExactlyElementsIn(entry.getValue());
+        }
+      }
+    }
+  }
+
+  @Test
+  public void searchMeta_integerBoundaryFollowsTheEffectiveDoubleFacetColumn() throws Exception {
+    try (var f = new Fixture(data())) {
+      var index =
+          f.create(
+              "rounded",
+              """
+              {mappings:{fields:{
+                mixed:{type:'number'}, pure:{type:'number',indexIntegers:false},
+                dual:[{type:'number',representation:'int64'},{type:'numberFacet'}],
+                shadowed:[{type:'number'},{type:'numberFacet',indexIntegers:false}],
+                'alias.x':{type:'number'},
+                'legacy.x':[{type:'number',representation:'int64'},{type:'numberFacet'}],
+                alias:{type:'document',fields:{x:{type:'number',indexIntegers:false}}},
+                legacy:{type:'document',fields:{x:{type:'numberFacet',indexIntegers:false}}}
+              }}}
+              """);
+      var values =
+          List.of(
+              "NumberLong('9007199254740993')",
+              "9007199254740992.0",
+              "9007199254740994.0",
+              "9007199254740996.0");
+      for (int i = 0; i < values.size(); i++) {
+        String value = values.get(i);
+        String aliases =
+            i == 0 ? "'alias.x':%1$s,'legacy.x':%1$s" : "alias:{x:%1$s},legacy:{x:%1$s}";
+        f.upsert(
+            index,
+            "{_id:%1$d,mixed:%2$s,pure:%2$s,dual:%2$s,shadowed:%2$s,%3$s}"
+                .formatted(i, value, aliases.formatted(value)));
+      }
+
+      // On double columns that ingest integers, these edges round to [2^53, 2^53+4).
+      // A doubles-only column uses the exact interval and has just 2^53+2 in range.
+      for (String path : List.of("mixed", "pure", "dual", "shadowed", "alias.x", "legacy.x")) {
+        var expected = List.of("pure", "shadowed").contains(path) ? List.of(1, 3) : List.of(3, 1);
+        for (String metric : List.of("", ",aggregations:{n:{type:'count'}}")) {
+          String facet =
+              ("{type:'number',path:'%s',boundaries:[NumberLong('9007199254740993'),"
+                      + "NumberLong('9007199254740995')],default:'other'%s}")
+                  .formatted(path, metric);
+          var counts =
+              facetBuckets(f, "rounded", facet).stream()
+                  .map(
+                      bucket ->
+                          bucket
+                              .asDocument()
+                              .getNumber(metric.isEmpty() ? "count" : "n")
+                              .intValue())
+                  .toList();
+          assertWithMessage(path + metric)
+              .that(counts)
+              .containsExactlyElementsIn(expected)
+              .inOrder();
+        }
+      }
+
+      // These two integral edges coincide after indexing a long as a double. Their ceilings
+      // remain distinct on the doubles-only mapping, which can count the stored lower edge.
+      for (String metric : List.of("", ",aggregations:{n:{type:'count'}}")) {
+        String adjacent =
+            "{type:'number',path:'%s',boundaries:[NumberLong('9007199254740992'),"
+                + "NumberLong('9007199254740993')]"
+                + metric
+                + "}";
+        var error =
+            assertThrows(
+                StatusRuntimeException.class,
+                () -> facetBuckets(f, "rounded", adjacent.formatted("mixed")));
+        assertThat(error.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(error).hasMessageThat().contains("resolve to the same number");
+        var bucket = facetBuckets(f, "rounded", adjacent.formatted("pure")).getFirst().asDocument();
+        assertThat(bucket.getNumber(metric.isEmpty() ? "count" : "n").intValue()).isEqualTo(1);
+      }
+    }
+  }
+
+  @Test
+  public void getIndexMappings_sparseDynamicNumericSpellingPreservesRoundedQueriesAndFacets()
+      throws Exception {
+    // The dynamic literal key "a.b" can write integers into the nested field's double column.
+    // Only the nested spelling occurs in the snapshot, and it accepts doubles only.
+    assertNumericAliasReplay(
+        "{mappings:{dynamic:true,fields:{a:{type:'document',"
+            + "fields:{b:{type:'number',indexIntegers:false}}}}}}",
+        List.of(),
+        List.of(1),
+        2);
+  }
+
+  @Test
+  public void getIndexMappings_sparseEmbeddedNumericAliasKeepsItsOwnRoundingPolicy()
+      throws Exception {
+    try (var f = new Fixture(data())) {
+      var source =
+          f.create(
+              "source",
+              """
+              {mappings:{fields:{
+                'items.a.b':{type:'number',indexIntegers:false},
+                items:{type:'embeddedDocuments',dynamic:true,fields:{
+                  a:{type:'document',fields:{b:{type:'number',indexIntegers:false}}}
+                }}
+              }}}
+              """);
+      String doc = "{_id:1,'items.a.b':9007199254740992.0,items:[{a:{b:9007199254740992.0}}]}";
+      f.upsert(source, doc);
+      var replay = f.create("replay", exportMappings(f, source).getDefinitionJson());
+      f.upsert(replay, doc);
+      String equals = "{equals:{path:'items.a.b',value:NumberLong('9007199254740993')}}";
+      String embedded = "{embeddedDocument:{path:'items',operator:" + equals + "}}";
+      for (var index : List.of(Map.entry("source", source), Map.entry("replay", replay))) {
+        assertWithMessage(index.getKey()).that(hitIds(f.query(index.getValue(), equals))).isEmpty();
+        assertWithMessage(index.getKey())
+            .that(hitIds(f.query(index.getValue(), embedded)))
+            .containsExactly(1);
+      }
+    }
+  }
+
+  @Test
+  public void getIndexMappings_sparseModernAliasPreservesLegacyFacetAndBoundaryValidation()
+      throws Exception {
+    try (var f = new Fixture(data())) {
+      var source =
+          f.create(
+              "source",
+              "{mappings:{dynamic:true,fields:{a:{type:'document',fields:{b:[{type:'number'},"
+                  + "{type:'numberFacet',indexIntegers:false}]}}}}}");
+      var docs =
+          List.of(
+              "{_id:1,a:{b:9007199254740992.0}}",
+              "{_id:2,a:{b:NumberLong('9007199254740993')}}",
+              "{_id:3,a:{b:9007199254740994.0}}");
+      upsertAll(f, source, docs);
+      var exported = exportMappings(f, source).getDefinitionJson();
+      var replay = f.create("replay", exported);
+      upsertAll(f, replay, docs);
+      assertThat(BsonDocument.parse(exportMappings(f, replay).getDefinitionJson()))
+          .isEqualTo(BsonDocument.parse(exported));
+      for (String index : List.of("source", "replay")) {
+        for (String metric : List.of("", ",aggregations:{n:{type:'count'}}")) {
+          // The nested spelling writes only doubles into its active legacy facet column.
+          assertAliasFacetCounts(f, index, metric, 1, 2);
+          // The unobserved literal spelling can feed a distinct modern column, on which the
+          // two boundaries coincide. The exported snapshot must preserve the same error.
+          var adjacent =
+              ("{type:'number',path:'a.b',boundaries:[NumberLong('9007199254740992'),"
+                      + "NumberLong('9007199254740993')]%s}")
+                  .formatted(metric);
+          var error =
+              assertThrows(StatusRuntimeException.class, () -> facetBuckets(f, index, adjacent));
+          assertThat(error.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+          assertThat(error).hasMessageThat().contains("resolve to the same number");
+        }
+      }
+    }
+  }
+
+  @Test
+  public void searchMeta_olderExactDoubleMarker_keepsItsIndependentCeilingCheck() throws Exception {
+    try (var f = new Fixture(data())) {
+      var index =
+          f.create(
+              "older",
+              "{mappings:{exactDoubleFacetPaths:[{path:'a.b'}],"
+                  + "fields:{'a.b':{type:'number'}}}}");
+      f.upsert(index, "{_id:1,'a.b':9007199254740992.0}");
+      String rounded =
+          "{type:'number',path:'a.b',boundaries:[NumberLong('9007199254740993'),"
+              + "NumberLong('9007199254740994')]}";
+      var error =
+          assertThrows(StatusRuntimeException.class, () -> facetBuckets(f, "older", rounded));
+      assertThat(error.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+      assertThat(error).hasMessageThat().contains("resolve to the same number");
+    }
+  }
+
+  @Test
+  public void getIndexMappings_sparseInt64Alias_keepsExactDoubleBuckets() throws Exception {
+    assertSparseFacetReplay(
+        "{type:'number',representation:'int64'}",
+        "[{type:'number'},{type:'numberFacet',indexIntegers:false}]",
+        "9007199254740994.0",
+        "[NumberLong('9007199254740993'),NumberLong('9007199254740994')]",
+        List.of(0, 1),
+        Optional.empty());
+  }
+
+  @Test
+  public void getIndexMappings_sparseDoubleAlias_keepsExactInt64Buckets() throws Exception {
+    assertSparseFacetReplay(
+        "{type:'number',indexIntegers:false}",
+        "[{type:'number',indexIntegers:false},{type:'numberFacet',representation:'int64'}]",
+        "1",
+        "[1.2,1.4,3.2]",
+        List.of(0, 0, 1),
+        Optional.empty());
+  }
+
+  @Test
+  public void getIndexMappings_sparseRoundingAlias_keepsDuplicateEdgeCheck() throws Exception {
+    assertSparseFacetReplay(
+        "{type:'number'}",
+        "[{type:'number',representation:'int64'},{type:'numberFacet',indexIntegers:false}]",
+        "9007199254740992.0",
+        "[NumberLong('9007199254740992'),NumberLong('9007199254740993')]",
+        List.of(),
+        Optional.of("resolve to the same number"));
+  }
+
+  @Test
+  public void getIndexMappings_sparseDoubleAlias_keepsEncodedNaNOrder() throws Exception {
+    assertSparseFacetReplay(
+        "{type:'number',indexIntegers:false}",
+        "[{type:'number',indexIntegers:false},{type:'numberFacet'}]",
+        "1.0",
+        "[0.0,4.0,NaN]",
+        List.of(),
+        Optional.of("out of order"));
+  }
+
+  private void assertSparseFacetReplay(
+      String dynamic,
+      String field,
+      String value,
+      String boundaries,
+      List<Integer> counts,
+      Optional<String> expectedError)
+      throws Exception {
+    String mapping =
+        "{numPartitions:2,mappings:{dynamic:{typeSet:'d'},fields:{a:{type:'document',"
+            + "fields:{b:"
+            + field
+            + "}}}},typeSets:[{name:'d',types:["
+            + dynamic
+            + "]}]}";
+    String doc = "{_id:1,a:{b:" + value + "}}";
+    try (var f = new Fixture(data())) {
+      var source = f.create("source", mapping);
+      f.upsert(source, doc);
+      String exported = exportMappings(f, source).getDefinitionJson();
+      var replay = f.create("replay", exported);
+      f.upsert(replay, doc);
+      assertThat(BsonDocument.parse(exportMappings(f, replay).getDefinitionJson()))
+          .isEqualTo(BsonDocument.parse(exported));
+      String numericControl = "{type:'number',path:'a.b',boundaries:[0,1.0E20],default:'other'}";
+      assertThat(facetBuckets(f, "replay", numericControl))
+          .isEqualTo(facetBuckets(f, "source", numericControl));
+      for (String index : List.of("source", "replay")) {
+        for (String metric : List.of("", ",aggregations:{n:{type:'count'}}")) {
+          String facet =
+              "{type:'number',path:'a.b',boundaries:"
+                  + boundaries
+                  + ",default:'other'"
+                  + metric
+                  + "}";
+          if (expectedError.isPresent()) {
+            var error =
+                assertThrows(
+                    index + " " + facet,
+                    StatusRuntimeException.class,
+                    () -> facetBuckets(f, index, facet));
+            assertThat(error.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+            assertThat(error).hasMessageThat().contains(expectedError.get());
+          } else {
+            var actual =
+                facetBuckets(f, index, facet).stream()
+                    .map(b -> b.asDocument().getNumber(metric.isEmpty() ? "count" : "n").intValue())
+                    .toList();
+            assertWithMessage(index + " " + facet)
+                .that(actual)
+                .containsExactlyElementsIn(counts)
+                .inOrder();
+          }
+        }
+      }
+      // An observed numeric spelling carries its own validation through the snapshot.
+      f.upsert(source, "{_id:2,'a.b':0.0}");
+      assertThat(exportMappings(f, source).getMappingsJson()).doesNotContain("facetComparison");
+    }
+  }
+
+  private static final String SPARSE_DOUBLE_FACET_MAPPING =
+      "{numPartitions:%d,mappings:{dynamic:{typeSet:'d'},fields:%s},"
+          + "typeSets:[{name:'d',types:[{type:'number',indexIntegers:false}]}]}";
+
+  @Test
+  public void getIndexMappings_sparseDoubleOnlyFacet_preservesBoundaryValidation()
+      throws Exception {
+    String nested =
+        "{a:{type:'document',fields:{b:["
+            + "{type:'number',indexIntegers:false},{type:'numberFacet'}]}}}";
+    String doc = "{_id:1,a:{b:9007199254740992.0}}";
+    try (var f = new Fixture(data())) {
+      var source = f.create("source", SPARSE_DOUBLE_FACET_MAPPING.formatted(2, nested));
+      f.upsert(source, doc);
+      var exported = exportMappings(f, source).getDefinitionJson();
+      var replay = f.create("replay", exported);
+      f.upsert(replay, doc);
+      var control = f.create("control", "{mappings:{fields:" + nested + "}}");
+      f.upsert(control, doc);
+
+      assertSparseDoubleFacetBoundaries(f, "", "count");
+      assertSparseDoubleFacetBoundaries(f, ",aggregations:{n:{type:'count'}}", "n");
+      String equals = "{equals:{path:'a.b',value:NumberLong('9007199254740993')}}";
+      assertThat(hitIds(f.query(source, equals))).isEmpty();
+      assertThat(hitIds(f.query(replay, equals))).isEmpty();
+      assertThat(BsonDocument.parse(exportMappings(f, replay).getDefinitionJson()))
+          .isEqualTo(BsonDocument.parse(exported));
+
+      // Only the dynamic source indexes a future literal spelling.
+      f.upsert(source, "{_id:2,'a.b':0.0}");
+      f.upsert(replay, "{_id:2,'a.b':0.0}");
+      String literal = "{equals:{path:'a.b',value:0.0}}";
+      assertThat(hitIds(f.query(source, literal))).containsExactly(2);
+      assertThat(hitIds(f.query(replay, literal))).isEmpty();
+      var observed = BsonDocument.parse(exportMappings(f, source).getMappingsJson());
+      assertThat(observed.containsKey("exactDoubleFacetPaths")).isFalse();
+    }
+  }
+
+  @Test
+  public void getIndexMappings_sparseDoubleOnlyFacetWithOnlyLegacyField_preservesOrdinaryFacet()
+      throws Exception {
+    String nested = "{a:{type:'document',fields:{b:{type:'numberFacet'}}}}";
+    String doc = "{_id:1,a:{b:9007199254740992.0}}";
+    Path root = data();
+    try (var f = new Fixture(root)) {
+      var source = f.create("source", SPARSE_DOUBLE_FACET_MAPPING.formatted(1, nested));
+      f.upsert(source, doc);
+      var replay = f.create("replay", exportMappings(f, source).getDefinitionJson());
+      f.upsert(replay, doc);
+      var control = f.create("control", "{mappings:{fields:" + nested + "}}");
+      f.upsert(control, doc);
+    }
+    try (var reopened = new Fixture(root)) {
+      assertSparseDoubleFacetBoundaries(reopened, "", "count");
+    }
+  }
+
+  private static void assertSparseDoubleFacetBoundaries(Fixture f, String metric, String count) {
+    String facet = "{type:'number',path:'a.b',boundaries:[NumberLong('%d'),NumberLong('%d')]%s}";
+    long base = 1L << 53;
+    String roundsTogether = facet.formatted(base, base + 1, metric);
+    String sameCeiling = facet.formatted(base + 1, base + 2, metric);
+    String wide = facet.formatted(base, base + 2, metric);
+
+    // The control has only the nested spelling's active legacy facet, which rounds int64 edges.
+    var control = facetBuckets(f, "control", sameCeiling).getFirst().asDocument();
+    assertThat(control.getNumber(count).intValue()).isEqualTo(1);
+    for (String index : List.of("source", "replay")) {
+      assertThat(facetBuckets(f, index, wide).getFirst().asDocument().getNumber(count).intValue())
+          .isEqualTo(1);
+      for (String interval : List.of(roundsTogether, sameCeiling)) {
+        var error =
+            assertThrows(
+                index + " " + interval,
+                StatusRuntimeException.class,
+                () -> facetBuckets(f, index, interval));
+        assertThat(error.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(error).hasMessageThat().contains("resolve to the same number");
+      }
+    }
+  }
+
+  @Test
+  public void getIndexMappings_sharedRoundingFacet_ignoresUnobservedDoubleOnlySpelling()
+      throws Exception {
+    // Both modern spellings feed one double column that accepts integers.
+    assertSparseNumericFacetAcceptsAdjacentEdges("{type:'number'}", "9007199254740992.0");
+  }
+
+  @Test
+  public void getIndexMappings_mixedFacet_ignoresUnobservedDoubleOnlySpelling() throws Exception {
+    // A genuine int64+double facet keeps the exact int64 between the two adjacent boundaries.
+    assertSparseNumericFacetAcceptsAdjacentEdges(
+        "{type:'number',representation:'int64'}", "NumberLong('9007199254740993')");
+  }
+
+  private void assertSparseNumericFacetAcceptsAdjacentEdges(String modern, String value)
+      throws Exception {
+    try (var f = new Fixture(data())) {
+      String fields =
+          """
+          {
+            'a.b':{type:'document',fields:{c:%s}},
+            a:{type:'document',fields:{b:{type:'document',fields:{
+              c:[{type:'number',indexIntegers:false},{type:'numberFacet'}]
+            }}}}
+          }
+          """
+              .formatted(modern);
+      var source = f.create("source", SPARSE_DOUBLE_FACET_MAPPING.formatted(1, fields));
+      String doc = "{_id:1,'a.b':{c:" + value + "}}";
+      f.upsert(source, doc);
+      var exported = exportMappings(f, source);
+      var replay = f.create("replay", exported.getDefinitionJson());
+      f.upsert(replay, doc);
+
+      String facet =
+          "{type:'number',path:'a.b.c',boundaries:[NumberLong('9007199254740993'),"
+              + "NumberLong('9007199254740994')]}";
+      var sourceBuckets = facetBuckets(f, "source", facet);
+      assertThat(sourceBuckets.getFirst().asDocument().getNumber("count").intValue()).isEqualTo(1);
+      assertThat(facetBuckets(f, "replay", facet)).isEqualTo(sourceBuckets);
+      assertThat(
+              BsonDocument.parse(exported.getMappingsJson()).containsKey("exactDoubleFacetPaths"))
+          .isFalse();
+    }
+  }
+
+  @Test
+  public void getIndexMappings_sparseModernDoublePreservesExactLegacyInt64Buckets()
+      throws Exception {
+    try (var f = new Fixture(data())) {
+      var source =
+          f.create(
+              "source",
+              "{mappings:{dynamic:true,fields:{a:{type:'document',fields:{b:[{type:'number'},"
+                  + "{type:'numberFacet',representation:'int64'}]}}}}}");
+      var docs =
+          List.of("{_id:1,a:{b:1}}", "{_id:2,a:{b:2}}", "{_id:3,a:{b:3}}", "{_id:4,a:{b:3.75}}");
+      upsertAll(f, source, docs);
+      var replay = f.create("replay", exportMappings(f, source).getDefinitionJson());
+      upsertAll(f, replay, docs);
+      for (String index : List.of("source", "replay")) {
+        for (String metric : List.of("", ",aggregations:{n:{type:'count'}}")) {
+          // Mixed double/int64 facets compare stored keys against the fractional edges. The
+          // legacy column holds [1,2,3,3]. The double search column also holds 3.75 but is
+          // shadowed.
+          var facet =
+              "{type:'number',path:'a.b',boundaries:[1.2,1.4,3.2],default:'outside'%s}"
+                  .formatted(metric);
+          var counts =
+              facetBuckets(f, index, facet).stream()
+                  .map(
+                      bucket ->
+                          bucket
+                              .asDocument()
+                              .getNumber(metric.isEmpty() ? "count" : "n")
+                              .intValue())
+                  .toList();
+          assertWithMessage(index + " " + facet).that(counts).containsExactly(0, 3, 1).inOrder();
+        }
+      }
+    }
+  }
+
+  @Test
+  public void getIndexMappings_shadowedNumericSpellingPreservesExactFacetOnReplay()
+      throws Exception {
+    // Both spellings share the search column. Only the nested spelling feeds the modern facet;
+    // the literal spelling selects its own doubles-only legacy facet.
+    assertNumericAliasReplay(
+        "{mappings:{fields:{'a.b':[{type:'number'},{type:'numberFacet',indexIntegers:false}],"
+            + "a:{type:'document',fields:{b:{type:'number',indexIntegers:false}}}}}}",
+        List.of("{_id:4,'a.b':NumberLong('9007199254740993')}", "{_id:5,'a.b':9007199254740992.0}"),
+        List.of(1, 4, 5),
+        1);
+  }
+
+  private void assertNumericAliasReplay(
+      String definition, List<String> literalDocs, List<Integer> equalityIds, int bucketSize)
+      throws Exception {
+    String integer = "NumberLong('9007199254740993')";
+    var docs =
+        new ArrayList<>(
+            List.of(
+                "{_id:1,a:{b:9007199254740992.0}}",
+                "{_id:2,a:{b:" + integer + "}}",
+                "{_id:3,a:{b:9007199254740994.0}}"));
+    docs.addAll(literalDocs);
+    try (var f = new Fixture(data())) {
+      var source = f.create("source", definition);
+      upsertAll(f, source, docs);
+      var exported = exportMappings(f, source).getDefinitionJson();
+      var replay = f.create("replay", exported);
+      upsertAll(f, replay, docs);
+      var reexported = exportMappings(f, replay).getDefinitionJson();
+      assertThat(BsonDocument.parse(reexported)).isEqualTo(BsonDocument.parse(exported));
+      for (var index : List.of(Map.entry("source", source), Map.entry("replay", replay))) {
+        for (String query :
+            List.of(
+                "{equals:{path:'a.b',value:%1$s}}",
+                "{in:{path:'a.b',value:[%1$s]}}", "{range:{path:'a.b',gte:%1$s,lte:%1$s}}")) {
+          // The same lookup that matches double 2^53 must still exclude document 2: the
+          // doubles-only spelling did not index that document's BSON int64.
+          String operator = query.formatted(integer);
+          assertWithMessage(index.getKey() + " " + operator)
+              .that(hitIds(f.query(index.getValue(), operator)))
+              .containsExactlyElementsIn(equalityIds);
+        }
+        for (String metric : List.of("", ",aggregations:{n:{type:'count'}}")) {
+          assertAliasFacetCounts(f, index.getKey(), metric, bucketSize, docs.size() - bucketSize);
+        }
+      }
+    }
+  }
+
+  private static void assertAliasFacetCounts(
+      Fixture f, String index, String metric, int inside, int outside) {
+    var facet =
+        ("{type:'number',path:'a.b',boundaries:[NumberLong('9007199254740993'),"
+                + "NumberLong('9007199254740995')],default:'outside'%s}")
+            .formatted(metric);
+    var counts =
+        facetBuckets(f, index, facet).stream()
+            .map(
+                bucket ->
+                    bucket.asDocument().getNumber(metric.isEmpty() ? "count" : "n").intValue())
+            .toList();
+    assertWithMessage(index + " " + facet).that(counts).containsExactly(inside, outside).inOrder();
+  }
+
+  @Test
   public void searchMeta_mixedNumericBoundaries_keepAdjacentInt64ValuesDistinct() throws Exception {
     try (var f = new Fixture(data())) {
       String id =
@@ -5320,6 +6115,742 @@ public class StandaloneGrpcServerTest {
       assertThat(buckets.stream().map(b -> b.asDocument().getNumber("count").intValue()).toList())
           .containsExactly(1, 1)
           .inOrder();
+    }
+  }
+
+  private static final String ALIAS_FACET_MAPPING =
+      "{numPartitions:%d,mappings:{fields:{_id:{type:'number',representation:'int64'},"
+          + "m:{type:'number'},'a.b':%s,a:{type:'document',fields:{b:%s}}}}}";
+  private static final String INT64_NUMBER = "{type:'number',representation:'int64'}";
+  private static final String DOUBLE_NUMBER_AND_FACET = "[{type:'number'},{type:'numberFacet'}]";
+  private static final String INT64_NUMBER_AND_FACET =
+      "[{type:'number',representation:'int64'},{type:'numberFacet',representation:'int64'}]";
+  private static final String COUNT_METRIC = ",aggregations:{n:{type:'count'}}";
+  private static final String SAME_NUMBER = "resolve to the same number";
+
+  // Literal-key and nested values per row, with a separate metric input: A(2,-) B(-,3) C(1,4)
+  // D(4,8) E(-,8) F(-,-). Row D lists its nested spelling first.
+  private static final List<String> SIX_ALIAS_ROWS =
+      List.of(
+          "{_id:-1,'a.b':2,m:1}",
+          "{_id:3,a:{b:3},m:3}",
+          "{_id:-3,'a.b':1,a:{b:4},m:100}",
+          "{_id:1,a:{b:8},'a.b':4,m:200}",
+          "{_id:5,a:{b:8},m:7}",
+          "{_id:-4,m:9}");
+
+  private record NamedIndex(String name, String id) {}
+
+  /** Creates an index and a replay of its export, and writes the same documents to each. */
+  private static List<NamedIndex> createWithReplay(
+      Fixture f, String name, String definition, List<String> docs) throws Exception {
+    String source = f.create(name, definition);
+    upsertAll(f, source, docs);
+    String replayName = name + "-replay";
+    String replay = f.create(replayName, exportMappings(f, source).getDefinitionJson());
+    upsertAll(f, replay, docs);
+    return List.of(new NamedIndex(name, source), new NamedIndex(replayName, replay));
+  }
+
+  private static List<Integer> bucketCounts(BsonArray buckets, String key) {
+    return buckets.stream().map(bucket -> bucket.asDocument().getNumber(key).intValue()).toList();
+  }
+
+  /** Checks an ordinary facet and the same facet with a count metric. */
+  private static void assertBothCollectors(
+      Fixture f, String index, String facet, List<Integer> expected) {
+    for (String metric : List.of("", COUNT_METRIC)) {
+      String request = facet.formatted(metric);
+      assertWithMessage(index + " " + request)
+          .that(bucketCounts(facetBuckets(f, index, request), metric.isEmpty() ? "count" : "n"))
+          .containsExactlyElementsIn(expected)
+          .inOrder();
+    }
+  }
+
+  private static void assertFacetRejected(Fixture f, String index, String facet, String reason) {
+    var error =
+        assertThrows(
+            index + " " + facet, StatusRuntimeException.class, () -> facetBuckets(f, index, facet));
+    assertThat(error.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+    assertThat(error).hasMessageThat().contains(reason);
+  }
+
+  private static void assertRejectedByBothCollectors(
+      Fixture f, String index, String facet, String reason) {
+    for (String metric : List.of("", COUNT_METRIC)) {
+      assertFacetRejected(f, index, facet.formatted(metric), reason);
+    }
+  }
+
+  @Test
+  public void searchMeta_numericAliasWithNestedCoDeclaration_countsEverySpelling()
+      throws Exception {
+    // Identical number and numberFacet options store the nested spelling in the modern column.
+    // The literal spelling either uses the other representation or the same one with
+    // different options; the last row is a control whose options match the facet.
+    var cases =
+        List.of(
+            List.of(INT64_NUMBER, DOUBLE_NUMBER_AND_FACET, "{_id:-1,'a.b':2}"),
+            List.of(
+                "{type:'number',indexIntegers:false}",
+                DOUBLE_NUMBER_AND_FACET,
+                "{_id:-1,'a.b':2.0}"),
+            List.of(
+                "{type:'number',representation:'int64',indexDoubles:false}",
+                INT64_NUMBER_AND_FACET,
+                "{_id:-1,'a.b':2}"),
+            List.of("{type:'number'}", DOUBLE_NUMBER_AND_FACET, "{_id:-1,'a.b':2}"));
+    try (var f = new Fixture(data())) {
+      for (int i = 0; i < cases.size(); i++) {
+        var row = cases.get(i);
+        var docs = List.of(row.get(2), "{_id:3,a:{b:3}}");
+        String definition = ALIAS_FACET_MAPPING.formatted(1, row.get(0), row.get(1));
+        for (var index : createWithReplay(f, "alias" + i, definition, docs)) {
+          assertBothCollectors(
+              f,
+              index.name(),
+              "{type:'number',path:'a.b',boundaries:[0,5],default:'other'%s}",
+              List.of(2, 0));
+        }
+      }
+    }
+  }
+
+  @Test
+  public void searchMeta_numericAliasCoDeclarations_preserveCountsMetricsAndParents()
+      throws Exception {
+    // Each mapping puts the co-declaration on one spelling and the other representation on the
+    // other spelling. The first and third orientations used to send every row to the default.
+    var orientations =
+        List.of(
+            List.of(INT64_NUMBER, DOUBLE_NUMBER_AND_FACET),
+            List.of(DOUBLE_NUMBER_AND_FACET, INT64_NUMBER),
+            List.of("{type:'number'}", INT64_NUMBER_AND_FACET),
+            List.of(INT64_NUMBER_AND_FACET, "{type:'number'}"));
+    String facet = "{type:'number',path:'a.b',boundaries:[0,5,10],default:'other'%s}";
+    String metrics =
+        ",aggregations:{n:{type:'count'},s:{type:'sum',path:'m'},v:{type:'avg',path:'m'}}";
+    String nested =
+        "{type:'number',path:'_id',boundaries:[-10,0,10],facets:{leaf:"
+            + facet.formatted(COUNT_METRIC)
+            + "}}";
+    try (var f = new Fixture(data())) {
+      for (int partitions : List.of(1, 2)) {
+        for (int i = 0; i < orientations.size(); i++) {
+          String definition =
+              ALIAS_FACET_MAPPING.formatted(
+                  partitions, orientations.get(i).get(0), orientations.get(i).get(1));
+          String name = "six" + partitions + "-" + i;
+          for (var index : createWithReplay(f, name, definition, SIX_ALIAS_ROWS)) {
+            String label = index.name();
+            assertThat(bucketCounts(facetBuckets(f, label, facet.formatted("")), "count"))
+                .containsExactly(4, 2, 1)
+                .inOrder();
+            // C and D have two grouping values, so sum and avg skip them.
+            var buckets = facetBuckets(f, label, facet.formatted(metrics));
+            assertWithMessage(label).that(bucketCounts(buckets, "n")).containsExactly(4, 2, 1);
+            assertWithMessage(label)
+                .that(
+                    buckets.stream().map(b -> b.asDocument().getNumber("s").doubleValue()).toList())
+                .containsExactly(4.0, 7.0, 9.0)
+                .inOrder();
+            assertWithMessage(label)
+                .that(
+                    buckets.stream().map(b -> b.asDocument().getNumber("v").doubleValue()).toList())
+                .containsExactly(2.0, 7.0, 9.0)
+                .inOrder();
+
+            String body = "{count:{type:'total'},facet:{facets:{result:" + nested + "}}}";
+            var viaMeta =
+                metadata(
+                    f.queries.searchMeta(
+                        metaRequest("{index:'" + label + "'," + body.substring(1))));
+            var viaSearch =
+                new RawBsonDocument(
+                    f.queries
+                        .search(
+                            QueryRequest.newBuilder()
+                                .setIndexId(index.id())
+                                .setQueryBson(bson(body))
+                                .build())
+                        .getMetadataBson()
+                        .toByteArray());
+            for (var meta : List.of(viaMeta, viaSearch)) {
+              assertWithMessage(label)
+                  .that(nestedLeafCounts(meta))
+                  .containsExactly(List.of(3, 2, 0, 1), List.of(3, 2, 2, 0))
+                  .inOrder();
+              assertThat(meta.getDocument("count").getNumber("total").intValue()).isEqualTo(6);
+            }
+
+            for (var cohort :
+                Map.of(
+                        "{range:{path:'_id',lt:0}}",
+                        List.of(2, 0, 1),
+                        "{range:{path:'_id',gte:0}}",
+                        List.of(2, 2, 0))
+                    .entrySet()) {
+              var filtered =
+                  metadata(
+                      f.queries.searchMeta(
+                          metaRequest(
+                              "{index:'%s',facet:{operator:%s,facets:{result:%s}}}"
+                                  .formatted(
+                                      label, cohort.getKey(), facet.formatted(COUNT_METRIC)))));
+              assertWithMessage(label + " " + cohort.getKey())
+                  .that(
+                      bucketCounts(
+                          filtered.getDocument("facet").getDocument("result").getArray("buckets"),
+                          "n"))
+                  .containsExactlyElementsIn(cohort.getValue())
+                  .inOrder();
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /** Lists each parent bucket's count followed by its leaf counts. */
+  private static List<List<Integer>> nestedLeafCounts(BsonDocument meta) {
+    return meta.getDocument("facet").getDocument("result").getArray("buckets").stream()
+        .map(BsonValue::asDocument)
+        .map(
+            parent -> {
+              var row = new ArrayList<Integer>();
+              row.add(parent.getDocument("count").getNumber("total").intValue());
+              row.addAll(bucketCounts(parent.getDocument("leaf").getArray("buckets"), "n"));
+              return List.copyOf(row);
+            })
+        .toList();
+  }
+
+  @Test
+  public void searchMeta_numericAliasDrillSideways_keepsNamedPopulations() throws Exception {
+    var flags = DynamicFeatureFlagRegistry.communityDefault();
+    try (var f =
+        new Fixture(
+            StandaloneConfig.development(data(), 0),
+            new io.grpc.Metadata(),
+            FeatureFlags.communityDefaults(),
+            flags)) {
+      flags.updateDynamicFeatureFlags(
+          List.of(enabledFlag(DynamicFeatureFlags.DRILL_SIDEWAYS_FACETING)));
+      String query =
+          """
+          {index:'%s',count:{type:'total'},facet:{
+            operator:{compound:{filter:[{equals:{path:'a.b',value:3,doesNotAffect:'all'}}]}},
+            facets:{
+              all:{type:'number',path:'a.b',boundaries:[0,3,5,10],default:'other'%s},
+              selected:{type:'number',path:'a.b',boundaries:[0,5,10],default:'other'}}}}
+          """;
+      var mappings =
+          List.of(
+              List.of(INT64_NUMBER, DOUBLE_NUMBER_AND_FACET),
+              List.of(DOUBLE_NUMBER_AND_FACET, INT64_NUMBER));
+      for (int partitions : List.of(1, 2)) {
+        for (int i = 0; i < mappings.size(); i++) {
+          String name = "drill" + partitions + "-" + i;
+          String id =
+              f.create(
+                  name,
+                  ALIAS_FACET_MAPPING.formatted(
+                      partitions, mappings.get(i).get(0), mappings.get(i).get(1)));
+          upsertAll(f, id, SIX_ALIAS_ROWS);
+
+          var meta = metadata(f.queries.searchMeta(metaRequest(query.formatted(name, ""))));
+          assertThat(meta.getDocument("count").getNumber("total").intValue()).isEqualTo(1);
+          var facets = meta.getDocument("facet");
+          assertWithMessage(name)
+              .that(bucketCounts(facets.getDocument("all").getArray("buckets"), "count"))
+              .containsExactly(2, 3, 2, 1)
+              .inOrder();
+          // A partitioned index also reports an empty interior bucket before the default.
+          assertWithMessage(name)
+              .that(bucketLabels(facets.getDocument("selected").getArray("buckets")))
+              .containsExactlyElementsIn(
+                  partitions == 1 ? List.of("0:1", "other:0") : List.of("0:1", "5:0", "other:0"))
+              .inOrder();
+          assertFacetRejectedMeta(f, query.formatted(name, COUNT_METRIC), "doesNotAffect");
+        }
+      }
+    }
+  }
+
+  private static List<String> bucketLabels(BsonArray buckets) {
+    return buckets.stream()
+        .map(BsonValue::asDocument)
+        .map(
+            bucket -> {
+              var key = bucket.get("_id");
+              String label =
+                  key.isString()
+                      ? key.asString().getValue()
+                      : Long.toString(key.asNumber().longValue());
+              return label + ":" + bucket.getNumber("count").longValue();
+            })
+        .toList();
+  }
+
+  private static void assertFacetRejectedMeta(Fixture f, String query, String reason) {
+    var error =
+        assertThrows(StatusRuntimeException.class, () -> f.queries.searchMeta(metaRequest(query)));
+    assertThat(error.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+    assertThat(error).hasMessageThat().contains(reason);
+  }
+
+  @Test
+  public void searchMeta_mixedAliasInt64Edges_keepEachSpellingInItsBucket() throws Exception {
+    var docs =
+        List.of(
+            "{_id:-1,'a.b':NumberLong('9007199254740992')}", "{_id:3,a:{b:9007199254740994.0}}");
+    String facet =
+        "{type:'number',path:'a.b',boundaries:[NumberLong('9007199254740992'),"
+            + "NumberLong('9007199254740993'),NumberLong('9007199254740994')],default:'other'%s}";
+    var mappings =
+        List.of(
+            List.of(INT64_NUMBER_AND_FACET, "{type:'number'}"),
+            List.of(INT64_NUMBER, DOUBLE_NUMBER_AND_FACET));
+    try (var f = new Fixture(data())) {
+      for (int partitions : List.of(1, 2)) {
+        for (int i = 0; i < mappings.size(); i++) {
+          String definition =
+              ALIAS_FACET_MAPPING.formatted(
+                  partitions, mappings.get(i).get(0), mappings.get(i).get(1));
+          for (var index : createWithReplay(f, "edges" + partitions + "-" + i, definition, docs)) {
+            assertBothCollectors(f, index.name(), facet, List.of(1, 0, 1));
+            var keys =
+                facetBuckets(f, index.name(), facet.formatted(COUNT_METRIC)).stream()
+                    .map(bucket -> bucket.asDocument().get("_id"))
+                    .toList();
+            assertThat(keys)
+                .containsExactly(
+                    new BsonInt64(9007199254740992L),
+                    new BsonInt64(9007199254740993L),
+                    new BsonString("other"))
+                .inOrder();
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  public void searchMeta_bsonFacetComparison_appliesToModernDoubleColumns() throws Exception {
+    // Stored doubles 2^53, 2^53+2 and 2^53+4 with int64 edges.
+    String facet =
+        "{type:'number',path:'a.b',boundaries:[NumberLong('%s'),NumberLong('%s')],"
+            + "default:'other'%%s}";
+    String first = facet.formatted("9007199254740992", "9007199254740993");
+    String second = facet.formatted("9007199254740993", "9007199254740995");
+    var values = List.of("9007199254740992.0", "9007199254740994.0", "9007199254740996.0");
+    String marked = "[{type:'number'},{type:'numberFacet',facetComparison:'bson'}]";
+    String legacyOnly = "{type:'numberFacet',facetComparison:'bson'}";
+    try (var f = new Fixture(data())) {
+      for (boolean literal : List.of(true, false)) {
+        String fields = literal ? "{'a.b':%s}" : "{a:{type:'document',fields:{b:%s}}}";
+        String doc = literal ? "{_id:%d,'a.b':%s}" : "{_id:%d,a:{b:%s}}";
+        var docs =
+            List.of(
+                doc.formatted(1, values.get(0)),
+                doc.formatted(2, values.get(1)),
+                doc.formatted(3, values.get(2)));
+        String suffix = literal ? "-literal" : "-nested";
+
+        for (var index :
+            createWithReplay(
+                f,
+                "marked" + suffix,
+                "{mappings:{fields:" + fields.formatted(marked) + "}}",
+                docs)) {
+          assertBothCollectors(f, index.name(), first, List.of(1, 2));
+          assertBothCollectors(f, index.name(), second, List.of(1, 2));
+        }
+        // A legacy-only facet supports the ordinary collector and rejects aggregation.
+        for (var index :
+            createWithReplay(
+                f,
+                "legacy" + suffix,
+                "{mappings:{fields:" + fields.formatted(legacyOnly) + "}}",
+                docs)) {
+          for (String interval : List.of(first, second)) {
+            assertThat(bucketCounts(facetBuckets(f, index.name(), interval.formatted("")), "count"))
+                .containsExactly(1, 2)
+                .inOrder();
+            assertFacetRejected(
+                f, index.name(), interval.formatted(COUNT_METRIC), "legacy \"numberFacet\"");
+          }
+        }
+        // Without the marker the rounding column keeps its duplicate-edge check.
+        for (var index :
+            createWithReplay(
+                f,
+                "unmarked" + suffix,
+                "{mappings:{fields:" + fields.formatted(DOUBLE_NUMBER_AND_FACET) + "}}",
+                docs)) {
+          assertRejectedByBothCollectors(f, index.name(), first, SAME_NUMBER);
+          assertBothCollectors(f, index.name(), second, List.of(2, 1));
+        }
+      }
+    }
+  }
+
+  @Test
+  public void searchMeta_mappedFacetComparison_overridesTheActiveDoubleColumnRule()
+      throws Exception {
+    var docs = List.of("{_id:1,'a.b':9007199254740992.0}");
+    String facet =
+        "{type:'number',path:'a.b',boundaries:[NumberLong('%s'),NumberLong('%s')],"
+            + "default:'other'%%s}";
+    String roundsTogether = facet.formatted("9007199254740992", "9007199254740993");
+    String sameCeiling = facet.formatted("9007199254740993", "9007199254740994");
+    String wide = facet.formatted("9007199254740993", "9007199254740995");
+    String mapping = "{mappings:{fields:{'a.b':[%s,{type:'numberFacet'%s}]}}}";
+    try (var f = new Fixture(data())) {
+      // A rounding column with a ceiling obligation rejects both pairs and counts its key.
+      for (var index :
+          createWithReplay(
+              f,
+              "ceiling",
+              mapping.formatted("{type:'number'}", ",facetComparison:'mappedWithDoubleCeiling'"),
+              docs)) {
+        assertRejectedByBothCollectors(f, index.name(), roundsTogether, SAME_NUMBER);
+        assertRejectedByBothCollectors(f, index.name(), sameCeiling, SAME_NUMBER);
+        assertBothCollectors(f, index.name(), wide, List.of(1, 0));
+      }
+      // A ceiling column with a rounding obligation rejects both pairs and compares exactly.
+      for (var index :
+          createWithReplay(
+              f,
+              "rounding",
+              mapping.formatted(
+                  "{type:'number',indexIntegers:false}",
+                  ",indexIntegers:false,facetComparison:'mappedWithDoubleRounding'"),
+              docs)) {
+        assertRejectedByBothCollectors(f, index.name(), roundsTogether, SAME_NUMBER);
+        assertRejectedByBothCollectors(f, index.name(), sameCeiling, SAME_NUMBER);
+        assertBothCollectors(f, index.name(), wide, List.of(0, 1));
+      }
+      // The facet setting takes precedence over the number field's search comparison.
+      String search = "{type:'number',numericComparison:'bson'}";
+      for (var index :
+          createWithReplay(
+              f, "mapped", mapping.formatted(search, ",facetComparison:'mapped'"), docs)) {
+        assertRejectedByBothCollectors(f, index.name(), roundsTogether, SAME_NUMBER);
+        assertBothCollectors(f, index.name(), wide, List.of(1, 0));
+        assertThat(hitIds(f.query(index.id(), "{range:{path:'a.b',gt:9007199254740991}}")))
+            .containsExactly(1);
+      }
+      for (var index :
+          createWithReplay(f, "bson", mapping.formatted(search, ",facetComparison:'bson'"), docs)) {
+        assertBothCollectors(f, index.name(), roundsTogether, List.of(1, 0));
+        assertBothCollectors(f, index.name(), wide, List.of(0, 1));
+      }
+    }
+  }
+
+  @Test
+  public void searchMeta_bsonFacetComparison_comparesFractionalEdgesWithInt64Keys()
+      throws Exception {
+    // The int64 column stores the keys 0, 1 and 1.
+    var docs = List.of("{_id:1,'a.b':0}", "{_id:2,'a.b':1}", "{_id:3,'a.b':1.5}");
+    String upper = "{type:'number',path:'a.b',boundaries:[0.5,1.5],default:'other'%s}";
+    String lower = "{type:'number',path:'a.b',boundaries:[-0.5,0.5],default:'other'%s}";
+    String mapping =
+        "{mappings:{fields:{'a.b':[{type:'number',representation:'int64'},"
+            + "{type:'numberFacet',representation:'int64'%s}]}}}";
+    try (var f = new Fixture(data())) {
+      for (var index :
+          createWithReplay(f, "exact", mapping.formatted(",facetComparison:'bson'"), docs)) {
+        assertBothCollectors(f, index.name(), upper, List.of(2, 1));
+        assertBothCollectors(f, index.name(), lower, List.of(1, 2));
+        assertThat(hitIds(f.query(index.id(), "{equals:{path:'a.b',value:1}}")))
+            .containsExactly(2, 3);
+        assertThat(hitIds(f.query(index.id(), "{equals:{path:'a.b',value:1.5}}"))).isEmpty();
+      }
+      // Without the marker, fractional edges truncate.
+      for (var index : createWithReplay(f, "truncated", mapping.formatted(""), docs)) {
+        assertBothCollectors(f, index.name(), upper, List.of(1, 2));
+        assertRejectedByBothCollectors(f, index.name(), lower, SAME_NUMBER);
+      }
+    }
+  }
+
+  @Test
+  public void searchMeta_facetComparisonOnMixedAliases_selectsEdgeArithmetic() throws Exception {
+    // A literal double and nested int64 values. Mapped int64 edges truncate to [-1,0).
+    var docs = List.of("{_id:1,'a.b':-0.25}", "{_id:2,a:{b:0}}", "{_id:3,a:{b:-1}}");
+    String facet = "{type:'number',path:'a.b',boundaries:[-1.5,0.5],default:'other'%s}";
+    String literal = "[{type:'number'%s},{type:'numberFacet',facetComparison:'%s'}]";
+    try (var f = new Fixture(data())) {
+      // The second option activates the literal spelling's legacy facet.
+      for (String options : List.of("", ",indexIntegers:false")) {
+        for (var expected :
+            List.of(Map.entry("mapped", List.of(2, 1)), Map.entry("bson", List.of(3, 0)))) {
+          String definition =
+              ALIAS_FACET_MAPPING.formatted(
+                  1, literal.formatted(options, expected.getKey()), INT64_NUMBER);
+          String name = expected.getKey() + (options.isEmpty() ? "-modern" : "-legacy");
+          for (var index : createWithReplay(f, name, definition, docs)) {
+            assertBothCollectors(f, index.name(), facet, expected.getValue());
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  public void searchMeta_shadowedModernColumn_doesNotFeedTheLegacyFacet() throws Exception {
+    // The nested spelling's differing legacy int64 facet skips arrays, and its modern double
+    // column is shadowed. Release 0.13.0 counted that column in the count metric.
+    var docs =
+        List.of(
+            "{_id:1,'a.b':[2,8]}", "{_id:2,a:{b:[2,8]}}", "{_id:3,a:{b:2}}", "{_id:4,'a.b':[2,2]}");
+    String nested = "[{type:'number'},{type:'numberFacet',representation:'int64'}]";
+    try (var f = new Fixture(data())) {
+      for (var index :
+          createWithReplay(
+              f, "shadowed", ALIAS_FACET_MAPPING.formatted(1, "{type:'number'}", nested), docs)) {
+        assertBothCollectors(
+            f,
+            index.name(),
+            "{type:'number',path:'a.b',boundaries:[0,5,10],default:'other'%s}",
+            List.of(3, 1, 1));
+      }
+    }
+  }
+
+  @Test
+  public void getIndexMappings_sparseLegacyInt64Facet_keepsTheSourceBoundaryArithmetic()
+      throws Exception {
+    // The source reads the legacy nested column and the dynamic literal spelling's int64 column.
+    // Its replay keeps only the legacy column and records the empty modern spelling.
+    String source =
+        "{mappings:{dynamic:{typeSet:'i'},fields:{a:{type:'document',fields:{"
+            + "b:{type:'numberFacet',representation:'int64'}}}}},"
+            + "typeSets:[{name:'i',types:[{type:'number',representation:'int64'}]}]}";
+    String handAuthored =
+        "{mappings:{fields:{a:{type:'document',fields:{"
+            + "b:{type:'numberFacet',representation:'int64'}}}}}}";
+    var docs = List.of("{_id:1,a:{b:5}}");
+    String facet = "{type:'number',path:'a.b',boundaries:[-1.0,Infinity,NaN],default:'other'%s}";
+    try (var f = new Fixture(data())) {
+      var indexes = createWithReplay(f, "sparse", source, docs);
+      var exported = BsonDocument.parse(exportMappings(f, indexes.get(0).id()).getMappingsJson());
+      assertThat(exported.containsKey("emptyNumericPaths")).isTrue();
+      assertThat(exported.getArray("multiColumnFacetPaths"))
+          .isEqualTo(BsonArray.parse("[{path:'a.b'}]"));
+      for (var index : indexes) {
+        assertBothCollectors(f, index.name(), facet, List.of(1, 0, 0));
+      }
+
+      // A legacy column without replay metadata keeps the direct range arithmetic.
+      String plain = f.create("plain", handAuthored);
+      upsertAll(f, plain, docs);
+      assertFacetRejected(f, "plain", facet.formatted(""), "matches nothing");
+    }
+  }
+
+  @Test
+  public void getIndexMappings_sparseFacetWithSurvivingNumber_keepsTheSourceBoundaryArithmetic()
+      throws Exception {
+    // The nested spelling's differing number options activate its legacy facet. The dynamic
+    // literal spelling adds an int64 column with the same comparison rule. A searchable number
+    // survives export, so only the reduction of facet columns distinguishes the replay.
+    String source =
+        "{mappings:{dynamic:{typeSet:'i'},fields:{a:{type:'document',fields:{b:["
+            + "{type:'number',representation:'int64',indexDoubles:false},"
+            + "{type:'numberFacet',representation:'int64'}]}}}},"
+            + "typeSets:[{name:'i',types:[{type:'number',representation:'int64'}]}]}";
+    String facet = "{type:'number',path:'a.b',boundaries:[-1.0,Infinity,NaN],default:'other'%s}";
+    try (var f = new Fixture(data())) {
+      var indexes = createWithReplay(f, "surviving", source, List.of("{_id:1,a:{b:5}}"));
+
+      for (var index : indexes) {
+        assertBothCollectors(f, index.name(), facet, List.of(1, 0, 0));
+      }
+      var exported = BsonDocument.parse(exportMappings(f, indexes.get(0).id()).getMappingsJson());
+      assertThat(exported.getArray("multiColumnFacetPaths"))
+          .isEqualTo(BsonArray.parse("[{path:'a.b'}]"));
+      assertThat(exported.toJson()).doesNotContain("facetComparison");
+      assertThat(exported.containsKey("emptyNumericPaths")).isFalse();
+      assertThat(BsonDocument.parse(exportMappings(f, indexes.get(1).id()).getMappingsJson()))
+          .isEqualTo(exported);
+    }
+  }
+
+  @Test
+  public void getIndexMappings_unrelatedSortConflict_addsNoFacetColumnMarker() throws Exception {
+    // Both legacy facet spellings survive and share a column. The literal "r.s" string makes
+    // the export declare two types for the numeric sort path.
+    String source =
+        "{sort:{'r.s':1},mappings:{dynamic:{typeSet:'i'},fields:{"
+            + "'a.b':{type:'numberFacet',representation:'int64'},"
+            + "a:{type:'document',fields:{b:{type:'numberFacet',representation:'int64'}}},"
+            + "r:{type:'document',fields:{s:{type:'number'}}}}},"
+            + "typeSets:[{name:'i',types:[{type:'number',representation:'int64'},"
+            + "{type:'string'}]}]}";
+    var docs = List.of("{_id:1,'a.b':5,'r.s':'text',r:{s:1}}", "{_id:2,a:{b:6},r:{s:2}}");
+    String facet = "{type:'number',path:'a.b',boundaries:[-1.0,Infinity,NaN],default:'other'}";
+    var flags = FeatureFlags.withDefaults().enable(Feature.SORTED_INDEX).build();
+    BsonDocument exported;
+    try (var f =
+        new Fixture(
+            StandaloneConfig.development(this.folder.newFolder("sorted").toPath(), 0),
+            new io.grpc.Metadata(),
+            flags,
+            DynamicFeatureFlagRegistry.communityDefault())) {
+      String id = f.create("sorted", source);
+      upsertAll(f, id, docs);
+      assertThat(bucketCounts(facetBuckets(f, "sorted", facet), "count"))
+          .containsExactly(2, 0, 0)
+          .inOrder();
+      exported = BsonDocument.parse(exportMappings(f, id).getDefinitionJson());
+      String replay = f.create("full", exported.toJson());
+      upsertAll(f, replay, docs);
+      assertThat(f.query(replay, "{text:{path:'r.s',query:'text'}}").getArray("results"))
+          .hasSize(1);
+      assertThat(f.query(replay, "{equals:{path:'r.s',value:2}}").getArray("results")).hasSize(1);
+    }
+    assertThat(exported.getDocument("mappings").containsKey("multiColumnFacetPaths")).isFalse();
+
+    exported.remove("sort");
+    assertThat(exported.remove("indexSortSourcePaths"))
+        .isEqualTo(BsonDocument.parse("{'r.s':[['r','s']]}"));
+    Path replayRoot = this.folder.newFolder("mappings-only").toPath();
+    try (var f = new Fixture(replayRoot)) {
+      String id = f.create("replay", exported.toJson());
+      upsertAll(f, id, docs);
+      assertThat(bucketCounts(facetBuckets(f, "replay", facet), "count"))
+          .containsExactly(2, 0, 0)
+          .inOrder();
+    }
+    assertThat(
+            BsonDocument.parse(Files.readString(replayRoot.resolve("indexes.json")))
+                .getInt32("catalogVersion")
+                .getValue())
+        .isEqualTo(7);
+  }
+
+  @Test
+  public void getIndexMappings_facetColumnMarker_onlyWhenReplayWouldReadOneColumnDirectly()
+      throws Exception {
+    // Both legacy spellings survive and keep sharing one facet column.
+    assertReplayNeedsNoColumnMarker(
+        "shared",
+        "{mappings:{dynamic:{typeSet:'i'},fields:{"
+            + "'a.b':{type:'numberFacet',representation:'int64'},"
+            + "a:{type:'document',fields:{b:{type:'numberFacet',representation:'int64'}}}}},"
+            + "typeSets:[{name:'i',types:[{type:'number',representation:'int64'}]}]}",
+        List.of("{_id:1,'a.b':5}", "{_id:2,a:{b:6}}"),
+        "{type:'number',path:'a.b',boundaries:[-1.0,Infinity,NaN],default:'other'%s}",
+        List.of(""),
+        List.of(2, 0, 0),
+        7);
+    // The dynamic double spelling is unobserved. The exported numericComparison keeps the replay's
+    // single int64 column on exact boundary arithmetic.
+    assertReplayNeedsNoColumnMarker(
+        "exact",
+        "{mappings:{dynamic:{typeSet:'d'},fields:{a:{type:'document',fields:{b:["
+            + "{type:'number',representation:'int64'},"
+            + "{type:'numberFacet',representation:'int64'}]}}}},"
+            + "typeSets:[{name:'d',types:[{type:'number'}]}]}",
+        List.of("{_id:1,a:{b:5}}"),
+        "{type:'number',path:'a.b',boundaries:[-1.0,Infinity],default:'other'%s}",
+        List.of("", COUNT_METRIC),
+        List.of(1, 0),
+        6);
+  }
+
+  private void assertReplayNeedsNoColumnMarker(
+      String name,
+      String source,
+      List<String> docs,
+      String facet,
+      List<String> metrics,
+      List<Integer> counts,
+      int replayCatalogVersion)
+      throws Exception {
+    String exported;
+    try (var f = new Fixture(this.folder.newFolder(name + "-source").toPath())) {
+      String id = f.create(name, source);
+      upsertAll(f, id, docs);
+      for (String metric : metrics) {
+        assertWithMessage(name + metric)
+            .that(bucketCounts(facetBuckets(f, name, facet.formatted(metric)), "count", metric))
+            .containsExactlyElementsIn(counts)
+            .inOrder();
+      }
+      exported = exportMappings(f, id).getDefinitionJson();
+    }
+    assertThat(exported).doesNotContain("multiColumnFacetPaths");
+
+    Path replayRoot = this.folder.newFolder(name + "-replay").toPath();
+    try (var f = new Fixture(replayRoot)) {
+      String id = f.create(name, exported);
+      upsertAll(f, id, docs);
+      for (String metric : metrics) {
+        assertWithMessage(name + metric)
+            .that(bucketCounts(facetBuckets(f, name, facet.formatted(metric)), "count", metric))
+            .containsExactlyElementsIn(counts)
+            .inOrder();
+      }
+    }
+    assertThat(
+            BsonDocument.parse(Files.readString(replayRoot.resolve("indexes.json")))
+                .getInt32("catalogVersion")
+                .getValue())
+        .isEqualTo(replayCatalogVersion);
+  }
+
+  private static List<Integer> bucketCounts(BsonArray buckets, String count, String metric) {
+    return bucketCounts(buckets, metric.isEmpty() ? count : "n");
+  }
+
+  @Test
+  public void searchMeta_explicitDefaultFacetComparison_keepsDirectBoundaryArithmetic()
+      throws Exception {
+    // Identical options leave one active int64 column. Naming its default comparison must not
+    // change how either collector encodes a NaN edge.
+    var docs =
+        List.of("{_id:1,'a.b':-1}", "{_id:2,'a.b':-2}", "{_id:3,'a.b':0}", "{_id:4,'a.b':NaN}");
+    String mapping =
+        "{mappings:{fields:{'a.b':[{type:'number',representation:'int64'},"
+            + "{type:'numberFacet',representation:'int64'%s}]}}}";
+    String facet = "{type:'number',path:'a.b',boundaries:[-1.0,NaN],default:'other'%s}";
+    try (var f = new Fixture(data())) {
+      for (String comparison : List.of("", ",facetComparison:'mapped'")) {
+        String name = comparison.isEmpty() ? "implicit" : "explicit";
+        for (var index : createWithReplay(f, name, mapping.formatted(comparison), docs)) {
+          assertThat(bucketCounts(facetBuckets(f, index.name(), facet.formatted("")), "count"))
+              .containsExactly(1, 3)
+              .inOrder();
+          assertFacetRejected(f, index.name(), facet.formatted(COUNT_METRIC), "strictly ascending");
+        }
+      }
+    }
+  }
+
+  @Test
+  public void searchMeta_int64NaNBoundary_keepsEachCollectorsEncoding() throws Exception {
+    try (var f = new Fixture(data())) {
+      var id =
+          f.create("nan-edges", "{mappings:{fields:{n:{type:'number',representation:'int64'}}}}");
+      upsertAll(f, id, List.of("{_id:1,n:-1}", "{_id:2,n:-2}", "{_id:3,n:0}", "{_id:4,n:NaN}"));
+      String nan = "{type:'number',path:'n',boundaries:[-1.0,NaN],default:'other'%s}";
+
+      // The ordinary facet casts a NaN edge to zero. The metric encoder puts NaN below every
+      // int64, so its edges descend.
+      assertThat(bucketCounts(facetBuckets(f, "nan-edges", nan.formatted("")), "count"))
+          .containsExactly(1, 3)
+          .inOrder();
+      assertFacetRejected(f, "nan-edges", nan.formatted(COUNT_METRIC), "strictly ascending");
+      assertBothCollectors(
+          f,
+          "nan-edges",
+          "{type:'number',path:'n',boundaries:[-1,0],default:'other'%s}",
+          List.of(1, 3));
     }
   }
 
@@ -5343,6 +6874,640 @@ public class StandaloneGrpcServerTest {
           List.of("{_id:1,a:{b:9007199254740992.0}}"),
           HIGH_PRECISION_FACET,
           List.of(1, 0));
+    }
+  }
+
+  @Test
+  public void getIndexMappings_explicitRoundedDoublePath_preservesStaticRetries() throws Exception {
+    String definition =
+        "{mappings:{fields:{'a.b':{type:'number'}},roundedDoublePaths:[{path:'a.b'}]},"
+            + "sort:{'a.b':1},indexSortSourcePaths:{'a.b':[['a.b']]}}";
+    try (var f = new Fixture(data())) {
+      String id = f.create("source", definition);
+      String generation = f.ready(id, 1).getGenerationId();
+      f.upsert(id, "{_id:1,'a.b':9007199254740992.0}");
+
+      var exported = assertStaticExportRetry(f, id, generation);
+      var mappings = new RawBsonDocument(exported.toByteArray()).getDocument("mappings");
+      assertThat(mappings.getArray("roundedDoublePaths"))
+          .isEqualTo(BsonArray.parse("[{path:'a.b'}]"));
+      assertThat(hitIds(f.query(id, "{equals:{path:'a.b',value:NumberLong('9007199254740993')}}")))
+          .containsExactly(1);
+
+      var replay = f.create("replay", exported);
+      assertThat(BsonDocument.parse(exportMappings(f, replay).getMappingsJson()))
+          .isEqualTo(mappings);
+    }
+  }
+
+  @Test
+  public void getIndexMappings_explicitEmbeddedRounding_keepsRootFacetPolicySeparate()
+      throws Exception {
+    // Both root spellings share a double column. Only the embedded scope has an explicit
+    // rounding marker, and inferring one at the root would conflict with its exact facet marker.
+    String definition =
+        """
+        {mappings:{fields:{
+          'items.a':{type:'number'},
+          items:[{type:'document',fields:{a:{type:'number',indexIntegers:false}}},
+                 {type:'embeddedDocuments',fields:{a:{type:'number'}}}]},
+          roundedDoublePaths:[{path:'items.a',embeddedRoot:'items'}],
+          exactDoubleFacetPaths:[{path:'items.a'}]}}
+        """;
+    try (var f = new Fixture(data())) {
+      String id = f.create("source", definition);
+      String generation = f.ready(id, 1).getGenerationId();
+
+      String exported = exportMappings(f, id).getDefinitionJson();
+      var retry =
+          f.catalog.updateIndex(
+              UpdateIndexRequest.newBuilder()
+                  .setIndexId(id)
+                  .setExpectedRevision(1)
+                  .setUpdateMode(IndexUpdateMode.INDEX_UPDATE_MODE_REQUIRE_PRESERVE)
+                  .setDefinitionBson(bson(exported))
+                  .build());
+
+      assertThat(retry.getDesiredRevision()).isEqualTo(1);
+      assertThat(retry.getGenerationId()).isEqualTo(generation);
+      var mappings = BsonDocument.parse(exported).getDocument("mappings");
+      assertThat(mappings.getArray("roundedDoublePaths"))
+          .isEqualTo(BsonArray.parse("[{path:'items.a',embeddedRoot:'items'}]"));
+      assertThat(mappings.getArray("exactDoubleFacetPaths"))
+          .isEqualTo(BsonArray.parse("[{path:'items.a'}]"));
+    }
+  }
+
+  @Test
+  public void createIndex_sameDoubleWriterWithoutRedundantBinding_preservesRetries()
+      throws Exception {
+    String definition =
+        """
+        {mappings:{fields:{'a.b':{type:'number',indexIntegers:false},
+          a:{type:'document',fields:{b:{type:'number'}}}}},sort:{'a.b':1},
+          indexSortSourcePaths:{'a.b':[['a','b']]}}
+        """;
+    try (var f = new Fixture(data())) {
+      String id = f.create("doubles", definition);
+      String generation = f.ready(id, 1).getGenerationId();
+      f.upsert(id, "{_id:1,a:{b:7}}");
+
+      String replay = exportMappings(f, id).getDefinitionJson();
+      var exported = BsonDocument.parse(replay);
+      assertThat(exported).doesNotContainKey("indexSortSourcePaths");
+      assertThat(exported.getDocument("mappings")).doesNotContainKey("roundedDoublePaths");
+      assertThat(f.create("doubles", replay)).isEqualTo(id);
+      var retry =
+          f.catalog.updateIndex(
+              UpdateIndexRequest.newBuilder()
+                  .setIndexId(id)
+                  .setExpectedRevision(1)
+                  .setDefinitionBson(bson(replay))
+                  .build());
+
+      assertThat(retry.getDesiredRevision()).isEqualTo(1);
+      assertThat(retry.getGenerationId()).isEqualTo(generation);
+      assertThat(hitIds(f.query(id, "{equals:{path:'a.b',value:7}}"))).containsExactly(1);
+    }
+  }
+
+  @Test
+  public void createIndex_sameSortButDifferentWinningNumericColumn_rejectsRetry() throws Exception {
+    String nested = "r:{type:'document',fields:{o:{type:'number',representation:'int64'}}}";
+    String literal = "'r.o':{type:'number'}";
+    String template = "{mappings:{fields:{%s,%s}},sort:{'r.o':1}}";
+    String doubles = template.formatted(nested, literal);
+    String integers = template.formatted(literal, nested);
+    try (var f = new Fixture(data())) {
+      String id = f.create("ints", integers);
+      String other = f.create("doubles", doubles);
+      assertThat(f.create("ints", integers)).isEqualTo(id);
+      assertThat(f.create("doubles", doubles)).isEqualTo(other);
+      assertThat(
+              assertThrows(StatusRuntimeException.class, () -> f.create("ints", doubles))
+                  .getStatus()
+                  .getCode())
+          .isEqualTo(Status.Code.ALREADY_EXISTS);
+      assertThat(
+              assertThrows(StatusRuntimeException.class, () -> f.create("doubles", integers))
+                  .getStatus()
+                  .getCode())
+          .isEqualTo(Status.Code.ALREADY_EXISTS);
+    }
+  }
+
+  @Test
+  public void getIndexMappings_dynamicAliasGrowth_keepsChildEligibility() throws Exception {
+    for (boolean stored : List.of(true, false)) {
+      String definition =
+          """
+          {mappings:{dynamic:true,fields:{
+            'r.a':{type:'embeddedDocuments',storedSource:%s,fields:{k:{type:'number'}}},
+            r:{type:'document',fields:{a:{type:'embeddedDocuments',storedSource:%s,fields:{k:{type:'number'}}}}},
+            z:{type:'number'}}},storedSource:true,sort:{z:1}}
+          """
+              .formatted(stored, !stored);
+      String child = "{_id:1,z:1,'r.a':[{k:7}]}";
+      String query = "{exists:{path:'r.a.k'},returnScope:{path:'r.a'},returnStoredSource:true}";
+      try (var f = new Fixture(data().resolve(Boolean.toString(stored)))) {
+        String id = f.create("growth", definition);
+        f.upsert(id, child);
+        var small = exportMappings(f, id);
+        assertThat(BsonDocument.parse(small.getMappingsJson()).getDocument("fields")).hasSize(4);
+        String before = f.create("before", small.getDefinitionJson());
+        var extra = BsonDocument.parse("{_id:2,z:2}");
+        IntStream.rangeClosed(1, 16).forEach(i -> extra.put("f" + i, new BsonInt32(i)));
+        f.upsert(id, extra.toJson());
+        var export = exportMappings(f, id);
+        var mappings = BsonDocument.parse(export.getMappingsJson());
+        assertThat(mappings.getDocument("fields")).hasSize(20);
+        assertThat(mappings.getArray("returnScopeSourcePaths"))
+            .isEqualTo(BsonArray.parse("[['r.a']]"));
+        String full = f.create("full", export.getDefinitionJson());
+        String fields =
+            f.create("fields", "{mappings:" + export.getMappingsJson() + ",storedSource:true}");
+        String again = f.create("again", exportMappings(f, full).getDefinitionJson());
+
+        for (String replay : List.of(id, before, full, fields, again)) {
+          f.upsert(replay, child);
+          if (stored) {
+            var rows = f.query(replay, query).getArray("results");
+            assertThat(rows).hasSize(1);
+            assertThat(rows.getFirst().asDocument().getDocument("storedSource"))
+                .isEqualTo(BsonDocument.parse("{k:7}"));
+          } else {
+            assertThat(
+                    assertThrows(StatusRuntimeException.class, () -> f.query(replay, query))
+                        .getStatus()
+                        .getCode())
+                .isEqualTo(Status.Code.INVALID_ARGUMENT);
+            assertThat(
+                    f.query(
+                            replay,
+                            "{embeddedDocument:{path:'r.a',operator:{exists:{path:'r.a.k'}}}}")
+                        .getArray("results"))
+                .hasSize(1);
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  public void getIndexMappings_threeSpellings_preservesSelectedOrderAndIndexesAllValues()
+      throws Exception {
+    String template =
+        """
+        {mappings:{fields:{
+          'p.q.r':{type:'number',representation:'double'},
+          p:{type:'document',fields:{q:{type:'document',fields:{r:{type:'number',representation:'int64'}}}}},
+          'p.q':{type:'document',fields:{r:{type:'date'}}}
+        }},sort:{'p.q.r':1},indexSortSourcePaths:{'p.q.r':%s}}
+        """;
+    String ints = template.formatted("[['p.q.r'],['p','q','r']]");
+    String doubles = template.formatted("[['p','q','r'],['p.q.r']]");
+    var docs =
+        List.of(
+            "{_id:1,'p.q.r':2.5}",
+            "{_id:2,p:{q:{r:1}}}",
+            "{_id:3,'p.q':{r:ISODate('2021-01-01T00:00:00Z')}}");
+    var root = data();
+    var expected = new TreeMap<String, List<String>>();
+    try (var f = new Fixture(root)) {
+      var integer = f.create("integer", ints);
+      var other = f.create("double", doubles);
+      assertThat(
+              assertThrows(StatusRuntimeException.class, () -> f.create("integer", doubles))
+                  .getStatus()
+                  .getCode())
+          .isEqualTo(Status.Code.ALREADY_EXISTS);
+      var change =
+          UpdateIndexRequest.newBuilder()
+              .setIndexId(integer)
+              .setExpectedRevision(1)
+              .setUpdateMode(IndexUpdateMode.INDEX_UPDATE_MODE_REQUIRE_PRESERVE)
+              .setDefinitionBson(bson(doubles))
+              .build();
+      assertThat(
+              assertThrows(StatusRuntimeException.class, () -> f.catalog.updateIndex(change))
+                  .getStatus()
+                  .getCode())
+          .isEqualTo(Status.Code.FAILED_PRECONDITION);
+      for (String id : List.of(integer, other)) {
+        var full = exportMappings(f, id).getDefinitionJson();
+        var copy = f.create("copy-" + id, full);
+        for (var index : List.of(id, copy)) {
+          expected.put(
+              index,
+              id.equals(integer)
+                  ? List.of("$meta/nullness/p.q.r", "$type:int64V2/p.q.r")
+                  : List.of("$type:doubleV2/p.q.r"));
+          upsertAll(f, index, docs);
+          for (String value : List.of("1", "2.5", "ISODate('2021-01-01T00:00:00Z')")) {
+            assertThat(
+                    f.query(index, "{equals:{path:'p.q.r',value:" + value + "}}")
+                        .getArray("results"))
+                .hasSize(1);
+          }
+        }
+      }
+    }
+    try (var files = Files.walk(root)) {
+      var seen = new HashSet<String>();
+      for (var commit :
+          files.filter(p -> p.getFileName().toString().startsWith("segments_")).toList()) {
+        String id = commit.getParent().getFileName().toString().split("_")[0];
+        try (var directory = FSDirectory.open(commit.getParent())) {
+          for (var segment : SegmentInfos.readLatestCommit(directory)) {
+            var fields = segment.info.getIndexSort().getSort();
+            assertThat(Arrays.stream(fields).map(SortField::getField).toList())
+                .isEqualTo(expected.get(id));
+            seen.add(id);
+          }
+        }
+      }
+      assertThat(seen).containsExactlyElementsIn(expected.keySet());
+    }
+  }
+
+  @Test
+  public void getIndexMappings_literalDouble_preservesCommittedInt64Sort() throws Exception {
+    assertInt64Replay("number", "2.5");
+  }
+
+  @Test
+  public void getIndexMappings_literalBoolean_preservesCommittedInt64Sort() throws Exception {
+    assertInt64Replay("boolean", "true");
+  }
+
+  @Test
+  public void getIndexMappings_literalDate_preservesCommittedInt64Sort() throws Exception {
+    assertInt64Replay("date", "ISODate('2021-01-01T00:00:00Z')");
+  }
+
+  private void assertInt64Replay(String type, String value) throws Exception {
+    String definition =
+        "{mappings:{dynamic:{typeSet:'d'},fields:{r:{type:'document',"
+            + "fields:{s:{type:'number',representation:'int64'}}}}},"
+            + "typeSets:[{name:'d',types:[{type:'"
+            + type
+            + "'}]}],sort:{'r.s':1}}";
+    var docs = List.of("{_id:1,r:{s:1}}", "{_id:2,'r.s':" + value + "}");
+    var root = data();
+    String source;
+    String replay;
+    String again;
+    try (var f = new Fixture(root)) {
+      source = f.create("source", definition);
+      upsertAll(f, source, docs);
+      var export = exportMappings(f, source);
+      replay = f.create("replay", export.getDefinitionJson());
+      again = f.create("again", exportMappings(f, replay).getDefinitionJson());
+      upsertAll(f, replay, docs);
+      upsertAll(f, again, docs);
+    }
+    try (var files = Files.walk(root)) {
+      var checked = new HashSet<String>();
+      for (var commit :
+          files.filter(p -> p.getFileName().toString().startsWith("segments_")).toList()) {
+        var path = commit.getParent();
+        try (var directory = FSDirectory.open(path)) {
+          try (var reader = DirectoryReader.open(directory)) {
+            var presence = MultiDocValues.getSortedNumericValues(reader, "$meta/nullness/r.s");
+            var integers = MultiDocValues.getSortedNumericValues(reader, "$type:int64V2/r.s");
+            assertThat(integers.nextDoc()).isLessThan(reader.maxDoc());
+            assertThat(presence.nextDoc()).isEqualTo(integers.docID());
+            assertThat(presence.nextDoc()).isEqualTo(DocIdSetIterator.NO_MORE_DOCS);
+          }
+          for (var segment : SegmentInfos.readLatestCommit(directory)) {
+            var fields = segment.info.getIndexSort().getSort();
+            assertThat(Arrays.stream(fields).map(SortField::getField).toList())
+                .containsExactly("$meta/nullness/r.s", "$type:int64V2/r.s")
+                .inOrder();
+            checked.add(path.getFileName().toString().split("_")[0]);
+          }
+        }
+      }
+      assertThat(checked).containsExactly(source, replay, again);
+    }
+    try (var f = new Fixture(root)) {
+      f.ready(source, 1);
+      f.ready(replay, 1);
+      f.ready(again, 1);
+      assertThat(f.create("replay", exportMappings(f, source).getDefinitionJson()))
+          .isEqualTo(replay);
+      assertThat(f.query(again, "{equals:{path:'r.s',value:1}}").getArray("results")).hasSize(1);
+    }
+  }
+
+  @Test
+  public void getIndexMappings_rawDefinition_appliesLimitOnceToTheRequestedEncoding()
+      throws Exception {
+    try (var f = new Fixture(queryConfigWithLimit(16 * 1024))) {
+      String id = f.create("wide");
+      String name = "x".repeat(11500);
+      var request =
+          GetIndexMappingsRequest.newBuilder().setIndexId(id).setReturnDefinitionBson(true).build();
+      // The response limit is 80 KiB. Five dynamic fields fit once, eight exceed the limit.
+      for (int i = 1; i <= 5; i++) {
+        f.upsert(id, "{_id:" + i + ",'" + name + i + "':true}");
+      }
+      var result = f.catalog.getIndexMappings(request);
+
+      assertThat(result.getDefinitionBson().size()).isGreaterThan(50 * 1024);
+      assertThat(result.getMappingsJson()).isEmpty();
+      assertThat(
+              assertThrows(StatusRuntimeException.class, () -> exportMappings(f, id))
+                  .getStatus()
+                  .getCode())
+          .isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+      for (int i = 6; i <= 8; i++) {
+        f.upsert(id, "{_id:" + i + ",'" + name + i + "':true}");
+      }
+      assertThat(
+              assertThrows(StatusRuntimeException.class, () -> f.catalog.getIndexMappings(request))
+                  .getStatus()
+                  .getCode())
+          .isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+    }
+  }
+
+  @Test
+  public void getIndexMappings_rawDefinition_roundTripsLiteralNamesAndSortOrder() throws Exception {
+    var definition =
+        BsonDocument.parse(
+            "{mappings:{dynamic:true,fields:{'10':{type:'number'},"
+                + "'2':{type:'number'},p:{type:'document',fields:{}}}},sort:{'10':1,'2':-1}}");
+    definition
+        .getDocument("mappings")
+        .getDocument("fields")
+        .getDocument("p")
+        .getDocument("fields")
+        .put("$date", BsonDocument.parse("{type:'number'}"));
+    try (var f = new Fixture(data())) {
+      String source =
+          f.create("source", ByteString.copyFrom(StandaloneDefinitionValidator.encode(definition)));
+      f.upsert(source, "{_id:1,'10':5,'2':4,observed:true}");
+      var response =
+          f.catalog.getIndexMappings(
+              GetIndexMappingsRequest.newBuilder()
+                  .setIndexId(source)
+                  .setReturnDefinitionBson(true)
+                  .build());
+
+      assertThat(response.getDefinitionBson().isEmpty()).isFalse();
+      assertThat(response.getDefinitionJson()).isEmpty();
+      assertThat(response.getMappingsJson()).isEmpty();
+      var raw = new RawBsonDocument(response.getDefinitionBson().toByteArray());
+      assertThat(raw.getDocument("sort").keySet()).containsExactly("10", "2").inOrder();
+      var fields = raw.getDocument("mappings").getDocument("fields");
+      assertThat(fields).containsKey("observed");
+      assertThat(fields.getDocument("p").getDocument("fields")).containsKey("$date");
+      String replay = f.create("replay", response.getDefinitionBson());
+      f.upsert(replay, "{_id:1,observed:true}");
+      assertThat(f.query(replay, "{equals:{path:'observed',value:true}}").getArray("results"))
+          .hasSize(1);
+    }
+  }
+
+  private static final String EMBEDDED_ALIAS_MAPPING =
+      "{mappings:{fields:{z:{type:'number'},%s}},storedSource:true,sort:{z:1}}";
+  private static final String LITERAL_EMBEDDED =
+      "'r.o':{type:'embeddedDocuments',fields:{k:{type:'number'}}}";
+  private static final String NESTED_STORED_EMBEDDED =
+      "r:{type:'document',fields:{o:{type:'embeddedDocuments',storedSource:true,"
+          + "fields:{k:{type:'number'}}}}}";
+  private static final String RETURN_EMBEDDED_ALIAS =
+      "{exists:{path:'r.o.k'},returnScope:{path:'r.o'},returnStoredSource:true}";
+
+  @Test
+  public void getIndex_embeddedAliases_preservesReturnedChildrenInPublishedDefinitions()
+      throws Exception {
+    Path directory = data();
+    String source;
+    String generation;
+    try (var f = new Fixture(directory)) {
+      source =
+          f.create(
+              "original",
+              EMBEDDED_ALIAS_MAPPING.formatted(LITERAL_EMBEDDED + "," + NESTED_STORED_EMBEDDED));
+      var published = f.ready(source, 1);
+      generation = published.getGenerationId();
+      String active = f.create("active", published.getActiveDefinitionBson());
+      String desired = f.create("desired", published.getDesiredDefinitionBson());
+
+      for (String id : List.of(source, active, desired)) {
+        f.upsert(id, "{_id:1,z:1,r:{o:[{k:7}]}}");
+        f.upsert(id, "{_id:2,z:2,'r.o':[{k:8}]}");
+        assertReturnedAliasChildren(f, id);
+      }
+      var retry =
+          f.catalog.updateIndex(
+              UpdateIndexRequest.newBuilder()
+                  .setIndexId(source)
+                  .setExpectedRevision(1)
+                  .setDefinitionBson(published.getActiveDefinitionBson())
+                  .build());
+      assertThat(retry.getDesiredRevision()).isEqualTo(1);
+      assertThat(f.ready(source, 1).getGenerationId()).isEqualTo(generation);
+      f.docs.upsert(
+          UpsertRequest.newBuilder()
+              .setIndexId(source)
+              .setWriteConcern(DocumentWriteConcern.DOCUMENT_WRITE_CONCERN_COMMITTED)
+              .addDocumentsBson(bson("{_id:1,z:1,r:{o:[{k:7}]}}"))
+              .build());
+    }
+    try (var f = new Fixture(directory)) {
+      assertThat(f.ready(source, 1).getGenerationId()).isEqualTo(generation);
+      assertReturnedAliasChildren(f, source);
+    }
+  }
+
+  private static void assertReturnedAliasChildren(Fixture f, String id) throws Exception {
+    var rows = f.query(id, RETURN_EMBEDDED_ALIAS).getArray("results");
+    var storedByRoot =
+        rows.stream()
+            .map(BsonValue::asDocument)
+            .collect(
+                java.util.stream.Collectors.toMap(
+                    row -> row.getInt32("$searchRootDocumentId").getValue(),
+                    row -> row.getDocument("storedSource")));
+    assertThat(storedByRoot).containsExactly(1, BsonDocument.parse("{k:7}"), 2, new BsonDocument());
+  }
+
+  @Test
+  public void getIndexMappings_explicitScopeSelections_preserveStaticRetriesAcrossRestart()
+      throws Exception {
+    String mapping =
+        "{mappings:{fields:{"
+            + LITERAL_EMBEDDED
+            + ","
+            + NESTED_STORED_EMBEDDED
+            + ",'u.v':{type:'embeddedDocuments'},"
+            + "u:{type:'document',fields:{v:{type:'embeddedDocuments'}}}},"
+            + "returnScopeSourcePaths:%s},storedSource:true}";
+    // The nested r.o already wins registration. The second alias tests explicit selection order.
+    String selections = "[['u.v'],['r','o']]";
+    String opposite = mapping.formatted("[['u.v'],['r.o']]");
+    Path root = data();
+    String id;
+    String generation;
+    try (var f = new Fixture(root)) {
+      id = f.create("source", mapping.formatted(selections));
+      generation = f.ready(id, 1).getGenerationId();
+      f.docs.upsert(
+          UpsertRequest.newBuilder()
+              .setIndexId(id)
+              .setWriteConcern(DocumentWriteConcern.DOCUMENT_WRITE_CONCERN_COMMITTED)
+              .addDocumentsBson(bson("{_id:1,r:{o:[{k:7}]}}"))
+              .addDocumentsBson(bson("{_id:2,'r.o':[{k:8}]}"))
+              .build());
+
+      var exported = assertStaticExportRetry(f, id, generation);
+      assertReturnedAliasChildren(f, id);
+      var replay = f.create("replay", exported);
+      assertThat(
+              BsonDocument.parse(exportMappings(f, replay).getMappingsJson())
+                  .getArray("returnScopeSourcePaths"))
+          .isEqualTo(BsonArray.parse(selections));
+
+      var rejects = f.create("rejects", opposite);
+      var rejectedExport = exportMappings(f, rejects).getDefinitionJson();
+      assertThat(f.create("rejects", rejectedExport)).isEqualTo(rejects);
+      f.upsert(rejects, "{_id:1,r:{o:[{k:7}]}}");
+      assertThat(
+              assertThrows(
+                      StatusRuntimeException.class, () -> f.query(rejects, RETURN_EMBEDDED_ALIAS))
+                  .getStatus()
+                  .getCode())
+          .isEqualTo(Status.Code.INVALID_ARGUMENT);
+      assertThat(
+              assertThrows(StatusRuntimeException.class, () -> f.create("source", rejectedExport))
+                  .getStatus()
+                  .getCode())
+          .isEqualTo(Status.Code.ALREADY_EXISTS);
+      var changed =
+          UpdateIndexRequest.newBuilder()
+              .setIndexId(id)
+              .setExpectedRevision(1)
+              .setUpdateMode(IndexUpdateMode.INDEX_UPDATE_MODE_REQUIRE_PRESERVE)
+              .setDefinitionBson(bson(rejectedExport))
+              .build();
+      assertThat(
+              assertThrows(StatusRuntimeException.class, () -> f.catalog.updateIndex(changed))
+                  .getStatus()
+                  .getCode())
+          .isEqualTo(Status.Code.FAILED_PRECONDITION);
+    }
+    try (var f = new Fixture(root)) {
+      assertStaticExportRetry(f, id, generation);
+      assertReturnedAliasChildren(f, id);
+    }
+  }
+
+  private static ByteString assertStaticExportRetry(Fixture f, String id, String generation)
+      throws Exception {
+    assertThat(f.ready(id, 1).getGenerationId()).isEqualTo(generation);
+    var exported =
+        f.catalog
+            .getIndexMappings(
+                GetIndexMappingsRequest.newBuilder()
+                    .setIndexId(id)
+                    .setReturnDefinitionBson(true)
+                    .build())
+            .getDefinitionBson();
+
+    assertThat(f.create("source", exported)).isEqualTo(id);
+    var retry =
+        f.catalog.updateIndex(
+            UpdateIndexRequest.newBuilder()
+                .setIndexId(id)
+                .setExpectedRevision(1)
+                .setDefinitionBson(exported)
+                .build());
+    assertThat(retry.getDesiredRevision()).isEqualTo(1);
+    assertThat(retry.getGenerationId()).isEqualTo(generation);
+    return exported;
+  }
+
+  @Test
+  public void getIndexMappings_staticEmbeddedAliases_preservesEligibleAndIneligibleScopes()
+      throws Exception {
+    try (var f = new Fixture(data())) {
+      String accepts =
+          f.create(
+              "accepts",
+              EMBEDDED_ALIAS_MAPPING.formatted(LITERAL_EMBEDDED + "," + NESTED_STORED_EMBEDDED));
+      String rejects =
+          f.create(
+              "rejects",
+              EMBEDDED_ALIAS_MAPPING.formatted(NESTED_STORED_EMBEDDED + "," + LITERAL_EMBEDDED));
+      var accepted = exportMappings(f, accepts);
+      var rejected = exportMappings(f, rejects);
+      String acceptedFull = f.create("accepted-full", accepted.getDefinitionJson());
+      String rejectedFull = f.create("rejected-full", rejected.getDefinitionJson());
+      String acceptedMappings =
+          f.create(
+              "accepted-mappings",
+              "{mappings:" + accepted.getMappingsJson() + ",storedSource:true}");
+      String rejectedMappings =
+          f.create(
+              "rejected-mappings",
+              "{mappings:" + rejected.getMappingsJson() + ",storedSource:true}");
+
+      for (String id : List.of(accepts, acceptedFull, acceptedMappings)) {
+        f.upsert(id, "{_id:1,z:1,r:{o:[{k:7}]}}");
+        f.upsert(id, "{_id:2,z:2,'r.o':[{k:8}]}");
+        assertReturnedAliasChildren(f, id);
+      }
+      for (String id : List.of(rejects, rejectedFull, rejectedMappings)) {
+        f.upsert(id, "{_id:1,z:1,r:{o:[{k:7}]}}");
+        assertThat(
+                assertThrows(StatusRuntimeException.class, () -> f.query(id, RETURN_EMBEDDED_ALIAS))
+                    .getStatus()
+                    .getCode())
+            .isEqualTo(Status.Code.INVALID_ARGUMENT);
+        assertThat(
+                f.query(id, "{embeddedDocument:{path:'r.o',operator:{exists:{path:'r.o.k'}}}}")
+                    .getArray("results"))
+            .hasSize(1);
+      }
+    }
+  }
+
+  @Test
+  public void createIndex_sameNameWithOppositeScopeEligibility_rejectsDifferentDefinition()
+      throws Exception {
+    try (var f = new Fixture(data())) {
+      var accepts =
+          EMBEDDED_ALIAS_MAPPING.formatted(LITERAL_EMBEDDED + "," + NESTED_STORED_EMBEDDED);
+      var rejects =
+          EMBEDDED_ALIAS_MAPPING.formatted(NESTED_STORED_EMBEDDED + "," + LITERAL_EMBEDDED);
+      String acceptingId = f.create("accepts", accepts);
+      String rejectingId = f.create("rejects", rejects);
+      f.upsert(acceptingId, "{_id:1,z:1,r:{o:[{k:7}]}}");
+      f.upsert(rejectingId, "{_id:1,z:1,r:{o:[{k:7}]}}");
+
+      assertThat(f.query(acceptingId, RETURN_EMBEDDED_ALIAS).getArray("results")).hasSize(1);
+      assertThat(
+              assertThrows(
+                      StatusRuntimeException.class,
+                      () -> f.query(rejectingId, RETURN_EMBEDDED_ALIAS))
+                  .getStatus()
+                  .getCode())
+          .isEqualTo(Status.Code.INVALID_ARGUMENT);
+      assertThat(f.create("accepts", accepts)).isEqualTo(acceptingId);
+      assertThat(f.create("rejects", rejects)).isEqualTo(rejectingId);
+      assertThat(
+              assertThrows(StatusRuntimeException.class, () -> f.create("accepts", rejects))
+                  .getStatus()
+                  .getCode())
+          .isEqualTo(Status.Code.ALREADY_EXISTS);
+      assertThat(
+              assertThrows(StatusRuntimeException.class, () -> f.create("rejects", accepts))
+                  .getStatus()
+                  .getCode())
+          .isEqualTo(Status.Code.ALREADY_EXISTS);
     }
   }
 
@@ -5460,6 +7625,89 @@ public class StandaloneGrpcServerTest {
         assertThat(hits.getFirst().asDocument().getArray("$searchHighlights")).isNotEmpty();
         assertThat(f.query(replay, query).getArray("results")).isEqualTo(hits);
       }
+    }
+  }
+
+  @Test
+  public void getIndexMappings_missingModernNumber_preservesScoreAndMetricEligibility()
+      throws Exception {
+    String fields =
+        "{tag:{type:'string'},group:{type:'number'},a:{type:'document',"
+            + "fields:{b:[{type:'numberFacet'},{type:'token'}]}}}";
+    String score =
+        "{text:{path:'tag',query:'all',score:{function:{path:{value:'a.b',undefined:7}}}}}";
+    String group =
+        "{type:'number',path:'group',boundaries:[0,2],aggregations:{"
+            + "total:{type:'sum',path:'a.b'},mean:{type:'avg',path:'a.b'},"
+            + "lo:{type:'min',path:'a.b'},hi:{type:'max',path:'a.b'},"
+            + "firstValue:{type:'first',path:'a.b'},lastValue:{type:'last',path:'a.b'}}}";
+    String count = "{type:'number',path:'a.b',boundaries:[0,4],aggregations:{n:{type:'count'}}}";
+    String doc = "{_id:1,tag:'all',group:1,a:{b:3}}";
+    Path root = data();
+    String source;
+    String replay;
+    String control;
+    String exported;
+    try (var f = new Fixture(root)) {
+      source =
+          f.create("source", "{storedSource:true,mappings:{dynamic:true,fields:" + fields + "}}");
+      f.upsert(source, doc);
+      exported = exportMappings(f, source).getDefinitionJson();
+      replay = f.create("replay", exported);
+      f.upsert(replay, doc);
+      control = f.create("control", "{storedSource:true,mappings:{fields:" + fields + "}}");
+      f.upsert(control, doc);
+    }
+
+    try (var f = new Fixture(root)) {
+      for (var entry : List.of(Map.entry("source", source), Map.entry("replay", replay))) {
+        assertThat(
+                f.query(entry.getValue(), score)
+                    .getArray("results")
+                    .getFirst()
+                    .asDocument()
+                    .getNumber("$searchScore")
+                    .doubleValue())
+            .isEqualTo(7);
+        assertThat(
+                facetBuckets(f, entry.getKey(), count)
+                    .getFirst()
+                    .asDocument()
+                    .getNumber("n")
+                    .intValue())
+            .isEqualTo(1);
+        var bucket = facetBuckets(f, entry.getKey(), group).getFirst().asDocument();
+        assertThat(bucket.getNumber("total").doubleValue()).isEqualTo(0);
+        for (String name : List.of("mean", "lo", "hi", "firstValue", "lastValue")) {
+          assertThat(bucket.get(name)).isEqualTo(BsonNull.VALUE);
+        }
+        String stored =
+            "{index:'%s',returnStoredSource:true,facet:{facets:{result:%s}}}"
+                .formatted(entry.getKey(), group);
+        var storedBucket =
+            metadata(f.queries.searchMeta(metaRequest(stored)))
+                .getDocument("facet")
+                .getDocument("result")
+                .getArray("buckets")
+                .getFirst()
+                .asDocument();
+        assertThat(storedBucket.get("firstValue")).isEqualTo(new BsonInt32(3));
+        assertThat(storedBucket.get("lastValue")).isEqualTo(new BsonInt32(3));
+      }
+      assertThat(BsonDocument.parse(exportMappings(f, replay).getDefinitionJson()))
+          .isEqualTo(BsonDocument.parse(exported));
+      assertThrows(StatusRuntimeException.class, () -> f.query(control, score));
+      assertThrows(StatusRuntimeException.class, () -> facetBuckets(f, "control", count));
+      assertThrows(StatusRuntimeException.class, () -> facetBuckets(f, "control", group));
+      for (var entry : List.of(Map.entry("source", source), Map.entry("replay", replay))) {
+        f.upsert(entry.getValue(), "{_id:3,tag:'all',group:1,a:{b:'word'}}");
+        var metrics = facetBuckets(f, entry.getKey(), group).getFirst().asDocument();
+        assertThat(metrics.getString("lo").getValue()).isEqualTo("word");
+        assertThat(metrics.getString("hi").getValue()).isEqualTo("word");
+        assertThat(metrics.getNumber("total").doubleValue()).isEqualTo(0);
+      }
+      f.upsert(replay, "{_id:2,tag:'all',group:1,'a.b':8}");
+      assertThat(hitIds(f.query(replay, "{equals:{path:'a.b',value:8}}"))).isEmpty();
     }
   }
 
@@ -5626,6 +7874,110 @@ public class StandaloneGrpcServerTest {
   }
 
   @Test
+  public void search_mixedIndexSortWithMissingLast_drainsAllRowsInLogicalOrder() throws Exception {
+    try (var f = new Fixture(data())) {
+      String index =
+          f.create(
+              "mixed-missing",
+              """
+              {mappings:{fields:{_id:{type:'number'},k:[{type:'number'},{type:'boolean'}]}},sort:{k:1}}
+              """);
+      var write =
+          UpsertRequest.newBuilder()
+              .setIndexId(index)
+              .setWriteConcern(DocumentWriteConcern.DOCUMENT_WRITE_CONCERN_VISIBLE);
+      for (int id = 1; id <= 450; id++) {
+        write.addDocumentsBson(bson("{_id:%d}".formatted(id)));
+      }
+      write.addDocumentsBson(bson("{_id:451,k:true}"));
+      for (int id = 452; id <= 900; id++) {
+        write.addDocumentsBson(bson("{_id:%d,k:%d}".formatted(id, id - 460)));
+      }
+      assertThat(f.docs.upsert(write.build()).getIndexedCount()).isEqualTo(900);
+      var search =
+          QueryRequest.newBuilder()
+              .setIndexId(index)
+              .setQueryBson(bson("{exists:{path:'_id'},sort:{k:{order:1,noData:'highest'}}}"));
+      var all = f.queries.search(search.setBatchSize(901).build());
+      var expectedIds = IntStream.rangeClosed(1, 900).boxed().toList();
+      var allIds = hitIds(new RawBsonDocument(all.getBatchBson().toByteArray()));
+      assertThat(allIds).containsExactlyElementsIn(expectedIds);
+      assertThat(allIds.getFirst()).isEqualTo(452);
+
+      @Var var page = f.queries.search(search.setBatchSize(1).build());
+      var ids = new ArrayList<>(hitIds(new RawBsonDocument(page.getBatchBson().toByteArray())));
+      assertThat(ids).containsExactly(452);
+      assertThat(page.getCursorId()).isNotEqualTo(0);
+      for (int i = 0; page.getCursorId() != 0 && i < 10; i++) {
+        page =
+            f.queries.getMore(
+                GetMoreRequest.newBuilder()
+                    .setCursorId(page.getCursorId())
+                    .setBatchSize(100)
+                    .build());
+        ids.addAll(hitIds(new RawBsonDocument(page.getBatchBson().toByteArray())));
+      }
+
+      assertThat(page.getCursorId()).isEqualTo(0);
+      assertThat(ids).containsExactlyElementsIn(expectedIds);
+      assertThat(ids.subList(0, 449))
+          .containsExactlyElementsIn(IntStream.rangeClosed(452, 900).boxed().toList())
+          .inOrder();
+      assertThat(ids.get(449)).isEqualTo(451);
+    }
+  }
+
+  @Test
+  public void search_mixedIndexSortWithReturnScope_ordersByChildKeys() throws Exception {
+    try (var f = new Fixture(data())) {
+      String index =
+          f.create(
+              "mixed-children",
+              """
+              {mappings:{fields:{'r.k':[{type:'number'},{type:'boolean'}],
+                r:{type:'embeddedDocuments',storedSource:true,
+                  fields:{k:[{type:'number'},{type:'boolean'}],id:{type:'number'}}}}},
+                storedSource:true,sort:{'r.k':1}}
+              """);
+      var write =
+          UpsertRequest.newBuilder()
+              .setIndexId(index)
+              .setWriteConcern(DocumentWriteConcern.DOCUMENT_WRITE_CONCERN_VISIBLE);
+      for (int id = 1; id <= 900; id++) {
+        String rootKey = id == 900 ? "true" : Integer.toString(id);
+        String childKey = id == 899 ? "true" : Integer.toString(-id);
+        write.addDocumentsBson(
+            bson("{_id:%d,'r.k':%s,r:[{id:%d,k:%s}]}".formatted(id, rootKey, id, childKey)));
+      }
+      assertThat(f.docs.upsert(write.build()).getIndexedCount()).isEqualTo(900);
+      String query =
+          "{exists:{path:'r.id'},returnScope:{path:'r'},returnStoredSource:true,sort:{'r.k':%d}}";
+      var search = QueryRequest.newBuilder().setIndexId(index).setBatchSize(1);
+      var descending = f.queries.search(search.setQueryBson(bson(query.formatted(-1))).build());
+      var highest =
+          new RawBsonDocument(descending.getBatchBson().toByteArray())
+              .getArray("results")
+              .get(0)
+              .asDocument();
+      assertThat(highest.getDocument("storedSource"))
+          .isEqualTo(BsonDocument.parse("{id:899,k:true}"));
+      assertThat(highest.getDocument("$searchSortValues").getBoolean("_0").getValue()).isTrue();
+
+      var ascending = f.queries.search(search.setQueryBson(bson(query.formatted(1))).build());
+      var lowest =
+          new RawBsonDocument(ascending.getBatchBson().toByteArray())
+              .getArray("results")
+              .get(0)
+              .asDocument();
+
+      assertThat(lowest.getDocument("storedSource"))
+          .isEqualTo(BsonDocument.parse("{id:900,k:-900}"));
+      assertThat(lowest.getDocument("$searchSortValues").getNumber("_0").doubleValue())
+          .isEqualTo(-900);
+    }
+  }
+
+  @Test
   public void search_mixedNumericSort_comparesPrimaryKeyBeforeTiebreaker() throws Exception {
     try (var f = new Fixture(data())) {
       var orders = new ArrayList<List<Integer>>();
@@ -5666,6 +8018,163 @@ public class StandaloneGrpcServerTest {
           BsonDocument.parse("{lo:9007199254740992.0,hi:NumberLong('9007199254740993')}");
       assertThat(actual).containsExactly(expected, expected).inOrder();
     }
+  }
+
+  @Test
+  public void search_twoScalarNumericSpellings_matchOnlyTheFirstScalarAcrossReplayAndRestart()
+      throws Exception {
+    Path root = data();
+    String source;
+    String replay;
+    var docs =
+        List.of(
+            "{_id:1,'a.b':1.5,a:{b:10.0}}",
+            "{_id:2,a:{b:10.0},'a.b':1.5}",
+            "{_id:3,'a.b':1.5}",
+            "{_id:4,a:{b:[10.0]}}");
+    try (var f = new Fixture(root)) {
+      source =
+          f.create(
+              "first-scalar",
+              "{mappings:{dynamic:{typeSet:'ints'}},typeSets:[{name:'ints',types:["
+                  + "{type:'number',representation:'int64'}]}]}");
+      upsertAll(f, source, docs);
+      replay = f.create("first-scalar-replay", exportMappings(f, source).getDefinitionJson());
+      upsertAll(f, replay, docs);
+    }
+    // Both spellings share one scalar lookup field, which keeps the first value in BSON order.
+    try (var reopened = new Fixture(root)) {
+      for (String id : List.of(source, replay)) {
+        reopened.ready(id, 1);
+        for (String op : List.of("equals:{value:10", "in:{value:[10]", "range:{gte:10,lte:10")) {
+          assertWithMessage(id + " " + op)
+              .that(hitIds(reopened.query(id, "{" + op + ",path:'a.b'}}")))
+              .containsExactly(2, 4);
+        }
+        assertThat(hitIds(reopened.query(id, "{in:{path:'a.b',value:[1]}}"))).containsExactly(1, 3);
+        assertThat(hitIds(reopened.query(id, "{equals:{path:'a.b',value:1.5}}"))).isEmpty();
+      }
+    }
+  }
+
+  @Test
+  public void search_scalarAliasesInOneDocument_matchBothDatesOnlyWithNumericV2Semantics()
+      throws Exception {
+    var flags = DynamicFeatureFlagRegistry.communityDefault();
+    try (var f =
+        new Fixture(
+            StandaloneConfig.development(data(), 0),
+            new io.grpc.Metadata(),
+            FeatureFlags.withDefaults().enable(Feature.SORTED_INDEX).build(),
+            flags)) {
+      String mapping = "{%smappings:{fields:{'a.b':%s,a:{type:'document',fields:{b:%s}}}}}";
+      String date = "{type:'date'}";
+      String number = "{type:'number',representation:'int64'}";
+      var dates = f.create("dates", mapping.formatted("", date, date));
+      f.upsert(
+          dates,
+          "{_id:1,'a.b':{$date:'2025-06-01T00:00:00Z'},a:{b:{$date:'2026-06-01T00:00:00Z'}}}");
+      // The numeric path is also the primary index sort, whose column holds both values.
+      var numbers = f.create("numbers", mapping.formatted("sort:{'a.b':1},", number, number));
+      f.upsert(numbers, "{_id:1,'a.b':1,a:{b:10}}");
+      var lookups =
+          List.of(
+              "{equals:{path:'a.b',value:%1$s}}",
+              "{in:{path:'a.b',value:[%1$s]}}", "{range:{path:'a.b',gte:%1$s,lte:%1$s}}");
+      String secondDate = "{$date:'2026-06-01T00:00:00Z'}";
+
+      for (String lookup : lookups) {
+        assertWithMessage(lookup)
+            .that(hitIds(f.query(dates, lookup.formatted(secondDate))))
+            .isEmpty();
+        assertWithMessage(lookup).that(hitIds(f.query(numbers, lookup.formatted("10")))).isEmpty();
+      }
+      flags.updateDynamicFeatureFlags(
+          List.of(
+              enabledFlag(DynamicFeatureFlags.NUMERIC_V2_SEMANTICS),
+              enabledFlag(DynamicFeatureFlags.INDEX_SORT_RANGE_QUERY_OPTIMIZATION_ENABLED)));
+      for (String lookup : lookups) {
+        assertWithMessage(lookup)
+            .that(hitIds(f.query(dates, lookup.formatted(secondDate))))
+            .containsExactly(1);
+        assertWithMessage(lookup).that(hitIds(f.query(numbers, lookup.formatted("10")))).isEmpty();
+        assertWithMessage(lookup)
+            .that(hitIds(f.query(numbers, lookup.formatted("1"))))
+            .containsExactly(1);
+      }
+    }
+  }
+
+  @Test
+  public void search_scalarNumericLookupKeys_matchArrayLookupKeysAtPrecisionLimits()
+      throws Exception {
+    var values =
+        List.of(
+            "-0.0",
+            "0.0",
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "1.5",
+            "NumberLong('9007199254740991')",
+            "NumberLong('9007199254740993')",
+            "NumberLong('-9223372036854775808')",
+            "NumberLong('9223372036854775807')");
+    try (var f = new Fixture(data())) {
+      for (String representation : List.of("int64", "double")) {
+        String number = "{type:'number',representation:'" + representation + "'}";
+        var id =
+            f.create(
+                representation,
+                "{mappings:{fields:{'a.b':%s,a:{type:'document',fields:{b:%s}},control:%s}}}"
+                    .formatted(number, number, number));
+        for (int i = 0; i < values.size(); i++) {
+          String value = values.get(i);
+          f.upsert(id, "{_id:%d,a:{b:%s},control:[%s]}".formatted(i, value, value));
+        }
+        for (String value : values) {
+          for (String op :
+              List.of(
+                  "equals:{value:" + value,
+                  "in:{value:[" + value + "]",
+                  "range:{gte:" + value + ",lte:" + value)) {
+            String query = "{" + op + ",path:'%s'}}";
+            assertWithMessage(representation + " " + op)
+                .that(hitIds(f.query(id, query.formatted("a.b"))))
+                .containsExactlyElementsIn(hitIds(f.query(id, query.formatted("control"))));
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  public void getIndexMappings_staticNumericAliases_replayFirstScalarLookupAndCatalogVersion()
+      throws Exception {
+    Path root = data();
+    String schema =
+        "{mappings:{fields:{'a.b':{type:'number'},a:{type:'document',"
+            + "fields:{b:{type:'number'}}}}}}";
+    String doc = "{_id:1,'a.b':1,a:{b:10}}";
+    try (var f = new Fixture(root)) {
+      String source = f.create("aliases", schema);
+      f.upsert(source, doc);
+      var frozen = exportMappings(f, source).getDefinitionJson();
+      String replay = f.create("aliases-replay", frozen);
+      f.upsert(replay, doc);
+
+      for (String index : List.of(source, replay)) {
+        assertThat(hitIds(f.query(index, "{equals:{path:'a.b',value:1}}"))).containsExactly(1);
+        assertThat(hitIds(f.query(index, "{equals:{path:'a.b',value:10}}"))).isEmpty();
+      }
+      assertThat(BsonDocument.parse(exportMappings(f, replay).getDefinitionJson()))
+          .isEqualTo(BsonDocument.parse(frozen));
+    }
+    assertThat(
+            BsonDocument.parse(Files.readString(root.resolve("indexes.json")))
+                .getInt32("catalogVersion")
+                .getValue())
+        .isEqualTo(6);
   }
 
   private static String exactVectorQuery(String path, String vector) {
@@ -6138,7 +8647,7 @@ public class StandaloneGrpcServerTest {
                       auto ? ExplainVerbosity.EXPLAIN_VERBOSITY_EXECUTION_STATS.getNumber() : 0)
                   .build();
           @Var var page = vectorStage ? f.queries.vectorSearch(request) : f.queries.search(request);
-          var seen = new java.util.HashSet<org.bson.BsonValue>();
+          var seen = new HashSet<org.bson.BsonValue>();
           @Var int pages = 0;
           while (true) {
             var results =
@@ -8939,6 +11448,184 @@ public class StandaloneGrpcServerTest {
     return ByteString.copyFrom(StandaloneDefinitionValidator.encode(BsonDocument.parse(json)));
   }
 
+  @Test
+  public void search_physicalSortWithBooleanAlias_ordersBySelectedBsonKey() throws Exception {
+    try (var f = new Fixture(data())) {
+      var index =
+          f.create(
+              "mixed-alias",
+              """
+              {mappings:{dynamic:{typeSet:'d'},fields:{_id:{type:'number'},
+                r:{type:'document',fields:{s:{type:'number',representation:'int64'}}}}},
+               typeSets:[{name:'d',types:[{type:'boolean'}]}],sort:{'r.s':1}}
+              """);
+      upsertAll(
+          f,
+          index,
+          List.of("{_id:1,r:{s:-3}}", "{_id:2,'r.s':false}", "{_id:3,r:{s:2}}", "{_id:4}"));
+
+      // Adding a tie-breaker changes prefix eligibility and masks the bug.
+      assertThat(hitIds(f.query(index, "{exists:{path:'_id'},sort:{'r.s':1}}")))
+          .containsExactly(4, 1, 3, 2)
+          .inOrder();
+      assertThat(hitIds(f.query(index, "{exists:{path:'_id'},sort:{'r.s':-1}}")))
+          .containsExactly(2, 3, 1, 4)
+          .inOrder();
+      assertThat(
+              hitIds(
+                  f.query(index, "{exists:{path:'_id'},sort:{'r.s':{order:1,noData:'highest'}}}")))
+          .containsExactly(1, 3, 2, 4)
+          .inOrder();
+    }
+  }
+
+  @Test
+  public void search_compoundIndexSort_selectsNullFromArrayBeforeBreakingTies() throws Exception {
+    try (var f = new Fixture(data())) {
+      checkNullArrayOrder(f, "int64", "{type:'number',representation:'int64'}", "10", "-1", "2");
+      checkNullArrayOrder(
+          f, "dates", "{type:'date'}", "new Date(10)", "new Date(-1)", "new Date(2)");
+    }
+  }
+
+  private static void checkNullArrayOrder(
+      Fixture f, String name, String type, String large, String small, String middle)
+      throws Exception {
+    String mapping = "{fields:{_id:{type:'number'},k:%s,j:{type:'number'}}}".formatted(type);
+    String unsorted = f.create(name + "-control", "{mappings:" + mapping + "}");
+    String sorted = f.create(name, "{mappings:" + mapping + ",sort:{k:1,j:1}}");
+    String partitioned =
+        f.create(name + "-split", "{numPartitions:2,mappings:" + mapping + ",sort:{k:1,j:1}}");
+    for (String id : List.of(unsorted, sorted, partitioned)) {
+      upsertAll(
+          f,
+          id,
+          List.of(
+              "{_id:1,k:[null,%s],j:-8}".formatted(large),
+              "{_id:2,j:1}",
+              "{_id:3,k:%s,j:2}".formatted(small),
+              "{_id:4,k:%s,j:0}".formatted(middle),
+              "{_id:5,k:null,j:-4}"));
+      assertThat(hitIds(f.query(id, "{exists:{path:'_id'},sort:{k:1,j:1}}")))
+          .containsExactly(1, 5, 2, 3, 4)
+          .inOrder();
+      assertThat(hitIds(f.query(id, "{exists:{path:'_id'},sort:{k:-1,j:-1}}")))
+          .containsExactly(1, 4, 3, 2, 5)
+          .inOrder();
+      assertThat(
+              hitIds(f.query(id, "{exists:{path:'_id'},sort:{k:{order:1,noData:'highest'},j:1}}")))
+          .containsExactly(3, 4, 1, 5, 2)
+          .inOrder();
+      assertThat(
+              hitIds(f.query(id, "{exists:{path:'_id'},sort:{k:{order:-1,noData:'highest'},j:1}}")))
+          .containsExactly(1, 5, 2, 4, 3)
+          .inOrder();
+    }
+  }
+
+  @Test
+  public void search_userFieldNamedLikeNullness_retainsEveryPublicSortKey() throws Exception {
+    try (var f = new Fixture(data())) {
+      var index =
+          f.create(
+              "reserved",
+              """
+              {mappings:{fields:{_id:{type:'number'},x:{type:'number',representation:'int64'},
+                '$meta/nullness/x':[{type:'number'},{type:'boolean'}]}},sort:{x:1}}
+              """);
+      upsertAll(
+          f,
+          index,
+          List.of(
+              "{_id:1,x:4,'$meta/nullness/x':false}",
+              "{_id:2,x:3,'$meta/nullness/x':-1}",
+              "{_id:3,x:2}"));
+
+      var single = f.query(index, "{exists:{path:'_id'},sort:{'$meta/nullness/x':1}}");
+      assertThat(hitIds(single)).containsExactly(3, 2, 1).inOrder();
+      var keys =
+          single.getArray("results").stream()
+              .map(hit -> hit.asDocument().getDocument("$searchSortValues"))
+              .toList();
+      assertThat(keys)
+          .containsExactly(
+              BsonDocument.parse("{_0:{$minKey:1}}"),
+              BsonDocument.parse("{_0:-1.0}"),
+              BsonDocument.parse("{_0:false}"))
+          .inOrder();
+      var both = f.query(index, "{exists:{path:'_id'},sort:{'$meta/nullness/x':1,x:1}}");
+      assertThat(both.getArray("results").getLast().asDocument().getDocument("$searchSortValues"))
+          .isEqualTo(new BsonDocument("_0", BsonBoolean.FALSE).append("_1", new BsonInt64(4)));
+    }
+  }
+
+  @Test
+  public void searchMeta_disjointPartitionTypes_mergesFirstAndLastUsingBsonOrder()
+      throws Exception {
+    assertThat(sortTestPartition(1)).isNotEqualTo(sortTestPartition(3));
+    assertThat(sortTestPartition(1)).isEqualTo(sortTestPartition(2));
+    try (var f = new Fixture(data())) {
+      checkPartitionWinners(f, "one", 1, 1, 3, "false", "");
+      checkPartitionWinners(f, "strings", 2, 1, 3, "'z'", "");
+      checkPartitionWinners(f, "split", 2, 1, 3, "false", "");
+      checkPartitionWinners(f, "swapped", 2, 3, 1, "false", "");
+      checkPartitionWinners(f, "sorted", 2, 1, 3, "false", ",sort:{k:1}");
+      checkPartitionWinners(f, "empty", 2, 1, 2, "false", ",sort:{k:1}");
+    }
+  }
+
+  private static int sortTestPartition(int id) {
+    var encoded = LuceneDocumentIdEncoder.encodeDocumentId(new BsonInt32(id));
+    return MultiLuceneIndexWriter.getIndexPartitionId(new BytesRef(encoded), 2);
+  }
+
+  private static void checkPartitionWinners(
+      Fixture f,
+      String name,
+      int partitions,
+      int firstId,
+      int lastId,
+      String lastKey,
+      String physical)
+      throws Exception {
+    var id =
+        f.create(
+            name,
+            """
+            {numPartitions:%d,storedSource:true,mappings:{fields:{_id:{type:'number'},
+              k:[{type:'token'},{type:'boolean'}],tag:{type:'token'}}}%s}
+            """
+                .formatted(partitions, physical));
+    upsertAll(
+        f,
+        id,
+        List.of(
+            "{_id:%d,k:'a',tag:'A'}".formatted(firstId),
+            "{_id:%d,k:%s,tag:'B'}".formatted(lastId, lastKey)));
+
+    assertThat(hitIds(f.query(id, "{exists:{path:'_id'},sort:{k:1}}")))
+        .containsExactly(firstId, lastId)
+        .inOrder();
+    var query =
+        """
+        {index:'%s',sort:{k:%d},facet:{facets:{group:{type:'number',path:'_id',boundaries:[0,100],
+          aggregations:{first:{type:'first',path:'tag'},last:{type:'last',path:'tag'}}}}}}
+        """;
+    assertThat(firstLastBucket(f, query.formatted(name, 1)))
+        .isEqualTo(BsonDocument.parse("{_id:0,first:'A',last:'B'}"));
+    assertThat(firstLastBucket(f, query.formatted(name, -1)))
+        .isEqualTo(BsonDocument.parse("{_id:0,first:'B',last:'A'}"));
+  }
+
+  private static BsonDocument firstLastBucket(Fixture f, String query) {
+    return metadata(f.queries.searchMeta(metaRequest(query)))
+        .getDocument("facet")
+        .getDocument("group")
+        .getArray("buckets")
+        .getFirst()
+        .asDocument();
+  }
+
   private static final class Fixture implements AutoCloseable {
     private final StandaloneRuntime runtime;
     private final StandaloneGrpcServer server;
@@ -9007,13 +11694,17 @@ public class StandaloneGrpcServerTest {
     }
 
     private String create(String name, String definition) throws Exception {
+      return create(name, bson(definition));
+    }
+
+    private String create(String name, ByteString definition) throws Exception {
       String id =
           this.catalog
               .createIndex(
                   CreateIndexRequest.newBuilder()
                       .setName(name)
                       .setType(IndexType.INDEX_TYPE_SEARCH)
-                      .setDefinitionBson(bson(definition))
+                      .setDefinitionBson(definition)
                       .build())
               .getIndexId();
       ready(id, 1);
@@ -9151,6 +11842,81 @@ public class StandaloneGrpcServerTest {
       } finally {
         this.runtime.close();
       }
+    }
+  }
+
+  @Test
+  public void publishedDefinition_collidingFieldNames_preservesWriterAcrossRetryAndRestart()
+      throws Exception {
+    // These keys share one HashMap bucket. Registration visits r before r.181, selecting
+    // double. Re-inserting that traversal order visits r.181 first and selects int64.
+    String definition =
+        """
+        {mappings:{fields:{
+          a1197:{type:'boolean'},a1032:{type:'boolean'},a1098:{type:'boolean'},
+          z1036:{type:'boolean'},a3:{type:'boolean'},z1135:{type:'boolean'},
+          abcdef1058:{type:'boolean'},a939:{type:'boolean'},
+          'r.181':{type:'number',representation:'double'},
+          a1131:{type:'boolean'},a1230:{type:'boolean'},
+          r:{type:'document',fields:{'181':{type:'number',representation:'int64'}}},
+          abcdef26:{type:'boolean'},abcdef1157:{type:'boolean'}
+        }},sort:{'r.181':1}}
+        """;
+    Path root = data();
+    String id;
+    try (var f = new Fixture(root)) {
+      id = f.create("collisions", definition);
+      f.upsert(id, "{_id:1,'r.181':1.5}");
+      var index = f.ready(id, 1);
+      assertThat(f.create("collisions", definition)).isEqualTo(id);
+      var exported = BsonDocument.parse(exportMappings(f, id).getDefinitionJson());
+      assertThat(exported.containsKey("indexSortSourcePaths")).isFalse();
+      assertThat(f.create("collisions", index.getActiveDefinitionBson())).isEqualTo(id);
+      var retry =
+          f.catalog.updateIndex(
+              UpdateIndexRequest.newBuilder()
+                  .setIndexId(id)
+                  .setExpectedRevision(1)
+                  .setDefinitionBson(index.getDesiredDefinitionBson())
+                  .build());
+      assertThat(retry.getDesiredRevision()).isEqualTo(1);
+    }
+    try (var files = Files.walk(root)) {
+      var commit =
+          files
+              .filter(p -> p.getFileName().toString().startsWith("segments_"))
+              .findFirst()
+              .orElseThrow();
+      try (var directory = FSDirectory.open(commit.getParent())) {
+        var segments = SegmentInfos.readLatestCommit(directory);
+        assertThat(segments.size()).isGreaterThan(0);
+        for (var segment : segments) {
+          var fields = segment.info.getIndexSort().getSort();
+          assertThat(fields).hasLength(1);
+          assertThat(fields[0].getField()).isEqualTo("$type:doubleV2/r.181");
+        }
+      }
+    }
+    try (var f = new Fixture(root)) {
+      var reopened = f.ready(id, 1);
+      assertThat(f.create("collisions", reopened.getActiveDefinitionBson())).isEqualTo(id);
+      assertThat(hitIds(f.query(id, "{equals:{path:'r.181',value:1.5}}"))).containsExactly(1);
+
+      // Embedded mappings parse their own fields. They must survive a byte-sensitive update too.
+      var fields = BsonDocument.parse(definition).getDocument("mappings").getDocument("fields");
+      String children =
+          f.create(
+              "children",
+              "{mappings:{fields:{items:{type:'embeddedDocuments',fields:" + fields + "}}}}");
+      var published = f.ready(children, 1).getActiveDefinitionBson();
+      var update =
+          f.catalog.updateIndex(
+              UpdateIndexRequest.newBuilder()
+                  .setIndexId(children)
+                  .setExpectedRevision(1)
+                  .setDefinitionBson(published)
+                  .build());
+      assertThat(update.getDesiredRevision()).isEqualTo(1);
     }
   }
 }

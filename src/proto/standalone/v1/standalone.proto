@@ -55,6 +55,8 @@ message GetIndexRequest { string index_id = 1; }
 message GetIndexMappingsRequest {
   string index_id = 1;
   string generation_id = 2; // Optional fence against physical index replacement; compatible schema updates retain it.
+  // Return only definition_bson instead of the JSON fields. Check for empty bytes on old servers.
+  bool return_definition_bson = 3;
 }
 // Search mappings or vector fields from one active generation. Search export refreshes readers.
 // Includes configured fields and observed dynamic types; dynamic is false at every document level.
@@ -71,6 +73,8 @@ message GetIndexMappingsResponse {
   IndexType index_type = 6;
   string vector_fields_json = 7;
   IndexVersion active_version = 8;
+  // Full resolved definition for CreateIndex, preserving literal BSON names and key order.
+  bytes definition_bson = 9;
 }
 enum IndexOwnership {
   INDEX_OWNERSHIP_UNSPECIFIED = 0;

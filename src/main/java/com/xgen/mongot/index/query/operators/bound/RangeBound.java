@@ -35,27 +35,33 @@ public abstract sealed class RangeBound<P extends Point & Comparable<P>>
       boolean lowerInclusive,
       boolean upperInclusive)
       throws BsonParseException {
-    if (upper.isPresent() && lower.isPresent()) {
-      int order = lower.get().compareTo(upper.get());
-      if (order == 0
-          && (lower.get().equals(new DoublePoint(Double.NaN))
-              != upper.get().equals(new DoublePoint(Double.NaN)))) {
-        // The native mixed comparison gives a false equality between NaN and any integer.
-        return;
-      }
-      validateOrder(context, order, lowerInclusive, upperInclusive);
+    var error = nativeOrderError(lower, upper, lowerInclusive, upperInclusive);
+    if (error.isPresent()) {
+      context.handleSemanticError(error.get());
     }
   }
 
-  static void validateOrder(
-      BsonParseContext context, int order, boolean lowerInclusive, boolean upperInclusive)
-      throws BsonParseException {
+  static <P extends Comparable<P>> Optional<String> nativeOrderError(
+      Optional<P> lower, Optional<P> upper, boolean lowerInclusive, boolean upperInclusive) {
+    if (lower.isEmpty() || upper.isEmpty()) return Optional.empty();
+    int order = lower.get().compareTo(upper.get());
+    if (order == 0
+        && (lower.get().equals(new DoublePoint(Double.NaN))
+            != upper.get().equals(new DoublePoint(Double.NaN)))) {
+      // The native mixed comparison gives a false equality between NaN and any integer.
+      return Optional.empty();
+    }
+    return orderError(order, lowerInclusive, upperInclusive);
+  }
+
+  static Optional<String> orderError(int order, boolean lowerInclusive, boolean upperInclusive) {
     if (order > 0) {
-      context.handleSemanticError("gt/gte must not be greater than lt/lte");
+      return Optional.of("gt/gte must not be greater than lt/lte");
     }
     if (order == 0 && (!lowerInclusive || !upperInclusive)) {
-      context.handleSemanticError("bounds must both be inclusive if they are equal");
+      return Optional.of("bounds must both be inclusive if they are equal");
     }
+    return Optional.empty();
   }
 
   public abstract ValueType getType();

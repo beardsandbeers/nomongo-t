@@ -169,6 +169,29 @@ public class AggregationValidatorBucketLimitTest {
   }
 
   @Test
+  public void emptyTokenKeepsItsDictionarySlotInTheBucketEstimate() throws Exception {
+    this.directory = new ByteBuffersDirectory();
+    try (var writer = new IndexWriter(this.directory, new IndexWriterConfig())) {
+      var doc = new Document();
+      doc.add(new SortedSetDocValuesField(REGION_LUCENE_FIELD, new BytesRef("")));
+      doc.add(new SortedSetDocValuesField(REGION_LUCENE_FIELD, new BytesRef("X")));
+      doc.add(new SortedSetDocValuesField(SKU_LUCENE_FIELD, new BytesRef("")));
+      writer.addDocument(doc);
+    }
+    this.reader = DirectoryReader.open(this.directory);
+    var collector = collector(stringFacet(REGION_FIELD));
+    assertThrows(
+        AggregationValidationException.class,
+        () -> AggregationValidator.validateBucketLimit(collector, this.reader, 1));
+    AggregationValidator.validateBucketLimit(collector, this.reader, 2);
+    var onlyEmpty = collector(stringFacet(SKU_FIELD));
+    assertThrows(
+        AggregationValidationException.class,
+        () -> AggregationValidator.validateBucketLimit(onlyEmpty, this.reader, 0));
+    AggregationValidator.validateBucketLimit(onlyEmpty, this.reader, 1);
+  }
+
+  @Test
   public void validateBucketLimit_absentFieldHasZeroCardinality_passes() throws Exception {
     buildIndex(/* numRegions= */ 3, /* numSkus= */ 1, /* docsPerSegment= */ 100);
     AggregationCollector collector = collector(stringFacet("missing"));

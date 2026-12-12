@@ -3,6 +3,7 @@ package com.xgen.mongot.index.lucene.query.sort;
 import com.xgen.mongot.index.lucene.query.sort.mixed.SortUtil;
 import com.xgen.mongot.index.query.ComputedFields;
 import com.xgen.mongot.index.query.sort.BucketSort;
+import com.xgen.mongot.index.query.sort.SortKeyMetadata;
 import com.xgen.mongot.index.query.sort.UserFieldSortOptions;
 import java.io.IOException;
 import java.util.Objects;
@@ -20,7 +21,7 @@ import org.bson.BsonValue;
 import org.jetbrains.annotations.Nullable;
 
 /** BSON-valued sort with no competitive iterator over the shadowed physical field. */
-public final class ComputedSort extends SortField implements BucketSort {
+public final class ComputedSort extends SortField implements BucketSort, SortKeyMetadata {
   private final Leaves leaves;
   private final UserFieldSortOptions options;
 
@@ -113,6 +114,11 @@ public final class ComputedSort extends SortField implements BucketSort {
         options.order().isReverse());
     this.leaves = leaves;
     this.options = options;
+  }
+
+  @Override
+  public boolean usesExactNumericOrder() {
+    return true;
   }
 
   @Override

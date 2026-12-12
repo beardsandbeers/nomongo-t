@@ -224,13 +224,11 @@ public class VectorSearchFilterQueryFactory {
           this.rangeQueryFactory.fromFusedBounds(
               closedRangeBoundComparisonOperator.bounds(), List.of(path), singleQueryContext);
       case EqOperator eqOperator ->
-          this.equalsQueryFactory.fromValue(
-              eqOperator.value(), path, singleQueryContext.getEmbeddedRoot());
+          this.equalsQueryFactory.fromValue(eqOperator.value(), path, singleQueryContext);
       case NeOperator neOperator ->
           CompoundQueryFactory.negate(
               List.of(
-                  this.equalsQueryFactory.fromValue(
-                      neOperator.value(), path, singleQueryContext.getEmbeddedRoot())),
+                  this.equalsQueryFactory.fromValue(neOperator.value(), path, singleQueryContext)),
               this.factoryContext,
               singleQueryContext);
       case InOperator inOperator ->

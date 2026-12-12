@@ -725,6 +725,38 @@ public class AicCreateSearchIndexesCommandTest {
   }
 
   @Test
+  public void create_ordinarySortWithSupportedReplayOptions_publishesDefinition()
+      throws BsonParseException, MetadataServiceException {
+    var catalog = mock(AuthoritativeIndexCatalog.class);
+    var request =
+        bson(
+            """
+            {"name":"sort-replay","type":"search","definition":{"mappings":{
+              "fields":{"n":{"type":"number"},"a.b":{"type":"number","numericComparison":"bson"}},
+              "emptyIntegerJoinPaths":["a.b"]},"sort":{"n":1}}}
+            """);
+    NamedSearchIndex index;
+    try (var parser = BsonDocumentParser.fromRoot(request).build()) {
+      index = NamedSearchIndex.fromBson(parser);
+    }
+    var command =
+        new AicCreateSearchIndexesCommand(
+            catalog,
+            mock(CatalogAccessGuard.class),
+            DATABASE_NAME,
+            COLLECTION_UUID,
+            COLLECTION_NAME,
+            Optional.empty(),
+            new CreateSearchIndexesCommandDefinition(COLLECTION_NAME, List.of(index)),
+            IndexDefinitionConfig.getDefault());
+
+    var response = command.run();
+
+    assertEquals(1, response.getInt32("ok").getValue());
+    verify(catalog).createIndex(any(), any(), eq(index.definitionBson()));
+  }
+
+  @Test
   public void searchStringSortWithoutTokenFailsToCreate()
       throws BsonParseException, MetadataServiceException {
     this.failsWithBadValue(

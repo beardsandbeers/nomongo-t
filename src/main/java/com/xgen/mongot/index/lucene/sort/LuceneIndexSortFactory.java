@@ -2,7 +2,7 @@ package com.xgen.mongot.index.lucene.sort;
 
 import com.google.common.collect.ImmutableSet;
 import com.xgen.mongot.index.definition.FieldDefinition;
-import com.xgen.mongot.index.definition.NumericFieldDefinition;
+import com.xgen.mongot.index.definition.IndexSortValidator;
 import com.xgen.mongot.index.definition.SearchFieldDefinitionResolver;
 import com.xgen.mongot.index.lucene.field.FieldName;
 import com.xgen.mongot.index.lucene.query.sort.LuceneSortFactory;
@@ -31,115 +31,55 @@ public class LuceneIndexSortFactory {
   /**
    * Create a Lucene Sort from a validated Sort spec.
    *
-   * @param sort the sprt specification
+   * @param sort the sort specification
    * @return Lucene Sort object
    */
   public org.apache.lucene.search.Sort createIndexSort(Sort sort) {
     List<SortField> sortFields = new ArrayList<>();
 
     for (MongotSortField mongotSortField : sort.getSortFields()) {
-      sortFields.addAll(createSortFieldsFromMongotField(mongotSortField));
+      sortFields.addAll(createSortFieldsFromMongotField(sort, mongotSortField));
     }
 
     return new org.apache.lucene.search.Sort(sortFields.toArray(new SortField[0]));
   }
 
-  private List<SortField> createSortFieldsFromMongotField(MongotSortField mongotSortField) {
+  /** Build one key, including any physical presence prefix. */
+  public List<SortField> createSortFieldsFromMongotField(
+      Sort sort, MongotSortField mongotSortField) {
+    var path = mongotSortField.field();
     FieldDefinition fieldDefinition =
         Check.isPresent(
-            this.fieldDefinitionResolver.getFieldDefinition(
-                mongotSortField.field(), Optional.empty()),
+            sort.indexSortSourcePaths().containsKey(path.toString())
+                ? Optional.ofNullable(
+                    this.fieldDefinitionResolver.indexDefinition.getIndexSortFields().get(path))
+                : this.fieldDefinitionResolver.getFieldDefinition(path, Optional.empty()),
             "fieldDefinition");
 
-    ImmutableSet<FieldName.TypeField> typeFields =
-        determineTypeFields(fieldDefinition, mongotSortField);
-
-    // Single-type fields use Lucene's native optimized SortField (e.g., SortedNumericSortField),
-    // which supports efficient comparators and codec-level optimizations. Multi-type fields fall
-    // back to MqlMixedSort, which implements cross-type BSON comparison via a custom IndexSorter.
-    if (typeFields.size() == 1) {
-      Optional<SortField> optimized =
-          LuceneSortFactory.createIndexSortField(
-              mongotSortField,
-              typeFields,
-              Optional.empty(),
-              Optional.empty(),
-              this.fieldDefinitionResolver.getIndexCapabilities(),
-              true);
-
-      if (optimized.isEmpty()) {
-        throw new IllegalStateException("Failed to create sort field " + mongotSortField.field());
-      }
-
-      SortField sortField = optimized.get();
-      FieldName.TypeField typeField = typeFields.iterator().next();
-      boolean needsNullness =
-          typeField == FieldName.TypeField.NUMBER_INT64_V2
-              || typeField == FieldName.TypeField.DATE_V2;
-
-      List<SortField> result = new ArrayList<>();
-      if (needsNullness) {
-        FieldPath nullnessPath =
-            FieldPath.newRoot(FieldName.getNullnessFieldName(mongotSortField.field()));
-        MongotSortField nullnessSortField =
-            new MongotSortField(nullnessPath, mongotSortField.options());
-        result.add(LuceneSortFactory.createNullnessSortField(nullnessSortField));
-      }
-      result.add(sortField);
-      return result;
+    var capabilities = this.fieldDefinitionResolver.getIndexCapabilities();
+    var column = IndexSortValidator.nativeSortColumn(path, fieldDefinition, capabilities);
+    if (column.isEmpty()) {
+      // MqlMixedSort handles null/missing internally, so it needs no nullness prefix.
+      return List.of(new MqlMixedSort(mongotSortField, Optional.empty()));
     }
 
-    // MqlMixedSort handles null/missing internally via its IndexSorter, so no nullness prefix.
-    return List.of(new MqlMixedSort(mongotSortField, Optional.empty()));
-  }
+    var type = column.get();
+    var sortField =
+        LuceneSortFactory.createIndexSortField(
+                mongotSortField,
+                ImmutableSet.of(type),
+                Optional.empty(),
+                Optional.empty(),
+                capabilities,
+                true)
+            .orElseThrow(() -> new IllegalStateException("Failed to create sort field " + path));
 
-  /** Collects all sortable Lucene TypeFields for a given field definition. */
-  private ImmutableSet<FieldName.TypeField> determineTypeFields(
-      FieldDefinition fieldDefinition, MongotSortField mongotSortField) {
-    ImmutableSet.Builder<FieldName.TypeField> typeFields = ImmutableSet.builder();
-
-    if (fieldDefinition.booleanFieldDefinition().isPresent()
-        && this.fieldDefinitionResolver
-            .getIndexCapabilities()
-            .supportsObjectIdAndBooleanDocValues()) {
-      typeFields.add(FieldName.TypeField.BOOLEAN);
+    if (type == FieldName.TypeField.NUMBER_INT64_V2 || type == FieldName.TypeField.DATE_V2) {
+      FieldPath nullnessPath = FieldPath.newRoot(FieldName.getNullnessFieldName(path));
+      MongotSortField nullnessSortField =
+          new MongotSortField(nullnessPath, mongotSortField.options());
+      return List.of(LuceneSortFactory.createNullnessSortField(nullnessSortField), sortField);
     }
-
-    if (fieldDefinition.dateFieldDefinition().isPresent()) {
-      typeFields.add(FieldName.TypeField.DATE_V2);
-    }
-
-    if (fieldDefinition.tokenFieldDefinition().isPresent()) {
-      typeFields.add(FieldName.TypeField.TOKEN);
-    }
-
-    if (fieldDefinition.uuidFieldDefinition().isPresent()) {
-      typeFields.add(FieldName.TypeField.UUID);
-    }
-
-    if (fieldDefinition.objectIdFieldDefinition().isPresent()) {
-      typeFields.add(FieldName.TypeField.OBJECT_ID);
-    }
-
-    if (fieldDefinition.numberFieldDefinition().isPresent()) {
-      typeFields.add(determineNumberTypeField(fieldDefinition.numberFieldDefinition().get()));
-    }
-
-    ImmutableSet<FieldName.TypeField> result = typeFields.build();
-    if (result.isEmpty()) {
-      throw new IllegalArgumentException(
-          "No supported sortable type found for field: " + mongotSortField.field());
-    }
-    return result;
-  }
-
-  private FieldName.TypeField determineNumberTypeField(
-      NumericFieldDefinition numberFieldDefinition) {
-    FieldName.TypeField typeField =
-        switch (numberFieldDefinition.options().representation()) {
-          case INT64 -> FieldName.TypeField.NUMBER_INT64_V2;
-          case DOUBLE -> FieldName.TypeField.NUMBER_DOUBLE_V2;
-        };
-    return typeField;
+    return List.of(sortField);
   }
 }

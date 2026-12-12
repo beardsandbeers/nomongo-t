@@ -2,6 +2,7 @@ package com.xgen.mongot.index.lucene.query.sort.common;
 
 import com.xgen.mongot.index.lucene.explain.explainers.SortFeatureExplainer;
 import com.xgen.mongot.index.query.sort.BucketSort;
+import com.xgen.mongot.index.query.sort.SortKeyMetadata;
 import java.io.IOException;
 import java.util.Objects;
 import java.util.function.Consumer;
@@ -12,7 +13,7 @@ import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Pruning;
 import org.apache.lucene.search.SortField;
 
-public class ExplainSortField extends SortField implements BucketSort {
+public class ExplainSortField extends SortField implements BucketSort, SortKeyMetadata {
   private final SortField sortField;
   private final SortFeatureExplainer explainer;
 
@@ -20,6 +21,16 @@ public class ExplainSortField extends SortField implements BucketSort {
     super(sortField.getField(), sortField.getType(), sortField.getReverse());
     this.sortField = sortField;
     this.explainer = explainer;
+  }
+
+  @Override
+  public boolean isNullness() {
+    return SortKeyMetadata.isNullness(this.sortField);
+  }
+
+  @Override
+  public boolean usesExactNumericOrder() {
+    return SortKeyMetadata.usesExactNumericOrder(this.sortField);
   }
 
   @Override

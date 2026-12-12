@@ -49,6 +49,7 @@ java_test_suite(
         "//src/main/java/com/xgen/mongot/util",
         "//src/main/java/com/xgen/mongot/util/functionalinterfaces",
         "//src/main/java/com/xgen/testing/mongot/index/analyzer",
+        "//src/main/java/com/xgen/testing/mongot/index/definition",
         "//src/main/java/com/xgen/testing/mongot/index/lucene/synonym",
         "//src/main/java/com/xgen/testing/mongot/index/query/sort",
         "//src/main/java/com/xgen/testing/mongot/mock/index",

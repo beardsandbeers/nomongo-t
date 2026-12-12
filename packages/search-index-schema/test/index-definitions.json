@@ -1,5 +1,443 @@
 [
   {
+    "name": "sort binding selects document then number aliases",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "fields": {
+          "r.s": { "type": "document", "fields": { "q": { "type": "string" } } },
+          "r": { "type": "document", "fields": { "s": { "type": "number" } } }
+        }
+      },
+      "sort": { "r.s": 1 },
+      "indexSortSourcePaths": { "r.s": [["r.s"], ["r", "s"]] }
+    },
+    "valid": true,
+    "standaloneValid": false,
+    "flags": ["sortedIndex"]
+  },
+  {
+    "name": "sort binding selects embeddedDocuments then number aliases",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "fields": {
+          "r.s": { "type": "embeddedDocuments", "fields": { "q": { "type": "string" } } },
+          "r": { "type": "document", "fields": { "s": { "type": "number" } } }
+        }
+      },
+      "sort": { "r.s": 1 },
+      "indexSortSourcePaths": { "r.s": [["r.s"], ["r", "s"]] }
+    },
+    "valid": true,
+    "standaloneValid": false,
+    "flags": ["sortedIndex"]
+  },
+  {
+    "name": "sort binding selects string then token aliases",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "fields": {
+          "r.s": { "type": "string" },
+          "r": { "type": "document", "fields": { "s": { "type": "token" } } }
+        }
+      },
+      "sort": { "r.s": 1 },
+      "indexSortSourcePaths": { "r.s": [["r.s"], ["r", "s"]] }
+    },
+    "valid": true,
+    "standaloneValid": true,
+    "flags": ["sortedIndex"]
+  },
+  {
+    "name": "sort binding selects string then number aliases",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "fields": {
+          "r.s": { "type": "string" },
+          "r": { "type": "document", "fields": { "s": { "type": "number" } } }
+        }
+      },
+      "sort": { "r.s": 1 },
+      "indexSortSourcePaths": { "r.s": [["r.s"], ["r", "s"]] }
+    },
+    "valid": true,
+    "standaloneValid": false,
+    "flags": ["sortedIndex"]
+  },
+
+  {
+    "name": "static export keeps a nested sort with a literal text alias",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "fields": {
+          "r.s": { "type": "string" },
+          "r": { "type": "document", "fields": { "s": { "type": "number" } } }
+        }
+      },
+      "sort": { "r.s": 1 },
+      "indexSortSourcePaths": { "r.s": [["r", "s"]] }
+    },
+    "valid": true,
+    "standaloneValid": true,
+    "flags": ["sortedIndex"]
+  },
+  {
+    "name": "sort replay metadata requires the sortedIndex schema flag",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "fields": {
+          "r.s": { "type": "string" },
+          "r": { "type": "document", "fields": { "s": { "type": "number" } } }
+        }
+      },
+      "sort": { "r.s": 1 },
+      "indexSortSourcePaths": { "r.s": [["r", "s"]] }
+    },
+    "valid": false,
+    "standaloneValid": true
+  },
+  {
+    "name": "empty sort source map",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "fields": {
+          "r.s": { "type": "string" },
+          "r": { "type": "document", "fields": { "s": { "type": "number" } } }
+        }
+      },
+      "sort": { "r.s": 1 },
+      "indexSortSourcePaths": {}
+    },
+    "valid": false,
+    "standaloneValid": false,
+    "flags": ["sortedIndex"]
+  },
+  {
+    "name": "empty sort declaration list",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "fields": {
+          "r.s": { "type": "string" },
+          "r": { "type": "document", "fields": { "s": { "type": "number" } } }
+        }
+      },
+      "sort": { "r.s": 1 },
+      "indexSortSourcePaths": { "r.s": [] }
+    },
+    "valid": false,
+    "standaloneValid": false,
+    "flags": ["sortedIndex"]
+  },
+  {
+    "name": "empty sort key components list",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "fields": {
+          "r.s": { "type": "string" },
+          "r": { "type": "document", "fields": { "s": { "type": "number" } } }
+        }
+      },
+      "sort": { "r.s": 1 },
+      "indexSortSourcePaths": { "r.s": [[]] }
+    },
+    "valid": false,
+    "standaloneValid": false,
+    "flags": ["sortedIndex"]
+  },
+  {
+    "name": "duplicate sort declaration",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "fields": {
+          "r.s": { "type": "string" },
+          "r": { "type": "document", "fields": { "s": { "type": "number" } } }
+        }
+      },
+      "sort": { "r.s": 1 },
+      "indexSortSourcePaths": {
+        "r.s": [
+          ["r", "s"],
+          ["r", "s"]
+        ]
+      }
+    },
+    "valid": false,
+    "standaloneValid": false,
+    "flags": ["sortedIndex"]
+  },
+  {
+    "name": "non-string sort declaration component",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "fields": {
+          "r.s": { "type": "string" },
+          "r": { "type": "document", "fields": { "s": { "type": "number" } } }
+        }
+      },
+      "sort": { "r.s": 1 },
+      "indexSortSourcePaths": { "r.s": [["r", 1]] }
+    },
+    "valid": false,
+    "standaloneValid": false,
+    "flags": ["sortedIndex"]
+  },
+  {
+    "name": "sort binding references unknown sort key",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "fields": {
+          "r.s": { "type": "string" },
+          "r": { "type": "document", "fields": { "s": { "type": "number" } } }
+        }
+      },
+      "sort": { "r.s": 1 },
+      "indexSortSourcePaths": { "z": [["z"]] }
+    },
+    "valid": true,
+    "standaloneValid": false,
+    "flags": ["sortedIndex"]
+  },
+  {
+    "name": "sort binding references a field of the wrong type",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "fields": {
+          "r.s": { "type": "string" },
+          "r": { "type": "document", "fields": { "s": { "type": "number" } } }
+        }
+      },
+      "sort": { "r.s": 1 },
+      "indexSortSourcePaths": { "r.s": [["r.s"]] }
+    },
+    "valid": true,
+    "standaloneValid": false,
+    "flags": ["sortedIndex"]
+  },
+  {
+    "name": "sort binding references a different name",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "fields": {
+          "r.s": { "type": "string" },
+          "r": { "type": "document", "fields": { "s": { "type": "number" } } }
+        }
+      },
+      "sort": { "r.s": 1 },
+      "indexSortSourcePaths": { "r.s": [["r"]] }
+    },
+    "valid": true,
+    "standaloneValid": false,
+    "flags": ["sortedIndex"]
+  },
+  {
+    "name": "sort sources without an index sort",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "fields": {
+          "r.s": { "type": "string" },
+          "r": { "type": "document", "fields": { "s": { "type": "number" } } }
+        }
+      },
+      "indexSortSourcePaths": { "r.s": [["r", "s"]] }
+    },
+    "valid": false,
+    "standaloneValid": false,
+    "flags": ["sortedIndex"]
+  },
+  {
+    "name": "sort sources on a dynamic mapping",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "fields": {
+          "r.s": { "type": "string" },
+          "r": { "type": "document", "fields": { "s": { "type": "number" } } }
+        },
+        "dynamic": true
+      },
+      "sort": { "r.s": 1 },
+      "indexSortSourcePaths": { "r.s": [["r", "s"]] }
+    },
+    "valid": false,
+    "standaloneValid": false,
+    "flags": ["sortedIndex"]
+  },
+  {
+    "name": "sort sources on a nested dynamic mapping",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "fields": {
+          "r": { "type": "document", "fields": { "s": { "type": "number" } }, "dynamic": true }
+        }
+      },
+      "sort": { "r.s": 1 },
+      "indexSortSourcePaths": { "r.s": [["r", "s"]] }
+    },
+    "valid": false,
+    "standaloneValid": false,
+    "flags": ["sortedIndex"]
+  },
+  {
+    "name": "return scope chosen from an aliased static root",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "fields": {
+          "r.a": { "type": "embeddedDocuments", "storedSource": true },
+          "r": { "type": "document", "fields": { "a": { "type": "embeddedDocuments" } } }
+        },
+        "returnScopeSourcePaths": [["r.a"]]
+      }
+    },
+    "valid": true,
+    "standaloneValid": true
+  },
+  {
+    "name": "return scope source must identify a declared alias",
+    "indexType": "search",
+    "definition": {
+      "mappings": { "fields": { "r": { "type": "number" } }, "returnScopeSourcePaths": [["r"]] }
+    },
+    "valid": true,
+    "standaloneValid": false
+  },
+  {
+    "name": "return scope selection requires static mappings",
+    "indexType": "search",
+    "definition": { "mappings": { "dynamic": true, "returnScopeSourcePaths": [["r"]] } },
+    "valid": false,
+    "standaloneValid": false
+  },
+  {
+    "name": "sort binding with empty BSON component",
+    "indexType": "search",
+    "definition": {
+      "mappings": { "fields": { "": { "type": "number" } } },
+      "sort": { "": 1 },
+      "indexSortSourcePaths": { "": [[""]] }
+    },
+    "valid": true,
+    "standaloneValid": true,
+    "flags": ["sortedIndex"]
+  },
+  {
+    "name": "sort binding with a line break in a key",
+    "indexType": "search",
+    "definition": {
+      "mappings": { "fields": { "a\nb": { "type": "number" } } },
+      "sort": { "a\nb": 1 },
+      "indexSortSourcePaths": { "a\nb": [["a\nb"]] }
+    },
+    "valid": false,
+    "standaloneValid": true,
+    "flags": ["sortedIndex"]
+  },
+  {
+    "name": "synonyms backed by an Atlas collection",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "dynamic": true
+      },
+      "synonyms": [
+        {
+          "name": "terms",
+          "source": {
+            "collection": "synonyms"
+          },
+          "analyzer": "lucene.standard"
+        }
+      ]
+    },
+    "valid": true,
+    "standaloneValid": false
+  },
+  {
+    "name": "native sort without the sortedIndex schema flag",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "fields": {
+          "n": {
+            "type": "number"
+          }
+        }
+      },
+      "sort": {
+        "n": 1
+      }
+    },
+    "valid": false,
+    "standaloneValid": true
+  },
+  {
+    "name": "native sort with the sortedIndex schema flag",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "fields": {
+          "n": {
+            "type": "number"
+          }
+        }
+      },
+      "sort": {
+        "n": 1
+      }
+    },
+    "valid": true,
+    "standaloneValid": true,
+    "flags": ["sortedIndex"]
+  },
+  {
+    "name": "line feed in a native sort field name",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "fields": {
+          "a\nb": {
+            "type": "number"
+          }
+        }
+      },
+      "sort": {
+        "a\nb": 1
+      }
+    },
+    "valid": false,
+    "standaloneValid": true,
+    "flags": ["sortedIndex"]
+  },
+  {
+    "name": "schema-only sort field shape on a dynamic mapping",
+    "indexType": "search",
+    "definition": {
+      "mappings": {
+        "dynamic": true
+      },
+      "sort": {
+        "pending": 1
+      }
+    },
+    "valid": true,
+    "flags": ["sortedIndex"]
+  },
+  {
     "name": "sparse highlight replay accepts the complete standalone export",
     "indexType": "search",
     "definition": {
@@ -52,7 +490,8 @@
         }
       ]
     },
-    "valid": true
+    "valid": true,
+    "standaloneValid": true
   },
   {
     "name": "empty highlight storage on a static named multi",
@@ -73,7 +512,8 @@
         }
       }
     },
-    "valid": true
+    "valid": true,
+    "standaloneValid": true
   },
   {
     "name": "empty highlight storage requires explicit store false",
@@ -88,7 +528,8 @@
         }
       }
     },
-    "valid": false
+    "valid": false,
+    "standaloneValid": false
   },
   {
     "name": "empty highlight storage must be boolean",
@@ -104,7 +545,8 @@
         }
       }
     },
-    "valid": false
+    "valid": false,
+    "standaloneValid": false
   },
   {
     "name": "type sets cannot carry active empty highlight storage",
@@ -128,7 +570,8 @@
         }
       ]
     },
-    "valid": false
+    "valid": false,
+    "standaloneValid": false
   },
   {
     "name": "type-set multis cannot carry active empty highlight storage",
@@ -157,12 +600,14 @@
         }
       ]
     },
-    "valid": false
+    "valid": false,
+    "standaloneValid": false
   },
   {
     "name": "static sparse string replay preserves empty phrase positions for a base and multi",
     "indexType": "search",
     "valid": true,
+    "standaloneValid": true,
     "definition": {
       "mappings": {
         "dynamic": false,
@@ -183,6 +628,7 @@
     "name": "empty phrase positions require a layout without positions",
     "indexType": "search",
     "valid": false,
+    "standaloneValid": false,
     "definition": {
       "mappings": {
         "fields": {
@@ -195,6 +641,7 @@
     "name": "a dynamic type-set multi cannot declare empty phrase positions",
     "indexType": "search",
     "valid": false,
+    "standaloneValid": false,
     "definition": {
       "typeSets": [
         {
@@ -217,9 +664,247 @@
     }
   },
   {
+    "name": "empty modern number remains readable on a frozen legacy facet",
+    "indexType": "search",
+    "valid": true,
+    "standaloneValid": true,
+    "definition": {
+      "mappings": {
+        "fields": { "a.b": { "type": "numberFacet" } },
+        "emptyNumericPaths": [{ "path": "a.b" }]
+      }
+    }
+  },
+  {
+    "name": "an empty modern number cannot be declared on a dynamic mapping",
+    "indexType": "search",
+    "valid": false,
+    "standaloneValid": false,
+    "definition": {
+      "mappings": {
+        "dynamic": true,
+        "fields": { "a.b": { "type": "numberFacet" } },
+        "emptyNumericPaths": [{ "path": "a.b" }]
+      }
+    }
+  },
+  {
+    "name": "a frozen facet can retain the arithmetic of several source columns",
+    "indexType": "search",
+    "valid": true,
+    "standaloneValid": true,
+    "definition": {
+      "mappings": {
+        "fields": {
+          "a": {
+            "type": "document",
+            "fields": { "b": { "type": "numberFacet", "representation": "int64" } }
+          }
+        },
+        "multiColumnFacetPaths": [{ "path": "a.b" }]
+      }
+    }
+  },
+  {
+    "name": "several source facet columns cannot be declared on a dynamic mapping",
+    "indexType": "search",
+    "valid": false,
+    "standaloneValid": false,
+    "definition": {
+      "mappings": {
+        "dynamic": true,
+        "fields": { "a.b": { "type": "numberFacet" } },
+        "multiColumnFacetPaths": [{ "path": "a.b" }]
+      }
+    }
+  },
+  {
+    "name": "several source facet columns cannot be declared beside a dynamic child document",
+    "indexType": "search",
+    "valid": false,
+    "standaloneValid": false,
+    "definition": {
+      "mappings": {
+        "fields": {
+          "a": {
+            "type": "document",
+            "fields": { "b": { "type": "numberFacet", "representation": "int64" } }
+          },
+          "c": { "type": "document", "dynamic": true }
+        },
+        "multiColumnFacetPaths": [{ "path": "a.b" }]
+      }
+    }
+  },
+  {
+    "name": "numeric replay metadata cannot be declared beside a dynamic embedded document",
+    "indexType": "search",
+    "valid": false,
+    "standaloneValid": false,
+    "definition": {
+      "mappings": {
+        "fields": {
+          "a.b": { "type": "numberFacet" },
+          "items": {
+            "type": "embeddedDocuments",
+            "fields": { "c": { "type": "document", "dynamic": true } }
+          }
+        },
+        "emptyNumericPaths": [{ "path": "a.b" }]
+      }
+    }
+  },
+  {
+    "name": "numeric replay metadata accepts static child documents",
+    "indexType": "search",
+    "valid": true,
+    "standaloneValid": true,
+    "definition": {
+      "mappings": {
+        "fields": {
+          "a.b": { "type": "numberFacet" },
+          "items": {
+            "type": "embeddedDocuments",
+            "fields": { "c": { "type": "document", "dynamic": false } }
+          },
+          "d": [{ "type": "document", "fields": { "e": { "type": "number" } } }]
+        },
+        "emptyNumericPaths": [{ "path": "a.b" }]
+      }
+    }
+  },
+  {
+    "name": "several source facet columns cannot be declared beside a dynamic document in an array",
+    "indexType": "search",
+    "valid": false,
+    "standaloneValid": false,
+    "definition": {
+      "mappings": {
+        "fields": {
+          "a.b": { "type": "numberFacet", "representation": "int64" },
+          "other": [{ "type": "document", "dynamic": true }]
+        },
+        "multiColumnFacetPaths": [{ "path": "a.b" }]
+      }
+    }
+  },
+  {
+    "name": "a facet comparison requires static mappings at every depth",
+    "indexType": "search",
+    "valid": false,
+    "standaloneValid": false,
+    "definition": {
+      "mappings": {
+        "fields": {
+          "a.b": { "type": "numberFacet", "facetComparison": "mapped" },
+          "c": { "type": "document", "dynamic": true }
+        }
+      }
+    }
+  },
+  {
+    "name": "a nested facet comparison requires a static root",
+    "indexType": "search",
+    "valid": false,
+    "standaloneValid": false,
+    "definition": {
+      "mappings": {
+        "dynamic": true,
+        "fields": {
+          "a": {
+            "type": "document",
+            "fields": {
+              "b": [{ "type": "number" }, { "type": "numberFacet", "facetComparison": "mapped" }]
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "a facet comparison does not apply inside embedded documents",
+    "indexType": "search",
+    "valid": false,
+    "standaloneValid": false,
+    "definition": {
+      "mappings": {
+        "fields": {
+          "items": {
+            "type": "embeddedDocuments",
+            "fields": { "a.b": { "type": "numberFacet", "facetComparison": "bson" } }
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "a facet comparison requires a dotted path",
+    "indexType": "search",
+    "valid": false,
+    "standaloneValid": false,
+    "definition": {
+      "mappings": {
+        "fields": {
+          "ab": [{ "type": "number" }, { "type": "numberFacet", "facetComparison": "bson" }]
+        }
+      }
+    }
+  },
+  {
+    "name": "a nested facet comparison accepts static siblings",
+    "indexType": "search",
+    "valid": true,
+    "standaloneValid": true,
+    "definition": {
+      "mappings": {
+        "fields": {
+          "a": {
+            "type": "document",
+            "fields": {
+              "b": [{ "type": "number" }, { "type": "numberFacet", "facetComparison": "mapped" }]
+            }
+          },
+          "items": { "type": "embeddedDocuments", "fields": { "v": { "type": "number" } } },
+          "c": [{ "type": "document", "dynamic": false, "fields": { "d": { "type": "number" } } }]
+        }
+      }
+    }
+  },
+  {
+    "name": "an empty integer join domain requires static documents",
+    "indexType": "search",
+    "valid": false,
+    "standaloneValid": false,
+    "definition": {
+      "mappings": {
+        "emptyIntegerJoinPaths": ["a.b"],
+        "fields": {
+          "a.b": { "type": "number", "representation": "int64", "numericComparison": "bson" },
+          "c": { "type": "document", "dynamic": true }
+        }
+      }
+    }
+  },
+  {
+    "name": "an empty integer join domain allows dynamic embedded documents",
+    "indexType": "search",
+    "valid": true,
+    "standaloneValid": true,
+    "definition": {
+      "mappings": {
+        "emptyIntegerJoinPaths": ["a.b"],
+        "fields": {
+          "a.b": { "type": "number", "representation": "int64", "numericComparison": "bson" },
+          "items": { "type": "embeddedDocuments", "dynamic": true }
+        }
+      }
+    }
+  },
+  {
     "name": "static exported alias with numeric read semantics",
     "indexType": "search",
     "valid": true,
+    "standaloneValid": true,
     "definition": {
       "mappings": {
         "dynamic": false,
@@ -234,15 +919,110 @@
     "name": "numeric replay policy belongs to a static number declaration",
     "indexType": "search",
     "valid": false,
+    "standaloneValid": false,
     "definition": {
       "typeSets": [{ "name": "n", "types": [{ "type": "number", "numericComparison": "bson" }] }],
       "mappings": { "dynamic": { "typeSet": "n" } }
     }
   },
   {
+    "name": "a static legacy facet can preserve mixed BSON boundary comparison",
+    "indexType": "search",
+    "valid": true,
+    "standaloneValid": true,
+    "definition": {
+      "mappings": {
+        "fields": { "a.b": { "type": "numberFacet", "facetComparison": "bson" } }
+      }
+    }
+  },
+  {
+    "name": "unknown legacy facet comparison",
+    "indexType": "search",
+    "valid": false,
+    "standaloneValid": false,
+    "definition": {
+      "mappings": {
+        "fields": { "a.b": { "type": "numberFacet", "facetComparison": "unknown" } }
+      }
+    }
+  },
+  {
+    "name": "a static mapping can preserve an omitted double facet boundary check",
+    "indexType": "search",
+    "valid": true,
+    "standaloneValid": true,
+    "definition": {
+      "mappings": {
+        "exactDoubleFacetPaths": [{ "path": "a.b" }],
+        "fields": { "a.b": { "type": "numberFacet" } }
+      }
+    }
+  },
+  {
+    "name": "exact double facet replay paths require static mappings",
+    "indexType": "search",
+    "valid": false,
+    "standaloneValid": false,
+    "definition": {
+      "mappings": {
+        "dynamic": true,
+        "exactDoubleFacetPaths": [{ "path": "a.b" }],
+        "fields": { "a.b": { "type": "numberFacet" } }
+      }
+    }
+  },
+  {
+    "name": "rounded double query paths may use distinct scopes",
+    "indexType": "search",
+    "valid": true,
+    "standaloneValid": true,
+    "definition": {
+      "mappings": {
+        "roundedDoublePaths": [
+          { "path": "items.a" },
+          { "path": "items.a", "embeddedRoot": "items" }
+        ],
+        "fields": {
+          "items.a": { "type": "number", "indexIntegers": false },
+          "items": {
+            "type": "embeddedDocuments",
+            "fields": { "a": { "type": "number", "indexIntegers": false } }
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "a rounded double replay path requires static mappings",
+    "indexType": "search",
+    "valid": false,
+    "standaloneValid": false,
+    "definition": {
+      "mappings": {
+        "dynamic": true,
+        "roundedDoublePaths": [{ "path": "a" }],
+        "fields": { "a": { "type": "number", "indexIntegers": false } }
+      }
+    }
+  },
+  {
+    "name": "rounded double query path requires the public field name",
+    "indexType": "search",
+    "valid": false,
+    "standaloneValid": false,
+    "definition": {
+      "mappings": {
+        "roundedDoublePaths": [{ "embeddedRoot": "items" }],
+        "fields": { "items.a": { "type": "number" } }
+      }
+    }
+  },
+  {
     "name": "invalid numeric comparison option",
     "indexType": "search",
     "valid": false,
+    "standaloneValid": false,
     "definition": {
       "mappings": { "fields": { "v": { "type": "number", "numericComparison": "unknown" } } }
     }
@@ -251,6 +1031,7 @@
     "name": "static Search vector with BSON-only input",
     "indexType": "search",
     "valid": true,
+    "standaloneValid": true,
     "definition": {
       "mappings": {
         "dynamic": false,
@@ -269,6 +1050,7 @@
     "name": "inferred vector type set",
     "indexType": "search",
     "valid": true,
+    "standaloneValid": true,
     "definition": {
       "typeSets": [
         {
@@ -293,6 +1075,7 @@
     "name": "fixed vector type set",
     "indexType": "search",
     "valid": true,
+    "standaloneValid": true,
     "definition": {
       "typeSets": [
         {
@@ -318,6 +1101,7 @@
     "name": "invalid binary vector dimensions",
     "indexType": "search",
     "valid": false,
+    "standaloneValid": false,
     "definition": {
       "typeSets": [
         {
@@ -343,6 +1127,7 @@
     "name": "invalid vector type set option",
     "indexType": "search",
     "valid": false,
+    "standaloneValid": false,
     "definition": {
       "typeSets": [
         {
@@ -371,7 +1156,8 @@
         "dynamic": true
       }
     },
-    "valid": true
+    "valid": true,
+    "standaloneValid": true
   },
   {
     "name": "nested mapping references",
@@ -394,7 +1180,8 @@
         }
       }
     },
-    "valid": true
+    "valid": true,
+    "standaloneValid": true
   },
   {
     "name": "invalid mapped type",
@@ -408,7 +1195,8 @@
         }
       }
     },
-    "valid": false
+    "valid": false,
+    "standaloneValid": false
   },
   {
     "name": "invalid partition count",
@@ -419,7 +1207,8 @@
       },
       "numPartitions": 3
     },
-    "valid": false
+    "valid": false,
+    "standaloneValid": false
   },
   {
     "name": "sorted-index base mapping",
@@ -430,6 +1219,7 @@
       }
     },
     "valid": true,
+    "standaloneValid": true,
     "flags": ["sortedIndex"]
   },
   {

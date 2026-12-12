@@ -9,7 +9,8 @@ import com.xgen.mongot.util.NumericUtils;
 /**
  * Take a RangeBoundDefinition and transform it into a Double. Depends on if this is a lower or an
  * upper bound, if this bound is inclusive or exclusive, and if the bound was specified as a long or
- * as a double.
+ * as a double. Both signs of zero share one physical lookup key. Canonicalize the transformed
+ * endpoints before checking whether the representable interval is empty.
  */
 public class RangeBoundToDoubleTransformer {
 
@@ -21,7 +22,7 @@ public class RangeBoundToDoubleTransformer {
       // If the lower bound is undefined, the lower bound is the minimum representable value.
       return MIN_VALUE;
     }
-    return getValue(bound.getLower().get(), bound.lowerInclusive(), true);
+    return getValue(bound.getLower().get(), bound.lowerInclusive(), true) + 0.0;
   }
 
   public static double getUpper(RangeBound<NumericPoint> bound) {
@@ -29,7 +30,7 @@ public class RangeBoundToDoubleTransformer {
       // If the upper bound is undefined, the upper bound is the maximum representable value.
       return MAX_VALUE;
     }
-    return getValue(bound.getUpper().get(), bound.upperInclusive(), false);
+    return getValue(bound.getUpper().get(), bound.upperInclusive(), false) + 0.0;
   }
 
   private static double getValue(NumericPoint point, boolean inclusive, boolean lower) {

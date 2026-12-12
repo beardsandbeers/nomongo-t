@@ -6,6 +6,7 @@ java_test_suite(
         "AicCreateSearchIndexesCommandTest.java",
         "AicDropSearchIndexCommandTest.java",
         "AicListSearchIndexesCommandTest.java",
+        "AicReplayCompatibilityTest.java",
         "AicUpdateSearchIndexCommandTest.java",
     ],
     tags = ["unit"],

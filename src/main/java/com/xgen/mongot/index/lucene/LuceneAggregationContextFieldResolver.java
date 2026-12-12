@@ -2,6 +2,7 @@ package com.xgen.mongot.index.lucene;
 
 import com.xgen.mongot.index.definition.FieldDefinition;
 import com.xgen.mongot.index.definition.NumberFieldDefinition;
+import com.xgen.mongot.index.definition.NumericFieldDefinition;
 import com.xgen.mongot.index.definition.NumericFieldOptions.Representation;
 import com.xgen.mongot.index.lucene.field.FieldName;
 import com.xgen.mongot.index.query.InvalidQueryException;
@@ -124,7 +125,7 @@ public final class LuceneAggregationContextFieldResolver implements AggregationF
   /** Resolves a numeric metric path to its Lucene doc-values field and representation. */
   public ResolvedNumericMetricField resolveNumericMetricField(
       FieldPath path, Optional<FieldPath> returnScope) throws InvalidQueryException {
-    NumberFieldDefinition numberFieldDef = getNumberFieldDefinition(path, returnScope);
+    NumericFieldDefinition numberFieldDef = getNumberFieldDefinition(path, returnScope);
     FieldName.TypeField typeField = getNumericTypeField(numberFieldDef);
     return new ResolvedNumericMetricField(
         typeField.getLuceneFieldName(path, returnScope),
@@ -252,9 +253,11 @@ public final class LuceneAggregationContextFieldResolver implements AggregationF
       types.add(FieldName.TypeField.OBJECT_ID);
     }
 
-    // A path whose only readable column is NULL holds no values search aggregation can return, so
-    // it is treated as unreadable rather than as a field that always aggregates to null.
-    return types.size() == 1 ? Set.of() : Set.copyOf(types);
+    // An omitted modern number remains eligible for metrics. Its NULL column is enough to
+    // preserve missing-value behavior when no other readable type survived the export.
+    return types.size() == 1 && !resolver.hasEmptyNumericPath(path, returnScope)
+        ? Set.of()
+        : Set.copyOf(types);
   }
 
   @Override
@@ -269,7 +272,7 @@ public final class LuceneAggregationContextFieldResolver implements AggregationF
         .orElseThrow(() -> new IllegalStateException("Unresolved token metric path: " + path));
   }
 
-  private NumberFieldDefinition getNumberFieldDefinition(
+  private NumericFieldDefinition getNumberFieldDefinition(
       FieldPath path, Optional<FieldPath> returnScope) throws InvalidQueryException {
     // TODO(CLOUDP-426510): support numeric aggregation over embedded documents.
     if (returnScope.isPresent()) {
@@ -277,6 +280,14 @@ public final class LuceneAggregationContextFieldResolver implements AggregationF
           "Numeric aggregation over embedded documents is not supported.");
     }
 
+    var resolver = this.facetContext.getFieldDefinitionResolver();
+    if (resolver.hasEmptyNumericPath(path, returnScope)) {
+      // Static replay has a real legacy grouping column and no modern metric column. Its
+      // representation selects an absent V2 column, yielding ordinary empty numeric DocValues.
+      return resolver
+          .getQueryFieldDefinition(path, returnScope, FieldDefinition::numberFacetFieldDefinition)
+          .orElseThrow();
+    }
     var numberFieldDef =
         this.facetContext
             .getFieldDefinitionResolver()
@@ -291,11 +302,10 @@ public final class LuceneAggregationContextFieldResolver implements AggregationF
   /**
    * Maps a {@link NumberFieldDefinition} to its Lucene doc-values type for search aggregation.
    *
-   * <p>Search aggregation resolves only v2 {@link NumberFieldDefinition} types ({@link
-   * FieldName.TypeField#NUMBER_INT64_V2} / {@link FieldName.TypeField#NUMBER_DOUBLE_V2}), not
-   * legacy number facet fields used by non-search-agg facet queries.
+   * <p>Numeric metrics read the V2 values for the requested representation, including an empty
+   * column for a modern {@link NumberFieldDefinition} omitted from a static export.
    */
-  static FieldName.TypeField getNumericTypeField(NumberFieldDefinition numberFieldDef) {
+  static FieldName.TypeField getNumericTypeField(NumericFieldDefinition numberFieldDef) {
     return switch (numberFieldDef.options().representation()) {
       case DOUBLE -> FieldName.TypeField.NUMBER_DOUBLE_V2;
       case INT64 -> FieldName.TypeField.NUMBER_INT64_V2;

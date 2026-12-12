@@ -225,12 +225,10 @@ public class InVectorQueryFactoryTest {
         Stream.of(1.123, 2.345)
             .map(LuceneDoubleConversionUtils::toLong)
             .collect(Collectors.toList());
-    List<Long> longs = Stream.of(1.123, 2.345).map(Double::longValue).collect(Collectors.toList());
 
     List<NonNullValue> doubleValues =
         List.of(ValueBuilder.doubleNumber(1.123), ValueBuilder.doubleNumber(2.345));
 
-    long[] longArr = longs.stream().mapToLong(Long::longValue).toArray();
     long[] doubleArr = doubles.stream().mapToLong(Long::longValue).toArray();
 
     var operator = MqlFilterOperatorBuilder.in().values(doubleValues).build();
@@ -246,11 +244,9 @@ public class InVectorQueryFactoryTest {
                 .add(
                     new ConstantScoreQuery(
                         new BooleanQuery.Builder()
+                            .add(LongPoint.newSetQuery("$type:int64/a"), BooleanClause.Occur.SHOULD)
                             .add(
-                                LongPoint.newSetQuery("$type:int64/a", longArr),
-                                BooleanClause.Occur.SHOULD)
-                            .add(
-                                LongPoint.newSetQuery("$type:int64Multiple/a", longs),
+                                LongPoint.newSetQuery("$type:int64Multiple/a"),
                                 BooleanClause.Occur.SHOULD)
                             .add(
                                 LongPoint.newSetQuery("$type:double/a", doubleArr),
@@ -273,12 +269,10 @@ public class InVectorQueryFactoryTest {
         Stream.of(1.123, 2.345)
             .map(LuceneDoubleConversionUtils::toLong)
             .collect(Collectors.toList());
-    List<Long> longs = Stream.of(1.123, 2.345).map(Double::longValue).collect(Collectors.toList());
 
     List<NonNullValue> doubleValues =
         List.of(ValueBuilder.doubleNumber(1.123), ValueBuilder.doubleNumber(2.345));
 
-    long[] longArr = longs.stream().mapToLong(Long::longValue).toArray();
     long[] doubleArr = doubles.stream().mapToLong(Long::longValue).toArray();
 
     var operator = MqlFilterOperatorBuilder.in().values(doubleValues).build();
@@ -294,11 +288,9 @@ public class InVectorQueryFactoryTest {
                 .add(
                     new ConstantScoreQuery(
                         new BooleanQuery.Builder()
+                            .add(LongField.newSetQuery("$type:int64/a"), BooleanClause.Occur.SHOULD)
                             .add(
-                                LongField.newSetQuery("$type:int64/a", longArr),
-                                BooleanClause.Occur.SHOULD)
-                            .add(
-                                LongPoint.newSetQuery("$type:int64Multiple/a", longs),
+                                LongPoint.newSetQuery("$type:int64Multiple/a"),
                                 BooleanClause.Occur.SHOULD)
                             .add(
                                 LongField.newSetQuery("$type:double/a", doubleArr),

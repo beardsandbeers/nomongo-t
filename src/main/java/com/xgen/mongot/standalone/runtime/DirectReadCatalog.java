@@ -402,6 +402,24 @@ public final class DirectReadCatalog {
     return acquire(generation.indexId.toHexString(), generation.uniqueString());
   }
 
+  /** A mapping export needs the definition published when its physical field metadata was read. */
+  boolean hasCurrentMappingDefinition(GenerationReadLeases.Lease lease) {
+    var generation = lease.index().getGenerationId();
+    synchronized (this.manager) {
+      var current = this.live.getIndexById(generation.indexId);
+      if (lease.retired()
+          || current.isEmpty()
+          || !current.get().getGenerationId().equals(generation)) {
+        throw Status.UNAVAILABLE
+            .withDescription("Mapping generation was retired")
+            .asRuntimeException();
+      }
+      // The published definition is immutable. Identity also distinguishes native definitions
+      // whose optional version is absent or unchanged across publications.
+      return current.get().getDefinition() == lease.definition();
+    }
+  }
+
   /** Validates an existing lease; compatible logical revisions do not retire its readers. */
   public boolean isGenerationReady(GenerationId generation) {
     var liveGeneration = this.live.getIndexById(generation.indexId);
@@ -454,18 +472,12 @@ public final class DirectReadCatalog {
   }
 
   public BsonDocument publicDefinition(IndexDefinition definition) {
-    var result = new BsonDocument();
-    result.putAll(
-        this.local.owns(definition.getIndexId())
-            ? new org.bson.RawBsonDocument(StandaloneDefinitionValidator.normalize(definition))
-            : IndexMapper.toExternal(definition).toBson());
-    return result;
+    return this.local.owns(definition.getIndexId())
+        ? StandaloneDefinitionValidator.publicDefinition(definition)
+        : IndexMapper.toExternal(definition).toBson();
   }
 
   private ByteString encodeDefinition(IndexDefinition definition) {
-    return ByteString.copyFrom(
-        this.local.owns(definition.getIndexId())
-            ? StandaloneDefinitionValidator.normalize(definition)
-            : StandaloneDefinitionValidator.encode(publicDefinition(definition)));
+    return ByteString.copyFrom(StandaloneDefinitionValidator.encode(publicDefinition(definition)));
   }
 }

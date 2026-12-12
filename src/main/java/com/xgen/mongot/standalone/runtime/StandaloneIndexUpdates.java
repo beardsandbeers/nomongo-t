@@ -14,6 +14,7 @@ import com.xgen.mongot.standalone.catalog.IndexMigration.State;
 import com.xgen.mongot.standalone.catalog.IndexSchemaUpdate;
 import com.xgen.mongot.standalone.catalog.IndexUpdateCompatibility;
 import com.xgen.mongot.standalone.catalog.LocalIndexCatalog;
+import com.xgen.mongot.standalone.catalog.StandaloneDefinitionValidator;
 import com.xgen.mongot.standalone.config.StandaloneConfig;
 import com.xgen.mongot.standalone.grpc.IndexDescription;
 import com.xgen.mongot.standalone.grpc.UpdateIndexRequest;
@@ -732,9 +733,9 @@ public final class StandaloneIndexUpdates implements Closeable {
                                       .orElseThrow())
                               .setDefinitionBson(
                                   com.google.protobuf.ByteString.copyFrom(
-                                      com.xgen.mongot.standalone.catalog
-                                          .StandaloneDefinitionValidator.normalize(
-                                          schema.target().getIndexDefinition())))
+                                      StandaloneDefinitionValidator.encode(
+                                          StandaloneDefinitionValidator.publicDefinition(
+                                              schema.target().getIndexDefinition()))))
                               .build());
                     } catch (io.grpc.StatusRuntimeException ignored) {
                       // Durable schema and unchanged data remain available for retry/restart.

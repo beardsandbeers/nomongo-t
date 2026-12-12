@@ -811,10 +811,14 @@ public class DrillSidewaysInfoBuilder {
     List<FieldPath> paths = getLeafOperatorPaths(operator);
     for (FieldPath path : paths) {
       String pathName = path.toString();
-      if (state.pathToFacetNames.containsKey(pathName)) {
-        for (String facetName : state.pathToFacetNames.get(pathName)) {
-          state.operatorsByFacet.computeIfAbsent(facetName, k -> new ArrayList<>()).add(operator);
-        }
+      var facetNames = state.pathToFacetNames.get(pathName);
+      if (facetNames == null) {
+        // The optimized query can only apply this selection through a drill-down dimension.
+        state.optimizationStatus = DrillSidewaysInfo.QueryOptimizationStatus.GENERIC;
+        return;
+      }
+      for (String facetName : facetNames) {
+        state.operatorsByFacet.computeIfAbsent(facetName, k -> new ArrayList<>()).add(operator);
       }
     }
   }

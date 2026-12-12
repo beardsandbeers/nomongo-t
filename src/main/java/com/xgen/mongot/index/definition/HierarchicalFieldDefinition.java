@@ -8,6 +8,11 @@ public interface HierarchicalFieldDefinition {
 
   Map<String, FieldDefinition> fields();
 
+  /** Preserve registration when a serialized mapping is parsed again. */
+  default Map<String, FieldDefinition> fieldsForBson() {
+    return fieldHierarchyContext().fieldsForBson(fields());
+  }
+
   DynamicDefinition dynamic();
 
   FieldHierarchyContext fieldHierarchyContext();

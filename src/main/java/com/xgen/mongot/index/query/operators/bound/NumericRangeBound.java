@@ -11,12 +11,35 @@ import java.util.Optional;
 
 public final class NumericRangeBound extends RangeBound<NumericPoint> {
 
+  private record OrderingErrors(
+      BsonParseContext source, Optional<String> physical, Optional<String> computed) {}
+
+  private final Optional<OrderingErrors> orderingErrors;
+
   public NumericRangeBound(
       Optional<NumericPoint> lower,
       Optional<NumericPoint> upper,
       boolean lowerInclusive,
       boolean upperInclusive) {
+    this(lower, upper, lowerInclusive, upperInclusive, Optional.empty());
+  }
+
+  private NumericRangeBound(
+      Optional<NumericPoint> lower,
+      Optional<NumericPoint> upper,
+      boolean lowerInclusive,
+      boolean upperInclusive,
+      Optional<OrderingErrors> orderingErrors) {
     super(lower, upper, lowerInclusive, upperInclusive);
+    this.orderingErrors = orderingErrors;
+  }
+
+  /** A dotted declaration can shadow a physical field in a different document scope. */
+  public Optional<String> errorForResolvedPath(boolean computed) {
+    if (this.orderingErrors.isEmpty()) return Optional.empty();
+    var errors = this.orderingErrors.get();
+    var error = computed ? errors.computed() : errors.physical();
+    return error.map(reason -> errors.source().deserializationException(reason).getMessage());
   }
 
   public static NumericRangeBound create(
@@ -40,20 +63,34 @@ public final class NumericRangeBound extends RangeBound<NumericPoint> {
       List<FieldPath> paths)
       throws BsonParseException {
     var expressions = context.expressionFields();
-    if (expressions.isEmpty() || lower.isEmpty() || upper.isEmpty()) {
+    if (expressions.isEmpty()
+        || lower.isEmpty()
+        || upper.isEmpty()
+        || paths.stream().noneMatch(path -> expressions.contains(path.toString()))) {
       return create(context, lower, upper, lowerInclusive, upperInclusive);
     }
-    long computedPaths =
-        paths.stream().filter(path -> expressions.contains(path.toString())).count();
-    if (computedPaths < paths.size()) {
-      RangeBound.validate(context, lower, upper, lowerInclusive, upperInclusive);
+    var physicalError = nativeOrderError(lower, upper, lowerInclusive, upperInclusive);
+    int order =
+        MqlComparator.compare(lower.get().toBson().asNumber(), upper.get().toBson().asNumber());
+    var computedError = orderError(order, lowerInclusive, upperInclusive);
+    if (physicalError.isPresent()
+        && paths.stream().anyMatch(path -> !expressions.contains(path.toString()))) {
+      return context.handleSemanticError(physicalError.get());
     }
-    if (computedPaths > 0) {
-      int order =
-          MqlComparator.compare(lower.get().toBson().asNumber(), upper.get().toBson().asNumber());
-      validateOrder(context, order, lowerInclusive, upperInclusive);
+    if (computedError.isPresent()
+        && (computedError.equals(physicalError)
+            || paths.stream()
+                .anyMatch(path -> path.isAtRoot() && expressions.contains(path.toString())))) {
+      return context.handleSemanticError(computedError.get());
     }
-    return new NumericRangeBound(lower, upper, lowerInclusive, upperInclusive);
+
+    // Only the index knows the owner of a dotted declaration. When the orderings
+    // disagree on validity or on the error reason, resolve the diagnostic at query opening.
+    var errors =
+        physicalError.isPresent() || computedError.isPresent()
+            ? Optional.of(new OrderingErrors(context, physicalError, computedError))
+            : Optional.<OrderingErrors>empty();
+    return new NumericRangeBound(lower, upper, lowerInclusive, upperInclusive, errors);
   }
 
   @Override

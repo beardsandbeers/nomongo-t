@@ -48,11 +48,15 @@ class EqualsQueryFactory {
     this.numericRangeQueryFactory = numericRangeQueryFactory;
   }
 
-  Query fromValue(Value value, FieldPath path, Optional<FieldPath> embeddedRoot)
+  Query fromValue(Value value, FieldPath path, SingleQueryContext context)
       throws InvalidQueryException {
+    var embeddedRoot = context.getEmbeddedRoot();
     return switch (value) {
       case DateValue dateValue -> dateQuery(dateValue, path, embeddedRoot);
-      case NumericValue numericValue -> numericQuery(numericValue, path, embeddedRoot);
+      case NumericValue numericValue ->
+          this.numericRangeQueryFactory
+              .fromBounds(numericValue.getNumericRangeBound(), context.getIndexReader())
+              .apply(path, embeddedRoot);
       case StringValue stringValue -> stringQuery(stringValue, path, embeddedRoot);
       case BooleanValue booleanValue -> booleanQuery(booleanValue, path, embeddedRoot);
       case ObjectIdValue objectIdValue -> objectIdQuery(objectIdValue, path, embeddedRoot);
@@ -61,8 +65,7 @@ class EqualsQueryFactory {
     };
   }
 
-  private Query booleanQuery(
-      BooleanValue booleanEquals, FieldPath path, Optional<FieldPath> embeddedRoot) {
+  Query booleanQuery(BooleanValue booleanEquals, FieldPath path, Optional<FieldPath> embeddedRoot) {
     // We use a ConstantScoreQuery so that the score does not factor in the
     // tf/idf computed due to the TermQuery.
     return new ConstantScoreQuery(
@@ -89,14 +92,6 @@ class EqualsQueryFactory {
       throws InvalidQueryException {
     return this.dateRangeQueryFactory
         .fromBounds(dateValue.getDateRangeBound())
-        .apply(path, embeddedRoot);
-  }
-
-  private Query numericQuery(
-      NumericValue numericValue, FieldPath path, Optional<FieldPath> embeddedRoot)
-      throws InvalidQueryException {
-    return this.numericRangeQueryFactory
-        .fromBounds(numericValue.getNumericRangeBound())
         .apply(path, embeddedRoot);
   }
 

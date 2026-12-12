@@ -493,6 +493,54 @@ public class ConfigManagerChangePlannerTest {
     assertNoDroppedIndexes(plan);
   }
 
+  private static SearchIndexDefinition sortedDefinition(BsonDocument definition, String sort)
+      throws Exception {
+    definition.put("sort", BsonDocument.parse(sort));
+    return SearchIndexDefinition.fromBson(definition);
+  }
+
+  @Test
+  public void plan_newPriorityAtSameVersion_comparesLiveAndStagedSorts() throws Exception {
+    var bson =
+        SearchIndexDefinitionBuilder.builder().defaultMetadata().dynamicMapping().build().toBson();
+    bson.put("mappings", BsonDocument.parse("{fields:{a:{type:'number'},b:{type:'number'}}}"));
+    var original = sortedDefinition(bson, "{a:1,b:1}");
+    var staged = sortedDefinition(bson, "{b:1,a:1}");
+    var reversed = sortedDefinition(bson, "{a:-1,b:1}");
+    var mocks = Mocks.withIndexes(original);
+    var live = mocks.indexCatalog.getIndexById(original.getIndexId()).orElseThrow();
+
+    assertIndexModified(staged, mocks.plan(emptyList(), List.of(staged), emptyList()));
+    mocks.configStateMocks.addIndex(
+        SearchIndexDefinitionGenerationBuilder.create(
+            staged,
+            live.getDefinitionGeneration().getGenerationId().generation.incrementUser(),
+            emptyList()),
+        ConfigStateMocks.State.STAGED);
+    assertNoModifiedIndexes(mocks.plan(emptyList(), List.of(staged), emptyList()));
+    assertIndexModified(original, mocks.plan(emptyList(), List.of(original), emptyList()));
+    assertIndexModified(reversed, mocks.plan(emptyList(), List.of(reversed), emptyList()));
+  }
+
+  @Test
+  public void plan_referencedTypeSetChange_rebuildsWithUnchangedSort() throws Exception {
+    var bson =
+        SearchIndexDefinitionBuilder.builder().defaultMetadata().dynamicMapping().build().toBson();
+    bson.remove("definitionVersion");
+    bson.put(
+        "mappings",
+        BsonDocument.parse(
+            "{dynamic:{typeSet:'d'},fields:{p:{type:'document',fields:{k:{type:'number',representation:'int64'}}}}}"));
+    bson.put("typeSets", BsonDocument.parse("{v:[{name:'d',types:[{type:'boolean'}]}]}").get("v"));
+    var original = sortedDefinition(bson, "{'p.k':1}");
+    var mocks = Mocks.withIndexes(original);
+    bson.put("typeSets", BsonDocument.parse("{v:[{name:'d',types:[{type:'date'}]}]}").get("v"));
+    var desired = SearchIndexDefinition.fromBson(bson);
+
+    assertNoModifiedIndexes(mocks.plan(emptyList(), List.of(original), emptyList()));
+    assertIndexModified(desired, mocks.plan(emptyList(), List.of(desired), emptyList()));
+  }
+
   @Test
   public void testSingleIndexExistsModifiedIndexDesiredMappingsProducesModification()
       throws Exception {

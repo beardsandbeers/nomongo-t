@@ -1008,6 +1008,24 @@ public class MaterializedViewIndexGenerationUtilTest {
   }
 
   @Test
+  public void skipInitialSync_search_prioritySwapReusesEmbeddings_butVersionOnlyForcesSync()
+      throws Exception {
+    var bson = searchDefWithAutoEmbed(1, false).toBson();
+    var fields = bson.getDocument("mappings").getDocument("fields");
+    fields.put("a", BsonDocument.parse("{type:'number'}"));
+    fields.put("b", BsonDocument.parse("{type:'number'}"));
+    bson.put("sort", BsonDocument.parse("{a:1,b:1}"));
+    var before = SearchIndexDefinition.fromBson(bson);
+    bson.put("definitionVersion", new org.bson.BsonInt64(2));
+    var unchanged = SearchIndexDefinition.fromBson(bson);
+    bson.put("sort", BsonDocument.parse("{b:1,a:1}"));
+    var swapped = SearchIndexDefinition.fromBson(bson);
+
+    assertFalse(MaterializedViewIndexGenerationUtil.skipInitialSync(before, unchanged));
+    assertTrue(MaterializedViewIndexGenerationUtil.skipInitialSync(before, swapped));
+  }
+
+  @Test
   public void skipInitialSync_search_sortOnly_returnsTrue() {
     SearchIndexDefinition def1 = searchDefWithAutoEmbed(1L, false);
     SearchIndexDefinition def2 =

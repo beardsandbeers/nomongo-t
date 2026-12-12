@@ -292,6 +292,62 @@ public class SearchFieldDefinitionResolver implements FieldDefinitionResolver {
     return getFieldDefinition(path, root).flatMap(stored).isPresent();
   }
 
+  @Override
+  public boolean roundsIntegerOperandsForDoubleColumn(FieldPath path, Optional<FieldPath> scope) {
+    return hasFrozenRoundedDoublePath(path, scope)
+        || getQueryFieldDefinitions(path, scope).stream()
+            .flatMap(field -> field.numberFieldDefinition().stream())
+            .anyMatch(number -> number.options().indexesIntegersAsDoubles());
+  }
+
+  public boolean hasFrozenRoundedDoublePath(FieldPath path, Optional<FieldPath> scope) {
+    return hasFrozenNumericPath(
+        this.indexDefinition.getMappings().roundedDoublePaths(), path, scope);
+  }
+
+  public boolean hasFrozenExactDoubleFacetPath(FieldPath path, Optional<FieldPath> scope) {
+    return hasFrozenNumericPath(
+        this.indexDefinition.getMappings().exactDoubleFacetPaths(), path, scope);
+  }
+
+  /**
+   * The source allowed numeric reads at this path, but no modern numeric column survived export.
+   */
+  public boolean hasEmptyNumericPath(FieldPath path, Optional<FieldPath> scope) {
+    return hasFrozenNumericPath(
+        this.indexDefinition.getMappings().emptyNumericPaths(), path, scope);
+  }
+
+  /** The source facet read several columns at this root path, and export kept only one. */
+  public boolean hasMultiColumnFacetPath(FieldPath path) {
+    return hasFrozenNumericPath(
+        this.indexDefinition.getMappings().multiColumnFacetPaths(), path, Optional.empty());
+  }
+
+  private static boolean hasFrozenNumericPath(
+      Set<DocumentFieldDefinition.NumericPath> frozen, FieldPath path, Optional<FieldPath> scope) {
+    return !frozen.isEmpty()
+        && frozen.contains(
+            new DocumentFieldDefinition.NumericPath(
+                path.toString(), scope.map(FieldPath::toString)));
+  }
+
+  /** Only the active modern facet spellings contribute to its double column. */
+  public boolean roundsModernDoubleFacetOperands(FieldPath path, Optional<FieldPath> scope) {
+    return hasFrozenRoundedDoublePath(path, scope)
+        || getQueryFieldDefinitions(path, scope).stream()
+            .anyMatch(field -> contributesRoundedModernDoubleFacet(field, scope));
+  }
+
+  public static boolean contributesRoundedModernDoubleFacet(
+      FieldDefinition field, Optional<FieldPath> scope) {
+    return (scope.isPresent() || !usesLegacyNumberFacet(field))
+        && field
+            .numberFieldDefinition()
+            .filter(number -> number.options().indexesIntegersAsDoubles())
+            .isPresent();
+  }
+
   /** Integer points/DocValues may also contain rounded doubles from another BSON spelling. */
   public boolean hasIntegerJoinContributor(FieldPath path) {
     return getQueryFieldDefinitions(path, Optional.empty()).stream()
@@ -304,13 +360,17 @@ public class SearchFieldDefinitionResolver implements FieldDefinitionResolver {
   }
 
   public boolean hasLossyIntegerContributor(FieldPath path) {
-    return path.toString().contains(".")
-        && getQueryFieldDefinitions(path, Optional.empty()).stream()
-            .flatMap(field -> field.numberFieldDefinition().stream())
-            .anyMatch(
-                number ->
-                    number.options().representation() == NumericFieldOptions.Representation.INT64
-                        && number.options().indexDoubles());
+    return path.toString().contains(".") && indexesDoublesAsInt64(path, Optional.empty());
+  }
+
+  @Override
+  public boolean indexesDoublesAsInt64(FieldPath path, Optional<FieldPath> scope) {
+    return getQueryFieldDefinitions(path, scope).stream()
+        .flatMap(field -> field.numberFieldDefinition().stream())
+        .anyMatch(
+            number ->
+                number.options().representation() == NumericFieldOptions.Representation.INT64
+                    && number.options().indexDoubles());
   }
 
   public boolean usesExactNumericOrder(FieldPath path, Optional<FieldPath> root) {

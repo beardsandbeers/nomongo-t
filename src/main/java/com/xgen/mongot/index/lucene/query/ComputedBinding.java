@@ -24,6 +24,7 @@ import com.xgen.mongot.index.query.operators.KnnBetaOperator;
 import com.xgen.mongot.index.query.operators.MaterializedJoinOperator;
 import com.xgen.mongot.index.query.operators.Operator;
 import com.xgen.mongot.index.query.operators.QueryStringOperator;
+import com.xgen.mongot.index.query.operators.RangeOperator;
 import com.xgen.mongot.index.query.operators.SpanOperator;
 import com.xgen.mongot.index.query.operators.VectorSearchOperator;
 import com.xgen.mongot.index.query.sort.SortSelector;
@@ -216,6 +217,10 @@ public final class ComputedBinding {
     this.paths = Map.copyOf(paths);
   }
 
+  Set<String> names() {
+    return this.expressions.names();
+  }
+
   boolean contains(FieldPath path, Optional<FieldPath> scope) throws InvalidQueryException {
     for (var prefix : path.getPathHierarchy()) {
       if (scope.equals(this.owners.get(prefix.toString()))) {
@@ -261,6 +266,13 @@ public final class ComputedBinding {
       }
       case HasAncestorOperator ancestor -> {
         validatePhysicalOperator(ancestor.operator(), Optional.of(ancestor.ancestorPath()));
+        return;
+      }
+      case RangeOperator range -> {
+        for (var path : range.paths()) {
+          requirePhysical(path, owner);
+        }
+        RangeQueryFactory.validateNumericOrder(range.bounds(), false);
         return;
       }
       case MaterializedJoinOperator join -> {

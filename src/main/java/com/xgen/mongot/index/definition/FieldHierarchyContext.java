@@ -1,7 +1,9 @@
 package com.xgen.mongot.index.definition;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
 import com.google.common.collect.Sets;
 import com.xgen.mongot.util.CheckedStream;
 import com.xgen.mongot.util.FieldPath;
@@ -47,16 +49,68 @@ public class FieldHierarchyContext {
    */
   private final int numEmbeddedDocumentsLayers;
 
+  // Only for serialization. Field resolution and equality continue to use registered fields.
+  private final ImmutableList<String> originalOrder;
+
   FieldHierarchyContext(
       ImmutableMap<FieldPath, FieldDefinition> rootFields,
       ImmutableMap<FieldPath, ImmutableMap<FieldPath, FieldDefinition>> fieldsByEmbeddedRoot,
       ImmutableMap<FieldPath, EmbeddedDocumentsFieldDefinition>
           embeddedFieldDefinitionByEmbeddedRoot,
       int numEmbeddedDocumentsLayers) {
+    this(
+        rootFields,
+        fieldsByEmbeddedRoot,
+        embeddedFieldDefinitionByEmbeddedRoot,
+        numEmbeddedDocumentsLayers,
+        ImmutableList.of());
+  }
+
+  private FieldHierarchyContext(
+      ImmutableMap<FieldPath, FieldDefinition> rootFields,
+      ImmutableMap<FieldPath, ImmutableMap<FieldPath, FieldDefinition>> fieldsByEmbeddedRoot,
+      ImmutableMap<FieldPath, EmbeddedDocumentsFieldDefinition>
+          embeddedFieldDefinitionByEmbeddedRoot,
+      int numEmbeddedDocumentsLayers,
+      ImmutableList<String> originalOrder) {
     this.rootFields = rootFields;
     this.fieldsByEmbeddedRoot = fieldsByEmbeddedRoot;
     this.embeddedFieldDefinitionByEmbeddedRoot = embeddedFieldDefinitionByEmbeddedRoot;
     this.numEmbeddedDocumentsLayers = numEmbeddedDocumentsLayers;
+    this.originalOrder = originalOrder;
+  }
+
+  record ParsedFields(Map<String, FieldDefinition> fields, FieldHierarchyContext hierarchy) {}
+
+  /**
+   * Released parsers registered fields by iterating a default-sized HashMap. A heavily colliding
+   * bucket can change order when reinserted, reversing the winner of a dotted alias. Preserve the
+   * original insertion order for publication in that case, and the historical encoding otherwise.
+   */
+  static ParsedFields parseFields(Map<String, FieldDefinition> input, boolean embedded)
+      throws IllegalEmbeddedFieldException {
+    var registered = registrationOrder(input);
+    var originalOrder =
+        Iterables.elementsEqual(input.keySet(), registered.keySet())
+                || Iterables.elementsEqual(
+                    registered.keySet(), registrationOrder(registered).keySet())
+            ? ImmutableList.<String>of()
+            : ImmutableList.copyOf(input.keySet());
+    return new ParsedFields(registered, create(registered, embedded, true, originalOrder));
+  }
+
+  private static Map<String, FieldDefinition> registrationOrder(
+      Map<String, FieldDefinition> input) {
+    // Neither the map copy constructor nor putAll preserves the original capacity progression.
+    var registered = new HashMap<String, FieldDefinition>();
+    input.forEach(registered::put);
+    return registered;
+  }
+
+  Map<String, FieldDefinition> fieldsForBson(Map<String, FieldDefinition> fields) {
+    return this.originalOrder.isEmpty()
+        ? fields
+        : this.originalOrder.stream().collect(ImmutableMap.toImmutableMap(key -> key, fields::get));
   }
 
   /**
@@ -92,6 +146,19 @@ public class FieldHierarchyContext {
     return this.embeddedFieldDefinitionByEmbeddedRoot;
   }
 
+  /** Override only the declaration used by returnScope. Child mappings stay per BSON spelling. */
+  FieldHierarchyContext withReturnScopes(
+      Map<FieldPath, EmbeddedDocumentsFieldDefinition> selected) {
+    var roots = new HashMap<>(this.embeddedFieldDefinitionByEmbeddedRoot);
+    roots.putAll(selected);
+    return new FieldHierarchyContext(
+        this.rootFields,
+        this.fieldsByEmbeddedRoot,
+        ImmutableMap.copyOf(roots),
+        this.numEmbeddedDocumentsLayers,
+        this.originalOrder);
+  }
+
   public ImmutableMap<FieldPath, FieldDefinition> getRootFields() {
     return this.rootFields;
   }
@@ -107,7 +174,7 @@ public class FieldHierarchyContext {
    */
   static FieldHierarchyContext createForDocumentsField(Map<String, FieldDefinition> fields)
       throws IllegalEmbeddedFieldException {
-    return create(fields, false, true);
+    return create(fields, false, true, ImmutableList.of());
   }
 
   /**
@@ -117,13 +184,17 @@ public class FieldHierarchyContext {
    */
   static FieldHierarchyContext createForEmbeddedDocumentsField(Map<String, FieldDefinition> fields)
       throws IllegalEmbeddedFieldException {
-    return create(fields, true, true);
+    return create(fields, true, true, ImmutableList.of());
   }
 
   /** Reconstruct the whole-field, last-declaration-wins view used by older Lucene generations. */
   static FieldHierarchyContext legacy(HierarchicalFieldDefinition field) {
     try {
-      return create(field.fields(), field instanceof EmbeddedDocumentsFieldDefinition, false);
+      return create(
+          field.fields(),
+          field instanceof EmbeddedDocumentsFieldDefinition,
+          false,
+          ImmutableList.of());
     } catch (IllegalEmbeddedFieldException e) {
       throw new IllegalStateException(
           "Previously validated mapping has conflicting embedded roots", e);
@@ -131,7 +202,10 @@ public class FieldHierarchyContext {
   }
 
   private static FieldHierarchyContext create(
-      Map<String, FieldDefinition> fields, boolean isEmbeddedDocs, boolean mergeAliases)
+      Map<String, FieldDefinition> fields,
+      boolean isEmbeddedDocs,
+      boolean mergeAliases,
+      ImmutableList<String> originalOrder)
       throws IllegalEmbeddedFieldException {
     Map<FieldPath, Map<FieldPath, FieldDefinition>> fieldsByEmbeddedRoot = new HashMap<>();
     Map<FieldPath, FieldDefinition> rootFields = new HashMap<>();
@@ -162,7 +236,8 @@ public class FieldHierarchyContext {
                 ImmutableMap.toImmutableMap(
                     Map.Entry::getKey, entry -> ImmutableMap.copyOf(entry.getValue()))),
         ImmutableMap.copyOf(embeddedFieldDefinitionByEmbeddedRoot),
-        numEmbeddedDocumentLayers);
+        numEmbeddedDocumentLayers,
+        originalOrder);
   }
 
   private static void populateRelativeRoots(

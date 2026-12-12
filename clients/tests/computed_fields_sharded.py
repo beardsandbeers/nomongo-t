@@ -5,10 +5,11 @@ from datetime import datetime
 from time import monotonic, sleep
 from uuid import uuid4
 
-from bson import Int64
+from bson import Int64, MinKey
 from pymongo import MongoClient
 from pymongo.errors import OperationFailure
 from search_aggregation_sharded import check_aggregation_merge
+from search_alias_facets import check_alias_facets
 from search_numeric_membership import check_numeric_membership
 
 
@@ -41,6 +42,33 @@ def check_drill_sideways(collection):
     for option, anchor, expected in (("searchAfter", 0, [2]), ("searchBefore", 1, [-1])):
         page = list(collection.aggregate([{"$search": {**stage, option: hits[anchor]["token"]}}]))
         assert [row["_id"] for row in page] == expected, page
+
+    # A same-path exclusion is still required for hits and for the unrelated facet.
+    negative = {
+        "compound": {
+            "mustNot": [{"equals": {"path": "reserved", "value": 1}}],
+            "doesNotAffect": "slots",
+        }
+    }
+    for path in ("reserved", "copy"):
+        gate = {"range": {"path": path, "gte": 0}}
+        query = {
+            "index": "pickup",
+            "count": {"type": "total"},
+            "facet": {
+                "operator": {"compound": {"filter": [gate, selections[1], negative]}},
+                "facets": stage["facet"]["facets"],
+            },
+        }
+        if path == "copy":
+            query["computedFields"] = {"copy": "$reserved"}
+        hits = list(collection.aggregate([{"$search": query}], batchSize=1))
+        assert [row["_id"] for row in hits] == [2], (path, hits)
+        meta = next(collection.aggregate([{"$searchMeta": query}]))
+        assert meta["count"]["total"] == 1, (path, meta)
+        assert [b["count"] for b in meta["facet"]["priorities"]["buckets"]] == [1], (path, meta)
+        if path == "copy":
+            assert [b["count"] for b in meta["facet"]["slots"]["buckets"]] == [1, 1, 2], meta
 
     for child in (False, True):
         check_scored_selections(collection, child)
@@ -273,6 +301,13 @@ def check(collection, mixed_version=False, legacy_shard_sort=False, drill_sidewa
         }
         for i, n in [(-2, 3), (-1, 1), (1, 4), (2, 2)]
     ]
+    # This user field has the same spelling as the physical sort's internal companion.
+    # The negative shard must send a boolean winner from a mixed numeric/boolean column.
+    user_key = "$meta/nullness/reserved"
+    if not mixed_version:
+        docs[0][user_key] = False
+        docs[1][user_key] = 2.5
+        docs[2][user_key] = -1.0
     if drill_sideways:
         # Both selected siblings have the same parent. The other shard contributes only buckets.
         for doc, values in zip(docs, ([], [1, 3], [4], [2]), strict=True):
@@ -294,6 +329,8 @@ def check(collection, mixed_version=False, legacy_shard_sort=False, drill_sidewa
             },
         },
     }
+    if not mixed_version:
+        definition["mappings"]["fields"][user_key] = [{"type": "number"}, {"type": "boolean"}]
     if drill_sideways:
         definition["mappings"]["fields"]["items"] = {
             "type": "embeddedDocuments",
@@ -425,6 +462,18 @@ def check(collection, mixed_version=False, legacy_shard_sort=False, drill_sidewa
             collection.aggregate([{"$searchMeta": {"index": "pickup", "facet": metric, **options}}])
         )
 
+    for order in ({user_key: 1}, {user_key: 1, "reserved": 1}):
+        hits = rows(
+            {**native, "sort": order},
+            {"$project": {"reserved": 1, "key": {"$meta": "sortKey"}}},
+        )
+        assert [row["_id"] for row in hits] == [2, 1, -1, -2], hits
+        for row, value in zip(hits, [MinKey(), -1.0, 2.5, False], strict=True):
+            expected = [value] if len(order) == 1 else [value, row["reserved"]]
+            assert row["key"] == expected, row
+        bucket = endpoints(sort=order)[0]["facet"]["slots"]["buckets"][0]
+        assert (bucket["firstSlot"], bucket["lastSlot"]) == (2, 3), bucket
+
     expected_metrics = endpoints(sort={"reserved": -1})
     assert endpoints(sort={"reserved": 1}) != expected_metrics
     assert (
@@ -513,6 +562,12 @@ def main(uri, mixed_version, drill_sideways=False, legacy_shard_sort=False):
                 client.admin.command("split", numeric.full_name, middle={"_id": 0})
                 client.admin.command("moveChunk", numeric.full_name, find={"_id": 1}, to=shards[1])
                 check_numeric_membership(numeric)
+                aliases = db.aliasFacets
+                client.admin.command("shardCollection", aliases.full_name, key={"_id": 1})
+                client.admin.command("split", aliases.full_name, middle={"_id": 0})
+                client.admin.command("moveChunk", aliases.full_name, find={"_id": 1}, to=shards[1])
+                check_alias_facets(aliases)
+                check_alias_facets(db.aliasFacetsLocal)
             if not legacy_shard_sort and not mixed_version:
                 paged = db.pagedShards
                 client.admin.command("shardCollection", paged.full_name, key={"_id": 1})

@@ -26,8 +26,7 @@ import org.apache.lucene.util.FixedBitSet;
 
 public final class RangeQueryUtils {
 
-  // Records whether numeric int/float field pairs happen to store non-overlapping (disjoint)
-  // sets of documents. Needed only for deciding whether to apply the Range Merge optimization.
+  // A range can be fused only when distinct lookup fields have disjoint document populations.
   private static final ConcurrentHashMap<SegmentFieldGroup, Boolean> DISJOINT_FIELDS_CACHE =
       new ConcurrentHashMap<>();
 
@@ -52,6 +51,39 @@ public final class RangeQueryUtils {
 
   public static Query createDocValuesQuery(String fieldName, long lowerBound, long upperBound) {
     return NumericDocValuesField.newSlowRangeQuery(fieldName, lowerBound, upperBound);
+  }
+
+  /**
+   * Search writers mirror numeric input into the sort column. Legacy scalar lookup can omit a later
+   * BSON spelling or duplicate key. Check each segment before substituting the sort column for the
+   * union of scalar and multi-value lookup points.
+   */
+  public static boolean canUseSortedNumericLookup(
+      IndexReader reader, String sortField, String scalarField, String multipleField) {
+    try {
+      for (var leaf : reader.leaves()) {
+        var sorted = leaf.reader().getPointValues(sortField);
+        // Binary search on a representative sort key cannot establish membership for every
+        // value of a multi-valued document. Use the ordinary point query for these segments.
+        if (sorted != null && sorted.size() != sorted.getDocCount()) {
+          return false;
+        }
+        long sortedPoints = sorted == null ? 0 : sorted.size();
+        if (sortedPoints
+            != pointCount(leaf.reader(), scalarField) + pointCount(leaf.reader(), multipleField)) {
+          return false;
+        }
+      }
+      return true;
+    } catch (IOException e) {
+      // Reading the point summary is optional. Actual lookup I/O errors surface on execution.
+      return false;
+    }
+  }
+
+  private static long pointCount(LeafReader reader, String field) throws IOException {
+    var points = reader.getPointValues(field);
+    return points == null ? 0 : points.size();
   }
 
   /**
@@ -100,8 +132,6 @@ public final class RangeQueryUtils {
     return disjoint;
   }
 
-  // Calculates whether numeric int/float field pairs happen to store non-overlapping (disjoint)
-  // sets of documents. Needed only for deciding whether to apply the Range Merge optimization.
   private static boolean hasNoOverlappingDocIds(LeafReader reader, List<String> fieldNames)
       throws IOException {
     FixedBitSet docsSeen = new FixedBitSet(reader.maxDoc());
@@ -155,6 +185,14 @@ public final class RangeQueryUtils {
       if (!hasNoArrayDataInFields(reader, luceneFieldNames(bounds, path, embeddedRoot))) {
         return false;
       }
+      // The sorted date field mirrors lookup values, but can include later scalar spellings
+      // omitted by older lookup fields. A sorted date range can read that field directly.
+      if (bounds instanceof DateRangeBound
+          && !hasNoArrayDataInFields(
+              reader,
+              List.of(FieldName.TypeField.DATE_V2.getLuceneFieldName(path, embeddedRoot)))) {
+        return false;
+      }
     }
     return true;
   }
@@ -164,10 +202,14 @@ public final class RangeQueryUtils {
     return switch (bounds) {
       case NumericRangeBound ignored ->
           List.of(
+              FieldName.TypeField.NUMBER_INT64.getLuceneFieldName(path, embeddedRoot),
               FieldName.TypeField.NUMBER_INT64_MULTIPLE.getLuceneFieldName(path, embeddedRoot),
+              FieldName.TypeField.NUMBER_DOUBLE.getLuceneFieldName(path, embeddedRoot),
               FieldName.TypeField.NUMBER_DOUBLE_MULTIPLE.getLuceneFieldName(path, embeddedRoot));
       case DateRangeBound ignored ->
-          List.of(FieldName.TypeField.DATE_MULTIPLE.getLuceneFieldName(path, embeddedRoot));
+          List.of(
+              FieldName.TypeField.DATE.getLuceneFieldName(path, embeddedRoot),
+              FieldName.TypeField.DATE_MULTIPLE.getLuceneFieldName(path, embeddedRoot));
       case BooleanRangeBound ignored -> throw unsupportedBoundType(bounds);
       case ObjectIdRangeBound ignored -> throw unsupportedBoundType(bounds);
       case StringRangeBound ignored -> throw unsupportedBoundType(bounds);

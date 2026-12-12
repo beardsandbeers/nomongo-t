@@ -115,7 +115,7 @@ def mongot_java_unit_test(name, test_class, size = "small", timeout = "short", t
         **kwargs
     )
 
-def mongot_java_unit_test_suite(name, deps = [], resources = False, exclude_files = [], sizes = {}, timeouts = {}, test_module = "mongot"):
+def mongot_java_unit_test_suite(name, deps = [], resources = False, data = [], exclude_files = [], sizes = {}, timeouts = {}, test_module = "mongot"):
     _mongot_java_test_suite(
         name,
         "unit",
@@ -124,6 +124,7 @@ def mongot_java_unit_test_suite(name, deps = [], resources = False, exclude_file
         test_module = test_module,
         deps = deps,
         resources = resources,
+        data = data,
         exclude_files = exclude_files,
         sizes = sizes,
         timeouts = timeouts,

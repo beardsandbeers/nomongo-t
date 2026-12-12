@@ -145,7 +145,11 @@ public class SearchAggregationBootstrap {
       edges[i] =
           boundaryArgs.bucketOrdinals().isPresent()
               ? i
-              : BoundaryEncoder.encode(boundaries.get(i), fieldTypeDefinition, typeField);
+              : BoundaryEncoder.encode(
+                  boundaries.get(i),
+                  fieldTypeDefinition,
+                  typeField,
+                  boundaryArgs.roundIntegerOperands());
       if (i < n - 1) {
         rangeKeys.add(boundaries.get(i));
       }

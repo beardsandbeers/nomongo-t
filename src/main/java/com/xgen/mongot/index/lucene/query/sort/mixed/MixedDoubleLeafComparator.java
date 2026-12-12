@@ -2,7 +2,6 @@ package com.xgen.mongot.index.lucene.query.sort.mixed;
 
 import com.xgen.mongot.index.lucene.util.LuceneDoubleConversionUtils;
 import com.xgen.mongot.index.query.sort.NullEmptySortPosition;
-import java.io.IOException;
 import org.apache.lucene.index.NumericDocValues;
 import org.bson.BsonDouble;
 import org.bson.BsonType;
@@ -27,7 +26,7 @@ class MixedDoubleLeafComparator extends MixedNumericLeafComparator {
   }
 
   @Override
-  public BsonValue getCurrentValue() throws IOException {
-    return new BsonDouble(LuceneDoubleConversionUtils.fromMqlSortableLong(this.dv.longValue()));
+  public BsonValue decodeKey(long key) {
+    return new BsonDouble(LuceneDoubleConversionUtils.fromMqlSortableLong(key));
   }
 }

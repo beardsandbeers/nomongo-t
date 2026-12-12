@@ -195,6 +195,7 @@ public class AicUpdateSearchIndexCommand implements Command {
           searchIndex.validateEmbeddedDocumentsNestingLevel(
               this.indexDefinitionConfig.getMaxEmbeddedDocumentsNestingLevel());
           searchIndex.validateSortDefinition();
+          searchIndex.validateNativeReplayCompatibility();
         } catch (InvalidIndexDefinitionException e) {
           return MessageUtils.createError(Errors.BAD_VALUE, e.getMessage());
         }

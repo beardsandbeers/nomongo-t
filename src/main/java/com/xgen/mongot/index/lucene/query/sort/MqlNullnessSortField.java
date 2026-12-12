@@ -1,15 +1,24 @@
 package com.xgen.mongot.index.lucene.query.sort;
 
+import com.xgen.mongot.index.lucene.field.FieldName;
 import com.xgen.mongot.index.lucene.query.sort.comparator.BsonConverter;
 import com.xgen.mongot.index.lucene.query.sort.comparator.FieldComparatorBsonWrapper;
 import com.xgen.mongot.index.lucene.query.sort.comparator.MqlLongComparator;
+import com.xgen.mongot.index.lucene.searcher.FieldToSortableTypesMapping;
 import com.xgen.mongot.index.query.sort.MongotSortField;
 import com.xgen.mongot.index.query.sort.NullEmptySortPosition;
+import com.xgen.mongot.index.query.sort.SortKeyMetadata;
 import com.xgen.mongot.index.query.sort.UserFieldSortOptions;
+import com.xgen.mongot.util.FieldPath;
+import java.io.IOException;
+import java.util.Optional;
+import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.FieldComparator;
+import org.apache.lucene.search.LeafFieldComparator;
 import org.apache.lucene.search.Pruning;
 import org.bson.BsonInt64;
 import org.bson.BsonValue;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * A {@link MqlSortedNumericSortField} for {@code $meta/nullness} fields that wraps its comparator
@@ -20,10 +29,10 @@ import org.bson.BsonValue;
  * MqlLongSort}, {@link MqlDateSort}), eliminating the need for post-hoc Long-to-BsonValue coercion
  * in {@code SequenceToken} and {@code AbstractLuceneSearchManager}.
  *
- * <p>Nullness fields are only created in a sorted-index context, so the relaxed {@code equals()}
- * from {@link MqlSortedNumericSortField} is always active ({@code indexSorted = true}).
+ * <p>The writer records whether the field has a numeric/date value. For a query selecting null from
+ * an array, that physical marker needs correcting to match the selected value.
  */
-public class MqlNullnessSortField extends MqlSortedNumericSortField {
+public class MqlNullnessSortField extends MqlSortedNumericSortField implements SortKeyMetadata {
 
   private static final BsonConverter<Long> LONG_CONVERTER =
       new BsonConverter<>(null) {
@@ -39,27 +48,44 @@ public class MqlNullnessSortField extends MqlSortedNumericSortField {
       };
 
   private final NullEmptySortPosition nullEmptySortPosition;
+  private final Optional<String> winningNullColumn;
 
   MqlNullnessSortField(MongotSortField mongotSortField) {
-    this(mongotSortField, checkedOptions(mongotSortField));
+    this(mongotSortField, checkedOptions(mongotSortField), Optional.empty());
   }
 
-  private MqlNullnessSortField(MongotSortField mongotSortField, UserFieldSortOptions options) {
+  static MqlNullnessSortField forQuery(
+      MongotSortField marker, FieldPath valuePath, FieldToSortableTypesMapping mapping) {
+    var options = checkedOptions(marker);
+    var nullColumn = FieldName.TypeField.NULL;
+    return new MqlNullnessSortField(
+        marker,
+        options,
+        options.selectsNullOverValue()
+                && mapping.rootFieldsToSortableTypes().containsEntry(valuePath, nullColumn)
+            ? Optional.of(nullColumn.getLuceneFieldName(valuePath, Optional.empty()))
+            : Optional.empty());
+  }
+
+  private MqlNullnessSortField(
+      MongotSortField mongotSortField,
+      UserFieldSortOptions options,
+      Optional<String> winningNullColumn) {
     super(
         // Callers pre-wrap the field path with FieldName.getNullnessFieldName(), so
         // field().toString() is already the full "$meta/nullness/<path>" Lucene field name.
-        // This is unique within the index because $meta/ is a reserved namespace.
         mongotSortField.field().toString(),
         Type.LONG,
         mongotSortField.options().isReverse(),
         options.selector().numericSelector,
-        true,
+        winningNullColumn.isEmpty(),
         // isIndexWriterConfigSortField is always false: nothing ever calls getComparator() on the
         // index sort's own nullness field. IndexSortSortedNumericDocValuesRangeQuery only calls
         // getComparator() on the primary sort field after its field name matches the query field,
-        // and a $meta/nullness/ field name can never match a user query field.
+        // and the primary is a typed column.
         false);
     this.nullEmptySortPosition = options.nullEmptySortPosition();
+    this.winningNullColumn = winningNullColumn;
     // The $nullness field has value 0 for documents that have the sort field value. Documents
     // missing the sort field also miss the $nullness field, so Lucene uses this configured
     // missing value to place them at the correct end of the sort order.
@@ -76,6 +102,11 @@ public class MqlNullnessSortField extends MqlSortedNumericSortField {
   }
 
   @Override
+  public boolean isNullness() {
+    return true;
+  }
+
+  @Override
   protected final FieldComparator<?> createQueryTimeFieldComparator(
       int numHits, Pruning lucenePruning) {
     return new FieldComparatorBsonWrapper<>(
@@ -86,7 +117,25 @@ public class MqlNullnessSortField extends MqlSortedNumericSortField {
             Pruning.NONE,
             getNumericType(),
             getSelector(),
-            this.nullEmptySortPosition),
+            this.nullEmptySortPosition) {
+          @Override
+          public LeafFieldComparator getLeafComparator(LeafReaderContext context)
+              throws IOException {
+            if (winningNullColumn.isEmpty()) {
+              return super.getLeafComparator(context);
+            }
+            var nulls = context.reader().getSortedDocValues(winningNullColumn.get());
+            if (nulls == null) {
+              return super.getLeafComparator(context);
+            }
+            return new LongLeafComparator(context) {
+              @Override
+              public @Nullable Long getValueForDoc(int doc) throws IOException {
+                return nulls.advanceExact(doc) ? null : super.getValueForDoc(doc);
+              }
+            };
+          }
+        },
         LONG_CONVERTER,
         this.nullEmptySortPosition.getNullMissingSortValue());
   }

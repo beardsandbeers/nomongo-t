@@ -35,6 +35,10 @@ public record EmbeddedDocumentsFieldDefinition(
           Type.KNN_VECTOR,
           Type.AUTO_EMBED);
 
+  public boolean hasStoredSource() {
+    return this.storedSourceDefinition.filter(source -> !source.isAllExcluded()).isPresent();
+  }
+
   public static class Fields {
     public static final Field.WithDefault<DynamicDefinition> DYNAMIC =
         Field.builder("dynamic")
@@ -45,7 +49,7 @@ public record EmbeddedDocumentsFieldDefinition(
     static final Field.WithDefault<Map<String, FieldDefinition>> FIELDS =
         Field.builder("fields")
             .classField(FieldDefinition::fromBson)
-            .asMap()
+            .asOrderedMap()
             .optional()
             .withDefault(Collections.emptyMap());
 
@@ -79,6 +83,16 @@ public record EmbeddedDocumentsFieldDefinition(
       Map<String, FieldDefinition> fields,
       Optional<StoredSourceDefinition> storedSourceDefinition)
       throws IllegalEmbeddedFieldException {
+    validateSubfields(fields);
+    return new EmbeddedDocumentsFieldDefinition(
+        dynamic,
+        fields,
+        storedSourceDefinition,
+        FieldHierarchyContext.createForEmbeddedDocumentsField(fields));
+  }
+
+  private static void validateSubfields(Map<String, FieldDefinition> fields)
+      throws IllegalEmbeddedFieldException {
     Set<Type> illegalTypes =
         fields.values().stream()
             .map(EmbeddedDocumentsFieldDefinition::getIllegalTypes)
@@ -87,12 +101,6 @@ public record EmbeddedDocumentsFieldDefinition(
     if (!illegalTypes.isEmpty()) {
       throw IllegalEmbeddedFieldException.withIllegalFieldTypes(illegalTypes);
     }
-
-    return new EmbeddedDocumentsFieldDefinition(
-        dynamic,
-        fields,
-        storedSourceDefinition,
-        FieldHierarchyContext.createForEmbeddedDocumentsField(fields));
   }
 
   @VisibleForTesting
@@ -125,10 +133,13 @@ public record EmbeddedDocumentsFieldDefinition(
   public static EmbeddedDocumentsFieldDefinition fromBson(DocumentParser parser)
       throws BsonParseException {
     try {
-      return create(
-          parser.getField(Fields.DYNAMIC).unwrap(),
-          parser.getField(Fields.FIELDS).unwrap(),
-          parser.getField(Fields.STORED_SOURCE).unwrap());
+      var dynamic = parser.getField(Fields.DYNAMIC).unwrap();
+      var fields = parser.getField(Fields.FIELDS).unwrap();
+      var storedSource = parser.getField(Fields.STORED_SOURCE).unwrap();
+      validateSubfields(fields);
+      var parsed = FieldHierarchyContext.parseFields(fields, true);
+      return new EmbeddedDocumentsFieldDefinition(
+          dynamic, parsed.fields(), storedSource, parsed.hierarchy());
     } catch (IllegalEmbeddedFieldException e) {
       return parser.getContext().handleSemanticError(e.getMessage());
     }
@@ -143,7 +154,7 @@ public record EmbeddedDocumentsFieldDefinition(
   public BsonDocument fieldTypeToBson() {
     return BsonDocumentBuilder.builder()
         .field(Fields.DYNAMIC, this.dynamic)
-        .field(Fields.FIELDS, this.fields)
+        .field(Fields.FIELDS, fieldsForBson())
         .field(Fields.STORED_SOURCE, this.storedSourceDefinition)
         .build();
   }

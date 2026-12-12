@@ -4,6 +4,7 @@ import com.xgen.mongot.index.lucene.field.FieldName.TypeField;
 import com.xgen.mongot.index.lucene.query.sort.comparator.ScopeFilters;
 import com.xgen.mongot.index.query.sort.BucketSort;
 import com.xgen.mongot.index.query.sort.MongotSortField;
+import com.xgen.mongot.index.query.sort.SortKeyMetadata;
 import com.xgen.mongot.index.query.sort.SortOptions;
 import com.xgen.mongot.index.query.sort.UserFieldSortOptions;
 import com.xgen.mongot.util.FieldPath;
@@ -23,37 +24,41 @@ import org.jetbrains.annotations.Nullable;
  * href="https://www.mongodb.com/docs/v5.3/reference/bson-type-comparison-order/">BSON Sort
  * Order</a>
  */
-public class MqlMixedSort extends SortField implements BucketSort {
+public class MqlMixedSort extends SortField implements BucketSort, SortKeyMetadata {
   private final SortOptions options;
   private final FieldPath field;
   private final Optional<FieldPath> embeddedRoot;
   private final Optional<ScopeFilters> scope;
   private final boolean exactNumbers;
 
+  /** Constructs the physical index sort with its existing on-disk representation. */
   public MqlMixedSort(MongotSortField sortField, Optional<FieldPath> embeddedRoot) {
-    this(sortField, embeddedRoot, Optional.empty(), false);
+    this(new ComparatorSpec(sortField, embeddedRoot, Optional.empty(), false), null);
   }
 
-  private MqlMixedSort(
-      MongotSortField sortField,
-      Optional<FieldPath> embeddedRoot,
-      Optional<ScopeFilters> scope,
-      boolean exactNumbers) {
+  private MqlMixedSort(ComparatorSpec spec) {
+    this(spec, new QueryComparatorSource(spec));
+  }
+
+  private MqlMixedSort(ComparatorSpec spec, @Nullable QueryComparatorSource source) {
     super(
-        sortField.field().toString(),
-        (scope.isPresent() || exactNumbers)
-            ? new ScopedComparatorSource(new Scope(sortField, embeddedRoot, scope, exactNumbers))
-            : null,
-        sortField.options().order().isReverse());
+        spec.sortField().field().toString(),
+        source,
+        spec.sortField().options().order().isReverse());
+    MongotSortField sortField = spec.sortField();
     this.options = sortField.options();
     this.field = sortField.field();
-    this.embeddedRoot = embeddedRoot;
-    this.scope = scope;
-    this.exactNumbers = exactNumbers;
+    this.embeddedRoot = spec.path();
+    this.scope = spec.filters();
+    this.exactNumbers = spec.exactNumbers();
+  }
+
+  public static MqlMixedSort forQuery(MongotSortField field, Optional<FieldPath> embeddedRoot) {
+    return new MqlMixedSort(new ComparatorSpec(field, embeddedRoot, Optional.empty(), false));
   }
 
   public static MqlMixedSort exactNumeric(MongotSortField field, Optional<FieldPath> embeddedRoot) {
-    return new MqlMixedSort(field, embeddedRoot, Optional.empty(), true);
+    return new MqlMixedSort(new ComparatorSpec(field, embeddedRoot, Optional.empty(), true));
   }
 
   @Override
@@ -65,12 +70,14 @@ public class MqlMixedSort extends SortField implements BucketSort {
     return shared == this.scope.get()
         ? this
         : new MqlMixedSort(
-            new MongotSortField(this.field, this.options),
-            this.embeddedRoot,
-            Optional.of(shared),
-            this.exactNumbers);
+            new ComparatorSpec(
+                new MongotSortField(this.field, this.options),
+                this.embeddedRoot,
+                Optional.of(shared),
+                this.exactNumbers));
   }
 
+  @Override
   public boolean usesExactNumericOrder() {
     return this.exactNumbers;
   }
@@ -88,7 +95,8 @@ public class MqlMixedSort extends SortField implements BucketSort {
 
   public static MqlMixedSort scoped(
       MongotSortField sortField, FieldPath embeddedPath, ScopeFilters scope, boolean exactNumbers) {
-    return new MqlMixedSort(sortField, Optional.of(embeddedPath), Optional.of(scope), exactNumbers);
+    return new MqlMixedSort(
+        new ComparatorSpec(sortField, Optional.of(embeddedPath), Optional.of(scope), exactNumbers));
   }
 
   @Override
@@ -102,44 +110,43 @@ public class MqlMixedSort extends SortField implements BucketSort {
 
   @Override
   public @Nullable IndexSorter getIndexSorter() {
-    return this.scope.isPresent() || this.exactNumbers
-        ? null
-        : new MqlMixedIndexSorter(this, (UserFieldSortOptions) this.options);
+    return getComparatorSource() == null
+        ? new MqlMixedIndexSorter(this, (UserFieldSortOptions) this.options)
+        : null;
   }
 
-  private record Scope(
-      MongotSortField field,
+  private record ComparatorSpec(
+      MongotSortField sortField,
       Optional<FieldPath> path,
       Optional<ScopeFilters> filters,
       boolean exactNumbers) {}
 
-  /** Gives scoped sorts a distinct identity even against a plain, deserialized SortField. */
-  private static final class ScopedComparatorSource extends FieldComparatorSource {
-    private final Scope scope;
+  /**
+   * Lucene compares sort fields to decide whether it can stop collecting early. Persisted mixed
+   * sort fields omit the writer's comparator semantics, including noData placement and document
+   * scope. Give query sorts their full identity so they cannot match that generic descriptor.
+   */
+  private static final class QueryComparatorSource extends FieldComparatorSource {
+    private final ComparatorSpec spec;
 
-    private ScopedComparatorSource(Scope scope) {
-      this.scope = scope;
+    private QueryComparatorSource(ComparatorSpec spec) {
+      this.spec = spec;
     }
 
     @Override
     public FieldComparator<BsonValue> newComparator(
         String field, int numHits, Pruning pruning, boolean reversed) {
-      return new MqlMixedSort(
-              this.scope.field(),
-              this.scope.path(),
-              this.scope.filters(),
-              this.scope.exactNumbers())
-          .getComparator(numHits, pruning);
+      return new MqlMixedSort(this.spec, this).getComparator(numHits, pruning);
     }
 
     @Override
     public boolean equals(Object other) {
-      return other instanceof ScopedComparatorSource source && this.scope.equals(source.scope);
+      return other instanceof QueryComparatorSource source && this.spec.equals(source.spec);
     }
 
     @Override
     public int hashCode() {
-      return this.scope.hashCode();
+      return this.spec.hashCode();
     }
   }
 

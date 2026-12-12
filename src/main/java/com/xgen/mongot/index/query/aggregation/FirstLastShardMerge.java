@@ -1,9 +1,12 @@
 package com.xgen.mongot.index.query.aggregation;
 
+import com.google.errorprone.annotations.Var;
 import java.util.List;
 import org.bson.BsonArray;
 import org.bson.BsonDocument;
 import org.bson.BsonInt32;
+import org.bson.BsonMaxKey;
+import org.bson.BsonMinKey;
 import org.bson.BsonNull;
 import org.bson.BsonString;
 import org.bson.BsonValue;
@@ -27,6 +30,8 @@ import org.bson.BsonValue;
  * here.
  */
 final class FirstLastShardMerge {
+
+  private static final int MAX_MONGO_SORT_KEYS = 32;
 
   private FirstLastShardMerge() {}
 
@@ -95,17 +100,29 @@ final class FirstLastShardMerge {
 
     // Rows that hold a winner must sort ahead of the rest for $top and behind them for $bottom, so
     // the flag's direction follows the accumulator rather than the query.
-    BsonDocument sortBy =
-        new BsonDocument(
-            builder.wirePartialAlias(hasValueField(operator, name)),
-            new BsonInt32(isFirst ? -1 : 1));
-    if (!sortDirections.isEmpty()) {
-      builder.prepareSortKey(keyField(operator, name));
+    String hasCandidate = builder.wirePartialAlias(hasValueField(operator, name));
+    boolean atKeyLimit = sortDirections.size() == MAX_MONGO_SORT_KEYS;
+    BsonDocument sortBy = new BsonDocument();
+    if (!atKeyLimit) {
+      sortBy.put(hasCandidate, new BsonInt32(isFirst ? -1 : 1));
     }
-    for (int i = 0; i < sortDirections.size(); i++) {
-      sortBy.append(
-          builder.wirePartialAlias(keyField(operator, name)) + "." + keyComponent(i),
-          new BsonInt32(sortDirections.get(i)));
+    if (!sortDirections.isEmpty()) {
+      String keyAlias = builder.wirePartialAlias(keyField(operator, name));
+      @Var BsonDocument key = ShardMergeKey.encodeComponents(new BsonString("$" + keyAlias));
+      if (atKeyLimit) {
+        // Every real encoded component is a BSON document, even for a missing sort value.
+        // Put empty buckets strictly past every candidate using the first component alone.
+        boolean emptySortsHigh = isFirst == (sortDirections.getFirst() == 1);
+        BsonDocument emptyKey =
+            new BsonDocument(keyComponent(0), emptySortsHigh ? new BsonMaxKey() : new BsonMinKey());
+        key =
+            new BsonDocument(
+                "$cond", new BsonArray(List.of(new BsonString("$" + hasCandidate), key, emptyKey)));
+      }
+      builder.setMetricSortKey(keyAlias, key);
+      for (int i = 0; i < sortDirections.size(); i++) {
+        sortBy.append(keyAlias + "." + keyComponent(i), new BsonInt32(sortDirections.get(i)));
+      }
     }
 
     // With no sort the flag is the whole comparison: every document in a bucket is an equally good

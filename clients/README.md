@@ -225,36 +225,55 @@ fail with `RESOURCE_EXHAUSTED` rather than returning a truncated key set. See th
 
 After indexing representative documents into a search index, call `CatalogService.GetIndexMappings`
 to export a static mapping. The RPC requires the `catalog` role and access to that index.
-`GetIndexMappings` is available in server and client versions 0.4.0 and later:
+For replay, use a client and server that support `return_definition_bson`. When running the
+server from this checkout, install the matching Python client from the repository root with
+`python3 -m pip install ./clients/python`. Pass the returned bytes directly to `CreateIndex`
+to preserve BSON types, literal field names such as `$date` and
+the priority of compound sort keys such as `"10"` followed by `"2"`.
 
 ```python
-from bson.json_util import loads
-from mongot_standalone import api, encode_bson
+from mongot_standalone import api
 
-exported = client.get_index_mappings(api.GetIndexMappingsRequest(index_id=index.index_id))
-print(exported.mappings_json)
+exported = client.get_index_mappings(api.GetIndexMappingsRequest(
+    index_id=index.index_id,
+    return_definition_bson=True,
+))
 static_index = client.create_index(api.CreateIndexRequest(
     name="articles-static",
-    type=api.INDEX_TYPE_SEARCH,
-    definition_bson=encode_bson(loads(exported.definition_json)),
+    type=exported.index_type,
+    definition_bson=exported.definition_bson,
 ))
 ```
 
-`mappings_json` is the public `mappings` object. `definition_json` contains the complete public
-index definition with those mappings, preserving index-level analyzers, stored source, and other
-options. Both use Extended JSON. A path observed as both a number and a string becomes a list of
-mapping types. Explicit fields and options are preserved even when no document uses them;
-dynamic document and embedded-document fields are expanded with `dynamic: false` at every level.
-Reingest your documents into the new index after it becomes ready.
+In Node, set `returnDefinitionBson: true` and pass the response's `definitionBson`
+buffer directly to `createIndex`. Java uses `setReturnDefinitionBson(true)` and
+`getDefinitionBson()`. Rust uses the same field names as Python.
+
+The exported definition includes analyzers, stored source and other index-level options.
+Explicit fields survive even when no document uses them. A path observed as both a number
+and a string becomes a list of mapping types. The export sets `dynamic: false` at every
+document and embedded-document level. `GetIndex` returns the configured definition, which
+can still be dynamic. Reingest your documents into the new index after it becomes ready.
+
+With the BSON option enabled, the response leaves all JSON fields empty. Older servers
+such as 0.13.0 ignore the option and return empty bytes. The updated Python, Java, Node
+and Rust clients report an error in that case. When using generated stubs directly, check
+that `definition_bson` is nonempty before replay. Converting through Extended JSON can
+interpret a literal field as a type tag, and JavaScript objects can reorder numeric keys.
+
+For inspection, omit the option. Search mapping export has been available since 0.4.0.
+The default response contains the full definition in
+`definition_json` and the public Search mapping in `mappings_json`. Vector Search indexes
+return `vector_fields_json` alongside `definition_json`. The BSON option also supports
+replaying the complete Vector Search definition.
 
 The request accepts an optional `generation_id` fence. The response identifies the generation and
 active revision, and the server refreshes its readers before collecting metadata from all partitions.
-This is a snapshot of materialized types: deleted fields can remain until segment merges, while
+The snapshot records materialized types. Deleted fields can remain until segment merges, while
 null-only fields, empty objects/arrays, and unindexed values cannot supply an inferred type.
 For Search indexes using vector type sets, new documents record exact BSON path spellings and
 deleted documents stop contributing those spellings after refresh. Concurrent writes can add fields
-after the snapshot. Vector-search indexes return
-`FAILED_PRECONDITION`; unavailable or transitioning search indexes return `UNAVAILABLE`.
+after the snapshot. Unavailable or transitioning search indexes can return `UNAVAILABLE`.
 
 ## Index and field statistics
 

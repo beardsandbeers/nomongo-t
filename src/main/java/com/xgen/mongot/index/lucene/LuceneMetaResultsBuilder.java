@@ -443,19 +443,8 @@ class LuceneMetaResultsBuilder {
       Facets facetCounts =
           MongotDrillSideways.facetsForDimension(drillSidewaysResult.get(), entry.getKey());
 
-      Optional<FacetResult> children =
-          Optional.ofNullable(facetCounts.getTopChildren(facetDefinition.numBuckets(), lucenePath));
-
-      // can happen when the dimension was never indexed, hits does not contain facet, etc
-      if (children.isEmpty()) {
-        result.put(entry.getKey(), new FacetInfo(List.of()));
-        continue;
-      }
-      var buckets =
-          Stream.of(children.get().labelValues)
-              .map(child -> new FacetBucket(new BsonString(child.label), child.value.longValue()))
-              .collect(Collectors.toList());
-      result.put(entry.getKey(), new FacetInfo(buckets));
+      populateFacetBuckets(
+          facetCounts, entry.getKey(), lucenePath, facetDefinition.numBuckets(), result);
     }
 
     explainer.ifPresent(
@@ -499,19 +488,7 @@ class LuceneMetaResultsBuilder {
       Facets facetCounts =
           MongotDrillSideways.facetsForDimension(drillSidewaysResult.get(), entry.getKey());
 
-      Optional<FacetResult> children =
-          Optional.ofNullable(facetCounts.getTopChildren(facetDefinition.numBuckets(), path));
-
-      // can happen when the dimension was never indexed, hits does not contain facet, etc
-      if (children.isEmpty()) {
-        result.put(entry.getKey(), new FacetInfo(List.of()));
-        continue;
-      }
-      var buckets =
-          Stream.of(children.get().labelValues)
-              .map(child -> new FacetBucket(new BsonString(child.label), child.value.longValue()))
-              .collect(Collectors.toList());
-      result.put(entry.getKey(), new FacetInfo(buckets));
+      populateFacetBuckets(facetCounts, entry.getKey(), path, facetDefinition.numBuckets(), result);
     }
 
     explainer.ifPresent(
@@ -579,20 +556,13 @@ class LuceneMetaResultsBuilder {
         result.put(entry.getKey(), new FacetInfo(List.of()));
         continue;
       }
-      FacetResult children =
-          scopedCounts
-              .get()
-              .counts()
-              .getTopChildren(entry.getValue().numBuckets(), scopedCounts.get().lucenePath());
-      if (children == null) {
-        result.put(entry.getKey(), new FacetInfo(List.of()));
-        continue;
-      }
-      List<FacetBucket> buckets =
-          Stream.of(children.labelValues)
-              .map(child -> new FacetBucket(new BsonString(child.label), child.value.longValue()))
-              .collect(Collectors.toList());
-      result.put(entry.getKey(), new FacetInfo(buckets));
+      var scoped = scopedCounts.get();
+      populateFacetBuckets(
+          scoped.counts(),
+          entry.getKey(),
+          scoped.lucenePath(),
+          entry.getValue().numBuckets(),
+          result);
     }
     return result;
   }
@@ -837,7 +807,8 @@ class LuceneMetaResultsBuilder {
   private void populateFacetBuckets(
       Facets counts, String facetName, String path, int numBuckets, Map<String, FacetInfo> result)
       throws IOException {
-    FacetResult children = counts.getTopChildren(numBuckets, path);
+    // The empty token can occupy one of the top slots, but never produces a public bucket.
+    FacetResult children = counts.getTopChildren(numBuckets + 1, path);
     // can happen when the dimension was never indexed, hits does not contain facet, etc
     if (children == null) {
       result.put(facetName, new FacetInfo(List.of()));
@@ -846,6 +817,7 @@ class LuceneMetaResultsBuilder {
     var buckets =
         Stream.of(children.labelValues)
             .filter(child -> child.label != null && !child.label.isEmpty())
+            .limit(numBuckets)
             .map(child -> new FacetBucket(new BsonString(child.label), child.value.longValue()))
             .collect(Collectors.toList());
     result.put(facetName, new FacetInfo(buckets));

@@ -27,14 +27,18 @@ import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.index.lucene.field.FieldName;
 import com.xgen.mongot.index.lucene.query.pushdown.project.ProjectFactory;
 import com.xgen.mongot.index.lucene.query.pushdown.project.ProjectSpec;
+import com.xgen.mongot.index.lucene.query.sort.LuceneSortFactory;
 import com.xgen.mongot.index.lucene.searcher.LuceneIndexSearcher;
 import com.xgen.mongot.index.lucene.util.LuceneDocumentIdEncoder;
 import com.xgen.mongot.index.query.DeadlineExceededException;
 import com.xgen.mongot.index.query.InvalidQueryException;
+import com.xgen.mongot.index.query.sort.MongotSortField;
 import com.xgen.mongot.index.query.sort.SequenceToken;
+import com.xgen.mongot.index.query.sort.UserFieldSortOptions;
 import com.xgen.mongot.util.BsonUtils;
 import com.xgen.mongot.util.Bytes;
 import com.xgen.mongot.util.Check;
+import com.xgen.mongot.util.FieldPath;
 import com.xgen.mongot.util.QueryCancellation;
 import com.xgen.testing.fakes.FakeStoredFields;
 import com.xgen.testing.mongot.cursor.batch.BatchCursorOptionsBuilder;
@@ -938,9 +942,15 @@ public class LuceneSearchBatchProducerTest {
     }
   }
 
+  private static SortField nullnessField(String path) {
+    return LuceneSortFactory.createNullnessSortField(
+        new MongotSortField(
+            FieldPath.newRoot("$meta/nullness/" + path), UserFieldSortOptions.DEFAULT_ASC));
+  }
+
   @Test
   public void getNextBatch_withNullnessExpandedFields_stripsNullnessValues() throws Exception {
-    SortField nullnessField = new SortField("$meta/nullness/age", SortField.Type.LONG);
+    SortField nullnessField = nullnessField("age");
     SortField valueField = new SortField("$type:int64/v2/age", SortField.Type.LONG);
     SortField[] sortFields = {nullnessField, valueField};
 
@@ -1042,9 +1052,9 @@ public class LuceneSearchBatchProducerTest {
   @Test
   public void getNextBatch_multipleNullnessFields_allStripped() throws Exception {
     SortField[] sortFields = {
-      new SortField("$meta/nullness/age", SortField.Type.LONG),
+      nullnessField("age"),
       new SortField("$type:int64/v2/age", SortField.Type.LONG),
-      new SortField("$meta/nullness/score", SortField.Type.LONG),
+      nullnessField("score"),
       new SortField("$type:int64/v2/score", SortField.Type.LONG),
     };
 

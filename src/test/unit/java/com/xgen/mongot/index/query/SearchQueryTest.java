@@ -49,6 +49,75 @@ public class SearchQueryTest {
   }
 
   @Test
+  public void invalidIntervalsKeepTheDiagnosticForTheirTarget() {
+    var flags = new SearchQueryParseOptions(false, false, false, true);
+    for (String path : List.of("'v'", "'physical'", "['v','physical']")) {
+      var body =
+          BsonDocument.parse("{computedFields:{v:1},range:{path:" + path + ",gt:0.0,lte:-0.0}}");
+      var failure =
+          assertThrows(
+              BsonParseException.class,
+              () -> SearchQuery.fromBson(body, this.queryOptimizationFlags, flags));
+      assertThat(failure)
+          .hasMessageThat()
+          .isEqualTo(
+              path.equals("'v'")
+                  ? "\"range\" bounds must both be inclusive if they are equal"
+                  : "\"range\" gt/gte must not be greater than lt/lte");
+    }
+  }
+
+  @Test
+  public void ambiguousDottedRangeRejectsAnIntervalInvalidForBothOrdersWithTheSameDiagnostic() {
+    var body =
+        BsonDocument.parse("{computedFields:{'items.v':1},range:{path:'items.v',gt:2,lte:2}}");
+    var failure =
+        assertThrows(
+            BsonParseException.class,
+            () ->
+                SearchQuery.fromBson(
+                    body,
+                    this.queryOptimizationFlags,
+                    new SearchQueryParseOptions(false, false, false, true)));
+    assertThat(failure)
+        .hasMessageThat()
+        .isEqualTo("\"range\" bounds must both be inclusive if they are equal");
+  }
+
+  @Test
+  public void foreignJoinRangesUseTheForeignFieldsOrdering() throws Exception {
+    var flags = new SearchQueryParseOptions(false, false, false, true);
+    var join = "{join:{localField:'id',foreignField:'key',operator:{range:{path:'v',%s}}}}";
+    for (String fields : List.of("", "computedFields:{v:1},")) {
+      var query = "{" + fields + "compound:{filter:[" + join + "]}}";
+      assertThat(
+              SearchQuery.fromBson(
+                  BsonDocument.parse(query.formatted("gt:-0.0,lte:0.0")),
+                  this.queryOptimizationFlags,
+                  flags))
+          .isNotNull();
+      var invalid = BsonDocument.parse(query.formatted("gte:NaN,lte:0.0"));
+      var failure =
+          assertThrows(
+              BsonParseException.class,
+              () -> SearchQuery.fromBson(invalid, this.queryOptimizationFlags, flags));
+      assertThat(failure).hasMessageThat().contains("gt/gte must not be greater");
+    }
+    // A foreign predicate cannot change the comparison used for a sibling's local field.
+    var local =
+        BsonDocument.parse(
+            "{computedFields:{v:1},compound:{filter:["
+                + join.formatted("gte:1,lte:1")
+                + ",{range:{path:'v',gt:-0.0,lte:0.0}}]}}");
+    assertThat(
+            assertThrows(
+                BsonParseException.class,
+                () -> SearchQuery.fromBson(local, this.queryOptimizationFlags, flags)))
+        .hasMessageThat()
+        .contains("bounds must both be inclusive");
+  }
+
+  @Test
   public void fromBson_aggregationSiblingWithNestedInlineFacet_rejectsScope() {
     var document =
         BsonDocument.parse(

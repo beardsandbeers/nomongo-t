@@ -126,11 +126,14 @@ class Client(DocumentCommandsMixin):
     def get_index_mappings(
         self, request: api.GetIndexMappingsRequest, *, timeout=None
     ) -> api.GetIndexMappingsResponse:
-        return self.catalog.GetIndexMappings(
+        response = self.catalog.GetIndexMappings(
             request,
             timeout=self.timeout if timeout is None else timeout,
             metadata=self.metadata,
         )
+        if request.return_definition_bson and not response.definition_bson:
+            raise RuntimeError("Server does not support raw BSON mapping export")
+        return response
 
     def get_index_stats(self, request: api.GetIndexStatsRequest, *, timeout=None) -> api.IndexStats:
         return self.catalog.GetIndexStats(

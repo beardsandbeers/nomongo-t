@@ -1,18 +1,16 @@
 package com.xgen.mongot.index.query.aggregation;
 
-import com.xgen.mongot.index.lucene.field.FieldName;
+import com.xgen.mongot.index.lucene.query.sort.mixed.SortUtil;
+import com.xgen.mongot.index.query.sort.NullEmptySortPosition;
+import com.xgen.mongot.index.query.sort.SortKeyMetadata;
 import com.xgen.mongot.util.Check;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
 import org.apache.lucene.search.FieldDoc;
-import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
-import org.apache.lucene.search.TopDocs;
-import org.apache.lucene.search.TopFieldDocs;
-import org.apache.lucene.search.TotalHits;
 import org.bson.BsonBoolean;
 import org.bson.BsonDocument;
 import org.bson.BsonNull;
@@ -27,7 +25,8 @@ import org.bson.BsonValue;
  *
  * <p>That merge is direction-free. Each operator collects under a sort oriented its own way -- the
  * query's sort for {@code first}, its inverse for {@code last} -- so merging is always a matter of
- * taking the top document under {@link #collectorSort}, which is what {@link TopDocs#merge} does.
+ * taking the top document under {@link #collectorSort}. Partitions may have collected different
+ * BSON types for a key, so only the direction and numeric policy are common to them.
  *
  * <p>Merging across shards cannot work that way -- mongod does it, in MQL, with no access to
  * Lucene's comparators -- so the winner's sort key travels on the wire instead. See {@link
@@ -134,21 +133,25 @@ public abstract sealed class FirstLastAggregationResultBase extends MetricAggreg
     SortField[] sortFields = sort.getSort();
     BsonDocument key = new BsonDocument();
     for (int i = 0; i < sortFields.length; i++) {
-      if (FieldName.isNullnessFieldName(sortFields[i].getField())) {
+      if (SortKeyMetadata.isNullness(sortFields[i])) {
         continue;
       }
-      Object value = winner.doc().fields[i];
-      if (!(value instanceof BsonValue bsonValue)) {
-        throw new IllegalStateException(
-            "Sort key component " + i + " is not a BsonValue: " + value);
-      }
-      key.append(FirstLastShardMerge.keyComponent(key.size()), bsonValue);
+      key.append(FirstLastShardMerge.keyComponent(key.size()), component(winner, i));
+    }
+    return key;
+  }
+
+  private static BsonValue component(Candidate winner, int position) {
+    Object value = winner.doc().fields[position];
+    if (!(value instanceof BsonValue key)) {
+      throw new IllegalStateException(
+          "Sort key component " + position + " is not a BsonValue: " + value);
     }
     return key;
   }
 
   /**
-   * Merges bucket winners by handing them back to Lucene.
+   * Merges bucket winners by their materialized BSON keys.
    *
    * <p>Subclasses differ only in {@link #encounterOrder}, which settles winners that {@link
    * #collectorSort} leaves tied, and which is the whole comparison when there is no sort.
@@ -191,38 +194,33 @@ public abstract sealed class FirstLastAggregationResultBase extends MetricAggreg
     }
 
     private Optional<Candidate> pick() {
-      if (this.candidates.isEmpty()) {
-        return Optional.empty();
-      }
-
-      // Ordered first so that this operator's preferred candidate sits at the lower index, which
-      // is what both branches below then lean on to settle a tie.
-      List<Candidate> ordered = new ArrayList<>(this.candidates);
-      ordered.sort(encounterOrder());
-
-      return Optional.of(
-          this.collectorSort.map(sort -> mergeTop(sort, ordered)).orElseGet(ordered::getFirst));
+      var fields = this.collectorSort.map(Sort::getSort).orElseGet(() -> new SortField[0]);
+      var tie = encounterOrder();
+      return this.candidates.stream()
+          .min(
+              (a, b) -> {
+                int cmp = compareKeys(fields, a, b);
+                return cmp != 0 ? cmp : tie.compare(a, b);
+              });
     }
 
-    /**
-     * The top candidate under {@code sort}, as Lucene's own cross-shard merge computes it.
-     *
-     * <p>{@link TopDocs#merge} breaks a tie on {@code shardIndex}, so each candidate is given its
-     * position in the already-ordered list: the tiebreak then falls out as encounter order without
-     * this class comparing any sort values itself.
-     */
-    private static Candidate mergeTop(Sort sort, List<Candidate> ordered) {
-      TopFieldDocs[] shards = new TopFieldDocs[ordered.size()];
-      for (int i = 0; i < ordered.size(); i++) {
-        FieldDoc doc = ordered.get(i).doc();
-        doc.shardIndex = i;
-        shards[i] =
-            new TopFieldDocs(
-                new TotalHits(1, TotalHits.Relation.EQUAL_TO),
-                new ScoreDoc[] {doc},
-                sort.getSort());
+    private static int compareKeys(SortField[] fields, Candidate a, Candidate b) {
+      for (int i = 0; i < fields.length; i++) {
+        // A partition's typed comparator may reject a value from a different partition. As with
+        // hits, the selected key encodes null placement as MinKey or MaxKey. The last collector
+        // has already inverted the order and leaves its local doc-id tie-break out of this sort.
+        var field = fields[i];
+        int cmp =
+            SortUtil.mqlMixedCompare(
+                component(a, i),
+                component(b, i),
+                NullEmptySortPosition.LOWEST,
+                SortKeyMetadata.usesExactNumericOrder(field));
+        if (cmp != 0) {
+          return field.getReverse() ? -cmp : cmp;
+        }
       }
-      return ordered.get(TopDocs.merge(sort, 1, shards).scoreDocs[0].shardIndex);
+      return 0;
     }
 
     /** Partition before doc id, since doc ids are comparable only within a partition. */

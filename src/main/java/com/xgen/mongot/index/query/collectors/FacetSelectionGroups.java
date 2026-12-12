@@ -188,11 +188,18 @@ final class FacetSelectionGroups {
     if (op instanceof CompoundOperator && !matching.isEmpty()) {
       this.selectedCompounds.add(op);
     }
-    arms.add(
-        new Arm(
-            op,
-            scored,
-            matching.size() == 1 ? Optional.of(matching.getFirst()) : Optional.empty()));
+    // A same-path compound can be removed as a whole for a facet it exempts.
+    // A prohibition anywhere inside it still has to hold alongside the positive selections.
+    Optional<String> dimension =
+        matching.size() == 1 && isPositive(op)
+            ? Optional.of(matching.getFirst())
+            : Optional.empty();
+    arms.add(new Arm(op, scored, dimension));
+  }
+
+  private static boolean isPositive(Operator op) {
+    return !(op instanceof CompoundOperator c)
+        || (c.mustNot().isEmpty() && c.getOperators().allMatch(FacetSelectionGroups::isPositive));
   }
 
   private static boolean selectsPath(Operator op, String path) {

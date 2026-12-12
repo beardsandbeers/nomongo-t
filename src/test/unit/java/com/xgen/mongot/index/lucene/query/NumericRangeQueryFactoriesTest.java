@@ -2,10 +2,15 @@ package com.xgen.mongot.index.lucene.query;
 
 import static com.google.common.truth.Truth.assertThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import com.xgen.mongot.featureflag.FeatureFlags;
+import com.xgen.mongot.featureflag.dynamic.DynamicFeatureFlagRegistry;
+import com.xgen.mongot.featureflag.dynamic.DynamicFeatureFlags;
 import com.xgen.mongot.index.IndexMetricsUpdater;
 import com.xgen.mongot.index.analyzer.AnalyzerRegistry;
+import com.xgen.mongot.index.definition.NumericFieldOptions.Representation;
+import com.xgen.mongot.index.definition.SearchIndexDefinition;
 import com.xgen.mongot.index.lucene.query.util.BooleanComposer;
 import com.xgen.mongot.index.lucene.util.LuceneDoubleConversionUtils;
 import com.xgen.mongot.index.query.QueryOptimizationFlags;
@@ -16,14 +21,22 @@ import com.xgen.mongot.index.query.points.NumericPoint;
 import com.xgen.mongot.index.synonym.SynonymRegistry;
 import com.xgen.mongot.index.version.IndexFormatVersion;
 import com.xgen.testing.TestUtils;
+import com.xgen.testing.mongot.index.definition.DocumentFieldDefinitionBuilder;
+import com.xgen.testing.mongot.index.definition.FieldDefinitionBuilder;
+import com.xgen.testing.mongot.index.definition.NumericFieldDefinitionBuilder;
 import com.xgen.testing.mongot.index.definition.SearchIndexDefinitionBuilder;
 import com.xgen.testing.mongot.index.query.operators.OperatorBuilder;
 import com.xgen.testing.mongot.mock.index.SearchIndex;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import org.apache.lucene.document.Document;
+import org.apache.lucene.document.Field;
+import org.apache.lucene.document.LongField;
 import org.apache.lucene.document.NumericDocValuesField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
@@ -33,10 +46,17 @@ import org.apache.lucene.search.BooleanClause.Occur;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.IndexOrDocValuesQuery;
+import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.Sort;
+import org.apache.lucene.search.SortField;
+import org.apache.lucene.search.SortedNumericSortField;
+import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.MMapDirectory;
+import org.bson.BsonDocument;
+import org.bson.BsonInt32;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -315,8 +335,7 @@ public class NumericRangeQueryFactoriesTest {
             expectedQueryForBounds(
                 this.path, this.lower, this.lowerInclusive, this.upper, this.upperInclusive);
 
-        LuceneSearchQueryFactoryDistributor factory =
-            NumericRangeQueryFactoriesTest.createFactory();
+        LuceneSearchQueryFactoryDistributor factory = createFactoryWithDoubleOnlyColumn(this.path);
         Query result =
             factory.createQuery(
                 definition,
@@ -349,25 +368,236 @@ public class NumericRangeQueryFactoriesTest {
   }
 
   @Test
+  public void inexactIntegerOperandsFollowEachDoubleColumnsInputMapping() throws Exception {
+    // At 2^53 these integers round in opposite directions.
+    long base = 1L << 53;
+    String doublesOnly = "doublesOnly";
+    var factory = createFactoryWithDoubleOnlyColumn(doublesOnly);
+    for (long value : new long[] {base + 1, base + 3}) {
+      for (String path : List.of(PATH_QUANTITY, doublesOnly)) {
+        var doc = new Document();
+        doc.add(
+            new LongField(
+                "$type:double/" + path,
+                LuceneDoubleConversionUtils.toLong((double) value),
+                Field.Store.NO));
+        writer.addDocument(doc);
+      }
+    }
+    try (var reader = DirectoryReader.open(writer)) {
+      var searcher = new IndexSearcher(reader);
+      for (long value : new long[] {base + 1, base + 3}) {
+        int expectedDoc = value == base + 1 ? 0 : 2;
+        Optional<NumericPoint> operand = Optional.of(new LongPoint(value));
+        for (var operator :
+            List.of(
+                OperatorBuilder.equals().path(PATH_QUANTITY).value(value).build(),
+                OperatorBuilder.in()
+                    .paths(List.of(doublesOnly, PATH_QUANTITY))
+                    .longs(List.of(value))
+                    .build(),
+                OperatorBuilder.range()
+                    .path(PATH_QUANTITY)
+                    .numericBounds(operand, operand, true, true)
+                    .build())) {
+          var query = factory.createQuery(operator, reader, QueryOptimizationFlags.DEFAULT_OPTIONS);
+          var hits = searcher.search(query, 4).scoreDocs;
+          assertThat(hits).hasLength(1);
+          assertThat(hits[0].doc).isEqualTo(expectedDoc);
+        }
+        // An exclusive endpoint must remove the entire rounded equality class in either direction.
+        var above =
+            OperatorBuilder.range()
+                .path(PATH_QUANTITY)
+                .numericBounds(operand, Optional.empty(), false, false)
+                .build();
+        var below =
+            OperatorBuilder.range()
+                .path(PATH_QUANTITY)
+                .numericBounds(Optional.empty(), operand, false, false)
+                .build();
+        var greaterHits =
+            searcher.search(
+                    factory.createQuery(above, reader, QueryOptimizationFlags.DEFAULT_OPTIONS), 4)
+                .scoreDocs;
+        var lesserHits =
+            searcher.search(
+                    factory.createQuery(below, reader, QueryOptimizationFlags.DEFAULT_OPTIONS), 4)
+                .scoreDocs;
+        assertThat(Arrays.stream(greaterHits).map(hit -> hit.doc).toList())
+            .isEqualTo(value == base + 1 ? List.of(2) : List.of());
+        assertThat(Arrays.stream(lesserHits).map(hit -> hit.doc).toList())
+            .isEqualTo(value == base + 3 ? List.of(0) : List.of());
+      }
+    }
+  }
+
+  private static LuceneSearchQueryFactoryDistributor createIndexSortedFactory(String mappings)
+      throws Exception {
+    return createIndexSortedFactory(mappings, "quantity");
+  }
+
+  private static LuceneSearchQueryFactoryDistributor createIndexSortedFactory(
+      String mappings, String sortPath) throws Exception {
+    var raw = SearchIndexDefinitionBuilder.VALID_INDEX.toBson();
+    raw.put("mappings", BsonDocument.parse(mappings));
+    raw.put("sort", new BsonDocument(sortPath, new BsonInt32(1)));
+    var flags = mock(DynamicFeatureFlagRegistry.class);
+    when(flags.evaluateClusterInvariant(DynamicFeatureFlags.NUMERIC_V2_SEMANTICS)).thenReturn(true);
+    when(flags.evaluateClusterInvariant(
+            DynamicFeatureFlags.INDEX_SORT_RANGE_QUERY_OPTIMIZATION_ENABLED))
+        .thenReturn(true);
+    return createFactory(SearchIndexDefinition.fromBson(raw), flags);
+  }
+
+  @Test
+  public void indexSortedRange_preservesFirstScalarInExistingLookupColumn() throws Exception {
+    String mappings =
+        "{fields:{quantity:{type:'number',representation:'int64',indexDoubles:false},"
+            + "tie:{type:'number',representation:'int64'},other:{type:'number',representation:'int64'}}}";
+    // The old lookup writer kept the first scalar key. Its sort column kept both spellings.
+    var document = new Document();
+    document.add(new org.apache.lucene.document.LongPoint("$type:int64/quantity", 1));
+    document.add(new NumericDocValuesField("$type:int64/quantity", 1));
+    document.add(new LongField("$type:int64V2/quantity", 1, Field.Store.NO));
+    document.add(new LongField("$type:int64V2/quantity", 10, Field.Store.NO));
+    document.add(new LongField("$type:int64V2/tie", 1, Field.Store.NO));
+    document.add(new org.apache.lucene.document.LongPoint("$type:int64/other", 1));
+    document.add(new NumericDocValuesField("$type:int64/other", 1));
+    document.add(new LongField("$type:int64V2/other", 1, Field.Store.NO));
+    for (String sortPath : List.of("quantity", "tie")) {
+      var factory = createIndexSortedFactory(mappings, sortPath);
+      var sort =
+          new Sort(new SortedNumericSortField("$type:int64V2/" + sortPath, SortField.Type.LONG));
+      try (var dir = new ByteBuffersDirectory();
+          var sortedWriter = new IndexWriter(dir, new IndexWriterConfig().setIndexSort(sort))) {
+        sortedWriter.addDocument(document);
+        try (var reader = DirectoryReader.open(sortedWriter)) {
+          var searcher = new IndexSearcher(reader);
+          var first = OperatorBuilder.equals().path(PATH_QUANTITY).value(1).build();
+          var skipped = OperatorBuilder.equals().path(PATH_QUANTITY).value(10).build();
+          var unrelated = OperatorBuilder.equals().path("other").value(1).build();
+          var options = QueryOptimizationFlags.DEFAULT_OPTIONS;
+          assertThat(searcher.search(factory.createQuery(first, reader, options), 1).scoreDocs)
+              .hasLength(1);
+          assertThat(searcher.search(factory.createQuery(skipped, reader, options), 1).scoreDocs)
+              .isEmpty();
+          assertThat(factory.createQuery(unrelated, reader, options).toString())
+              .doesNotContain("$type:int64V2/other");
+        }
+      }
+    }
+  }
+
+  @Test
+  public void indexSortedV2Int64CanUseEquivalentKeys() throws Exception {
+    // Both encodings hold one scalar key per document, so the sorted column is eligible.
+    String field = "$type:int64V2/quantity";
+    var sort = new Sort(new SortedNumericSortField(field, SortField.Type.LONG));
+    try (var dir = new ByteBuffersDirectory();
+        var sortedWriter = new IndexWriter(dir, new IndexWriterConfig().setIndexSort(sort))) {
+      for (long value : List.of(0L, 1L)) {
+        var doc = new Document();
+        doc.add(new org.apache.lucene.document.LongPoint("$type:int64/quantity", value));
+        doc.add(new NumericDocValuesField("$type:int64/quantity", value));
+        doc.add(new LongField(field, value, Field.Store.NO));
+        sortedWriter.addDocument(doc);
+      }
+      try (var reader = DirectoryReader.open(sortedWriter)) {
+        var searcher = new IndexSearcher(reader);
+        for (boolean acceptsDoubles : List.of(false, true)) {
+          var factory =
+              createIndexSortedFactory(
+                  "{fields:{quantity:{type:'number',representation:'int64',indexDoubles:%s}}}"
+                      .formatted(acceptsDoubles));
+          // An integer-only mapping can use the sort column even for a zero lookup.
+          // A mapping that accepts doubles can use it when the bounds exclude both NaN keys.
+          int value = acceptsDoubles ? 1 : 0;
+          var equals = OperatorBuilder.equals().path(PATH_QUANTITY).value(value).build();
+          var query = factory.createQuery(equals, reader, QueryOptimizationFlags.DEFAULT_OPTIONS);
+          assertThat(query.toString()).contains(field);
+          assertThat(searcher.count(query)).isEqualTo(1);
+          assertThat(searcher.search(query, 1).scoreDocs[0].doc).isEqualTo(value);
+        }
+      }
+    }
+  }
+
+  @Test
+  public void indexSortedV2DoubleColumnMatchesRoundedInteger() throws Exception {
+    var factory = createIndexSortedFactory("{fields:{quantity:{type:'number'}}}");
+    // -(2^53 + 1) rounds up in both encodings.
+    long operand = -(1L << 53) - 1;
+    String field = "$type:doubleV2/quantity";
+    var indexSort = new Sort(new SortedNumericSortField(field, SortField.Type.LONG));
+    try (var dir = new ByteBuffersDirectory();
+        var sortedWriter = new IndexWriter(dir, new IndexWriterConfig().setIndexSort(indexSort))) {
+      for (long value : new long[] {operand + 3, operand}) {
+        var doc = new Document();
+        long lookup = LuceneDoubleConversionUtils.toIndexedLong(value);
+        doc.add(new org.apache.lucene.document.LongPoint("$type:double/quantity", lookup));
+        doc.add(new NumericDocValuesField("$type:double/quantity", lookup));
+        doc.add(
+            new LongField(
+                field, LuceneDoubleConversionUtils.toMqlIndexedLong(value), Field.Store.NO));
+        sortedWriter.addDocument(doc);
+      }
+      var nanDoc = new Document();
+      nanDoc.add(
+          new org.apache.lucene.document.LongPoint(
+              "$type:double/quantity", LuceneDoubleConversionUtils.toLong(Double.NaN)));
+      nanDoc.add(
+          new NumericDocValuesField(
+              "$type:double/quantity", LuceneDoubleConversionUtils.toLong(Double.NaN)));
+      nanDoc.add(
+          new LongField(
+              field, LuceneDoubleConversionUtils.toMqlSortableLong(Double.NaN), Field.Store.NO));
+      sortedWriter.addDocument(nanDoc);
+      Optional<NumericPoint> nan = Optional.of(new DoublePoint(Double.NaN));
+      var atMostNan =
+          OperatorBuilder.range()
+              .path(PATH_QUANTITY)
+              .numericBounds(Optional.empty(), nan, false, true)
+              .build();
+      var equals = OperatorBuilder.equals().path(PATH_QUANTITY).value(operand).build();
+      var above =
+          OperatorBuilder.range()
+              .path(PATH_QUANTITY)
+              .numericBounds(Optional.of(new LongPoint(operand)), Optional.empty(), false, false)
+              .build();
+      try (var reader = DirectoryReader.open(sortedWriter)) {
+        var searcher = new IndexSearcher(reader);
+        for (var expected : Map.of(equals, 1, above, 2, atMostNan, 0).entrySet()) {
+          var query =
+              factory.createQuery(
+                  expected.getKey(), reader, QueryOptimizationFlags.DEFAULT_OPTIONS);
+          var hits = searcher.search(query, 2).scoreDocs;
+          assertThat(hits).hasLength(1);
+          assertThat(hits[0].doc).isEqualTo(expected.getValue());
+        }
+      }
+    }
+  }
+
+  @Test
   public void mixedBoundPrecisionUsesTheStoredColumnValue() throws Exception {
     long base = 1L << 53;
-    var integer = new org.apache.lucene.document.Document();
-    integer.add(
-        new org.apache.lucene.document.LongField(
-            "$type:int64/quantity", base + 1, org.apache.lucene.document.Field.Store.NO));
+    var integer = new Document();
+    integer.add(new LongField("$type:int64/integers", base + 1, Field.Store.NO));
     writer.addDocument(integer);
-    var floating = new org.apache.lucene.document.Document();
+    var floating = new Document();
     floating.add(
-        new org.apache.lucene.document.LongField(
+        new LongField(
             "$type:double/quantity",
             LuceneDoubleConversionUtils.toLong((double) base),
-            org.apache.lucene.document.Field.Store.NO));
+            Field.Store.NO));
     writer.addDocument(floating);
     try (var reader = DirectoryReader.open(writer)) {
-      var searcher = new org.apache.lucene.search.IndexSearcher(reader);
-      var factory = createFactory();
+      var searcher = new IndexSearcher(reader);
+      var factory = createFactoryWithDoubleOnlyColumn(PATH_QUANTITY);
       var strict =
           OperatorBuilder.range()
+              .path("integers")
               .path(PATH_QUANTITY)
               .numericBounds(
                   Optional.of(new DoublePoint(base)),
@@ -377,6 +607,7 @@ public class NumericRangeQueryFactoriesTest {
               .build();
       var exact =
           OperatorBuilder.range()
+              .path("integers")
               .path(PATH_QUANTITY)
               .numericBounds(
                   Optional.of(new LongPoint(base + 1)),
@@ -573,6 +804,93 @@ public class NumericRangeQueryFactoriesTest {
   }
 
   @Test
+  public void nanRangeBoundsMatchOnlyNanAtAnInclusiveEndpoint() throws Exception {
+    for (double value :
+        new double[] {Double.NEGATIVE_INFINITY, 0, Double.POSITIVE_INFINITY, Double.NaN}) {
+      var doc = new Document();
+      doc.add(
+          new LongField(
+              "$type:double/quantity", LuceneDoubleConversionUtils.toLong(value), Field.Store.NO));
+      writer.addDocument(doc);
+    }
+    var zero = new Document();
+    zero.add(new LongField("$type:int64/quantity", 0, Field.Store.NO));
+    writer.addDocument(zero);
+    assertNanRangeHits(false);
+
+    // Independent filters can reach different elements of the same array.
+    var array = new Document();
+    for (double value : new double[] {Double.NaN, 0}) {
+      array.add(
+          new org.apache.lucene.document.LongPoint(
+              "$type:doubleMultiple/quantity", LuceneDoubleConversionUtils.toLong(value)));
+    }
+    writer.addDocument(array);
+    assertNanRangeHits(true);
+  }
+
+  private static void assertNanRangeHits(boolean withArray) throws Exception {
+    Optional<NumericPoint> nan = Optional.of(new DoublePoint(Double.NaN));
+    Optional<NumericPoint> one = Optional.of(new LongPoint(1));
+    Optional<NumericPoint> open = Optional.empty();
+    var aboveNan =
+        OperatorBuilder.range().path(PATH_QUANTITY).numericBounds(nan, open, false, false).build();
+    var belowNan =
+        OperatorBuilder.range().path(PATH_QUANTITY).numericBounds(open, nan, false, false).build();
+    var atLeastNan =
+        OperatorBuilder.range().path(PATH_QUANTITY).numericBounds(nan, open, true, false).build();
+    var atMostNan =
+        OperatorBuilder.range().path(PATH_QUANTITY).numericBounds(open, nan, false, true).build();
+    var belowOne =
+        OperatorBuilder.range().path(PATH_QUANTITY).numericBounds(open, one, false, false).build();
+    var mixed =
+        OperatorBuilder.range().path(PATH_QUANTITY).numericBounds(nan, one, true, false).build();
+    var split = OperatorBuilder.compound().filter(atLeastNan).filter(belowOne).build();
+    var reversed = OperatorBuilder.compound().filter(belowOne).filter(atLeastNan).build();
+
+    try (var reader = DirectoryReader.open(writer)) {
+      var searcher = new IndexSearcher(reader);
+      for (boolean fuse : List.of(false, true)) {
+        var flags = mock(DynamicFeatureFlagRegistry.class);
+        when(flags.evaluateClusterInvariant(DynamicFeatureFlags.QUERY_OPTIMIZER)).thenReturn(fuse);
+        when(flags.evaluateClusterInvariant(DynamicFeatureFlags.RANGE_BOUNDS_MERGE_OPTIMIZATION))
+            .thenReturn(fuse);
+        var factory = createFactory(SearchIndexDefinitionBuilder.VALID_INDEX, flags);
+        var nanHits = withArray ? List.of(3, 5) : List.of(3);
+        var splitHits = withArray ? List.of(5) : List.of();
+        var cases =
+            Map.of(
+                aboveNan,
+                List.of(),
+                belowNan,
+                List.of(),
+                atLeastNan,
+                nanHits,
+                atMostNan,
+                nanHits,
+                belowOne,
+                withArray ? List.of(0, 1, 4, 5) : List.of(0, 1, 4),
+                mixed,
+                List.of(),
+                split,
+                splitHits,
+                reversed,
+                splitHits);
+        for (var entry : cases.entrySet()) {
+          var query =
+              factory.createQuery(
+                  entry.getKey(), reader, Optional.empty(), QueryOptimizationFlags.DEFAULT_OPTIONS);
+          var hits = searcher.search(query, reader.maxDoc()).scoreDocs;
+          Assert.assertEquals(
+              entry.getKey().toBson().toString() + " fuse=" + fuse,
+              entry.getValue(),
+              Arrays.stream(hits).map(hit -> hit.doc).sorted().toList());
+        }
+      }
+    }
+  }
+
+  @Test
   public void testNaN() throws Exception {
     RangeOperator definition =
         OperatorBuilder.range()
@@ -584,17 +902,7 @@ public class NumericRangeQueryFactoriesTest {
                 true)
             .build();
 
-    Query expected =
-        new ConstantScoreQuery(
-            new BooleanQuery.Builder()
-                .add(
-                    new MatchNoDocsQuery(
-                        "[NaN, NaN] bounds are outside representable range of long"),
-                    Occur.SHOULD)
-                .add(
-                    createDoubleLuceneRangeQueries("quantity", Double.NaN, Double.NaN),
-                    Occur.SHOULD)
-                .build());
+    Query expected = createDoubleLuceneRangeQueries("quantity", Double.NaN, Double.NaN);
 
     LuceneSearchQueryFactoryDistributor factory = createFactory();
     Query result =
@@ -636,9 +944,7 @@ public class NumericRangeQueryFactoriesTest {
                 true)
             .build();
 
-    Query expected =
-        expectedQueryForBounds(
-            PATH_QUANTITY, new DoublePoint(2.0), false, new DoublePoint(Double.NaN), true);
+    Query expected = new MatchNoDocsQuery();
 
     LuceneSearchQueryFactoryDistributor factory = createFactory();
     Query result =
@@ -659,9 +965,7 @@ public class NumericRangeQueryFactoriesTest {
                 true)
             .build();
 
-    Query expected =
-        expectedQueryForBounds(
-            PATH_QUANTITY, new LongPoint(2L), false, new DoublePoint(Double.NaN), true);
+    Query expected = new MatchNoDocsQuery();
 
     LuceneSearchQueryFactoryDistributor factory = createFactory();
     Query result =
@@ -703,15 +1007,7 @@ public class NumericRangeQueryFactoriesTest {
                 false)
             .build();
 
-    Query expected =
-        new ConstantScoreQuery(
-            new BooleanQuery.Builder()
-                .add(createLongLuceneRangeQueries("quantity", 0L, 0L), Occur.SHOULD)
-                .add(
-                    new MatchNoDocsQuery(
-                        "[NaN, 1) bounds are outside representable range of double"),
-                    Occur.SHOULD)
-                .build());
+    Query expected = new MatchNoDocsQuery();
 
     LuceneSearchQueryFactoryDistributor factory = createFactory();
     Query result =
@@ -768,14 +1064,10 @@ public class NumericRangeQueryFactoriesTest {
         OperatorBuilder.range()
             .path(PATH_QUANTITY)
             .numericBounds(
-                Optional.of(new LongPoint(2L)),
-                Optional.of(new DoublePoint(Double.NaN)),
-                false,
-                true)
+                Optional.of(new LongPoint(2L)), Optional.of(new DoublePoint(3.5)), false, true)
             .build();
     Query expected =
-        expectedQueryForBounds(
-            PATH_QUANTITY, new LongPoint(2L), false, new DoublePoint(Double.NaN), true);
+        expectedQueryForBounds(PATH_QUANTITY, new LongPoint(2L), false, new DoublePoint(3.5), true);
 
     LuceneSearchQueryFactoryDistributor factory = createFactory();
     Query result =
@@ -1096,14 +1388,54 @@ public class NumericRangeQueryFactoriesTest {
   }
 
   static LuceneSearchQueryFactoryDistributor createFactory() {
+    return createFactory(SearchIndexDefinitionBuilder.VALID_INDEX);
+  }
+
+  private static LuceneSearchQueryFactoryDistributor createFactoryWithDoubleOnlyColumn(
+      String path) {
+    var mappings =
+        DocumentFieldDefinitionBuilder.builder()
+            .dynamic(true)
+            .field(
+                path,
+                FieldDefinitionBuilder.builder()
+                    .number(
+                        NumericFieldDefinitionBuilder.builder()
+                            .indexIntegers(false)
+                            .buildNumberField())
+                    .build())
+            .field(
+                "integers",
+                FieldDefinitionBuilder.builder()
+                    .number(
+                        NumericFieldDefinitionBuilder.builder()
+                            .representation(Representation.INT64)
+                            .indexDoubles(false)
+                            .buildNumberField())
+                    .build())
+            .build();
+    return createFactory(
+        SearchIndexDefinitionBuilder.from(SearchIndexDefinitionBuilder.VALID_INDEX)
+            .mappings(mappings)
+            .build());
+  }
+
+  private static LuceneSearchQueryFactoryDistributor createFactory(
+      SearchIndexDefinition definition) {
+    return createFactory(definition, DynamicFeatureFlagRegistry.empty());
+  }
+
+  private static LuceneSearchQueryFactoryDistributor createFactory(
+      SearchIndexDefinition definition, DynamicFeatureFlagRegistry flags) {
     return LuceneSearchQueryFactoryDistributor.create(
-        SearchIndexDefinitionBuilder.VALID_INDEX,
+        definition,
         IndexFormatVersion.CURRENT,
         mock(AnalyzerRegistry.class),
         mock(SynonymRegistry.class),
         new IndexMetricsUpdater.QueryingMetricsUpdater(SearchIndex.mockMetricsFactory()),
         false,
-        FeatureFlags.getDefault());
+        FeatureFlags.getDefault(),
+        flags);
   }
 
   private static Query createLongLuceneRangeQueries(

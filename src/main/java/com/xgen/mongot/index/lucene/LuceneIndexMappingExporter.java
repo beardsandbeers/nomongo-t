@@ -5,12 +5,17 @@ import com.google.errorprone.annotations.Var;
 import com.xgen.mongot.index.analyzer.wrapper.AnalyzerMapping;
 import com.xgen.mongot.index.definition.AutocompleteFieldDefinition;
 import com.xgen.mongot.index.definition.DocumentFieldDefinition;
+import com.xgen.mongot.index.definition.DocumentFieldDefinition.NumericPath;
 import com.xgen.mongot.index.definition.EmbeddedDocumentsFieldDefinition;
 import com.xgen.mongot.index.definition.FieldDefinition;
 import com.xgen.mongot.index.definition.FieldTypeDefinition;
 import com.xgen.mongot.index.definition.FieldTypeDefinition.Type;
 import com.xgen.mongot.index.definition.HierarchicalFieldDefinition;
+import com.xgen.mongot.index.definition.IndexSortValidator;
+import com.xgen.mongot.index.definition.NumberFacetFieldDefinition;
 import com.xgen.mongot.index.definition.NumberFieldDefinition;
+import com.xgen.mongot.index.definition.NumericFieldDefinition;
+import com.xgen.mongot.index.definition.NumericFieldOptions.Representation;
 import com.xgen.mongot.index.definition.SearchFieldDefinitionResolver;
 import com.xgen.mongot.index.definition.SearchIndexDefinition;
 import com.xgen.mongot.index.definition.SearchIndexVectorFieldDefinition;
@@ -21,16 +26,24 @@ import com.xgen.mongot.index.definition.VectorDimensions.SourcePaths;
 import com.xgen.mongot.index.lucene.config.LuceneConfig;
 import com.xgen.mongot.index.lucene.field.FieldName;
 import com.xgen.mongot.index.lucene.field.MappingObservations;
+import com.xgen.mongot.index.lucene.query.sort.mixed.MqlMixedSort;
+import com.xgen.mongot.index.lucene.sort.LuceneIndexSortFactory;
 import com.xgen.mongot.index.path.string.StringFieldPath;
 import com.xgen.mongot.index.path.string.StringMultiFieldPath;
 import com.xgen.mongot.index.path.string.StringPath;
+import com.xgen.mongot.index.query.sort.Sort;
 import com.xgen.mongot.index.version.IndexFormatVersion;
 import com.xgen.mongot.util.FieldPath;
+import com.xgen.mongot.util.bson.parser.BsonDocumentBuilder;
+import com.xgen.mongot.util.bson.parser.BsonDocumentParser;
+import com.xgen.mongot.util.bson.parser.BsonParseException;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -48,6 +61,9 @@ import org.apache.lucene.index.Term;
 import org.apache.lucene.index.TermsEnum;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.FieldExistsQuery;
+import org.apache.lucene.search.SortField;
+import org.apache.lucene.search.SortedNumericSortField;
+import org.apache.lucene.search.SortedSetSortField;
 import org.apache.lucene.util.BitSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
@@ -64,8 +80,19 @@ public final class LuceneIndexMappingExporter {
   private final AnalyzerMapping analyzers;
   private final Set<String> exportedJoinColumns = new HashSet<>();
   private final Set<String> sourceJoinPaths = new TreeSet<>();
+  private final Set<NumericPath> sourceRoundedDoublePaths = new TreeSet<>();
+  private final Set<NumericPath> exportedRoundedDoublePaths = new HashSet<>();
+  private final Map<String, FacetProjection> facetProjections = new HashMap<>();
+
+  private static final class FacetProjection {
+    final Set<FieldDefinition> fields = new HashSet<>();
+    final List<BsonDocument> legacyFacets = new ArrayList<>();
+  }
+
   private final Map<String, List<List<String>>> vectorSourcePaths = new HashMap<>();
   private final Set<String> legacyPaths;
+  private final Set<NumericPath> emptyNumericPaths = new TreeSet<>();
+  private final Set<NumericPath> multiColumnFacetPaths = new TreeSet<>();
   private final Map<List<String>, ObservedField> scopes = new HashMap<>();
 
   private static final class ObservedField {
@@ -119,9 +146,109 @@ public final class LuceneIndexMappingExporter {
     return exporter.mappings();
   }
 
+  /** Keep replay-only index sort declarations outside the reusable mappings object. */
+  public static void preserveIndexSort(
+      SearchIndexDefinition source,
+      IndexFormatVersion version,
+      BsonDocument external,
+      List<DirectoryReader> readers) {
+    var sort = source.getSort().orElseThrow();
+    var writer = new LuceneIndexSortFactory(source.createFieldDefinitionResolver(version));
+    var expected = writer.createIndexSort(sort).getSort();
+    for (var reader : readers) {
+      for (var leaf : reader.leaves()) {
+        var physical = leaf.reader().getMetaData().sort();
+        if (physical != null && !matchesWriter(expected, physical.getSort())) {
+          throw new MappingExportException("Stored index sort differs from the active definition");
+        }
+      }
+    }
+    DocumentFieldDefinition mapping;
+    try (var parser =
+        BsonDocumentParser.fromRoot(external.getDocument("mappings").clone()).build()) {
+      mapping = DocumentFieldDefinition.fromMappingsBson(parser);
+    } catch (BsonParseException e) {
+      throw new MappingExportException("Unable to resolve exported index sort", e);
+    }
+    var replay = source.withMappingForResolution(mapping).forNewGeneration();
+    var replayResolver = replay.createFieldDefinitionResolver(IndexFormatVersion.CURRENT);
+    var replayWriter = new LuceneIndexSortFactory(replayResolver);
+    var plain = new Sort(sort.fields());
+    var selections = new TreeMap<String, List<List<String>>>();
+    for (var key : sort.fields()) {
+      if (replayResolver
+              .getFieldDefinition(key.field(), Optional.empty())
+              .filter(IndexSortValidator::isSortable)
+              .isPresent()
+          && writer
+              .createSortFieldsFromMongotField(sort, key)
+              .equals(replayWriter.createSortFieldsFromMongotField(plain, key))) {
+        continue;
+      }
+      String name = key.field().toString();
+      var paths = sort.indexSortSourcePaths().get(name);
+      selections.put(
+          name, paths == null ? IndexSortValidator.sourcePaths(source.getMappings(), name) : paths);
+    }
+    external.remove(IndexSortValidator.SOURCE_PATHS.getName());
+    if (!selections.isEmpty()) {
+      // Verify the exact selected declarations on the projected mapping. The projection may
+      // have changed a declaration even when the path still exists.
+      var bound = new Sort(sort.fields(), selections);
+      try {
+        IndexSortValidator.validateSort(Optional.of(bound), mapping);
+      } catch (BsonParseException e) {
+        throw new MappingExportException("Invalid exported index sort selection", e);
+      }
+      var target = source.withMappingForResolution(mapping, Optional.of(bound)).forNewGeneration();
+      var boundWriter =
+          new LuceneIndexSortFactory(
+              target.createFieldDefinitionResolver(IndexFormatVersion.CURRENT));
+      if (!Arrays.equals(expected, boundWriter.createIndexSort(bound).getSort())) {
+        throw new MappingExportException("Exported selection changed the index sort");
+      }
+      external.putAll(
+          BsonDocumentBuilder.builder()
+              .fieldOmitDefaultValue(IndexSortValidator.SOURCE_PATHS, selections)
+              .build());
+    }
+  }
+
+  private static boolean matchesWriter(SortField[] expected, SortField[] actual) {
+    if (expected.length != actual.length) {
+      return false;
+    }
+    for (int i = 0; i < expected.length; i++) {
+      // Lucene reopens custom mixed fields without their in-memory comparator source.
+      if (expected[i] instanceof MqlMixedSort) {
+        if (!expected[i].getField().equals(actual[i].getField())
+            || expected[i].getReverse() != actual[i].getReverse()
+            || actual[i] instanceof SortedNumericSortField
+            || actual[i] instanceof SortedSetSortField) {
+          return false;
+        }
+      } else if (!expected[i].equals(actual[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   private BsonDocument mappings() {
+    this.emptyNumericPaths.addAll(this.resolver.indexDefinition.getMappings().emptyNumericPaths());
+    this.multiColumnFacetPaths.addAll(
+        this.resolver.indexDefinition.getMappings().multiColumnFacetPaths());
     this.sourceJoinPaths.addAll(
         this.resolver.indexDefinition.getMappings().emptyIntegerJoinPaths());
+    if (this.resolver.indexDefinition.requiresMappingObservations()) {
+      for (var entry :
+          this.resolver.indexDefinition.getStaticFieldDefinitionsOfType(
+              FieldDefinition::numberFacetFieldDefinition)) {
+        if (entry.getKey().contains(".")) {
+          this.facetProjections.put(entry.getKey(), new FacetProjection());
+        }
+      }
+    }
     var result =
         exportDocument(
             this.resolver.indexDefinition.getMappings(),
@@ -135,7 +262,155 @@ public final class LuceneIndexMappingExporter {
           "emptyIntegerJoinPaths",
           new BsonArray(this.sourceJoinPaths.stream().map(BsonString::new).toList()));
     }
+    // Drop only inferred markers that the surviving fields already imply. Static retries
+    // compare dotted mappings byte-for-byte, so keep every explicitly supplied marker.
+    this.sourceRoundedDoublePaths.removeAll(this.exportedRoundedDoublePaths);
+    this.sourceRoundedDoublePaths.addAll(
+        this.resolver.indexDefinition.getMappings().roundedDoublePaths());
+    if (!this.sourceRoundedDoublePaths.isEmpty()) {
+      result.put(
+          "roundedDoublePaths",
+          new BsonArray(this.sourceRoundedDoublePaths.stream().map(NumericPath::toBson).toList()));
+    }
+    var oldFacetChecks = this.resolver.indexDefinition.getMappings().exactDoubleFacetPaths();
+    if (!oldFacetChecks.isEmpty()) {
+      result.put(
+          "exactDoubleFacetPaths",
+          new BsonArray(oldFacetChecks.stream().sorted().map(NumericPath::toBson).toList()));
+    }
+    this.facetProjections.forEach(this::preserveFacetComparison);
+    if (!this.emptyNumericPaths.isEmpty()) {
+      result.put(
+          "emptyNumericPaths",
+          new BsonArray(this.emptyNumericPaths.stream().map(NumericPath::toBson).toList()));
+    }
+    preserveFacetColumns(result);
+    if (!this.multiColumnFacetPaths.isEmpty()) {
+      result.put(
+          "multiColumnFacetPaths",
+          new BsonArray(this.multiColumnFacetPaths.stream().map(NumericPath::toBson).toList()));
+    }
+    preserveReturnScopes(result);
     return result;
+  }
+
+  /** Growing a dynamic field map can change which dotted declaration wins registration. */
+  private void preserveReturnScopes(BsonDocument mappings) {
+    var source = this.resolver.indexDefinition;
+    var roots = source.getFieldHierarchyContext().getEmbeddedFieldDefinitionByEmbeddedRoot();
+    if (roots.keySet().stream()
+        .noneMatch(path -> source.embeddedScopes(path.toString()).size() > 1)) {
+      return;
+    }
+    DocumentFieldDefinition replay;
+    try (var parser = BsonDocumentParser.fromRoot(mappings.clone()).build()) {
+      replay = DocumentFieldDefinition.fromMappingsBson(parser);
+    } catch (BsonParseException e) {
+      throw new MappingExportException("Unable to resolve exported child scopes", e);
+    }
+    // Static retries compare dotted mappings byte-for-byte. Keep explicit choices in their
+    // original order even when registration already gives the same returnScope eligibility.
+    var selected = new LinkedHashMap<String, List<String>>();
+    for (var keys : source.getMappings().returnScopeSourcePaths()) {
+      selected.put(String.join(".", keys), keys);
+    }
+    var targets = replay.fieldHierarchyContext().getEmbeddedFieldDefinitionByEmbeddedRoot();
+    roots.forEach(
+        (path, original) -> {
+          var target = targets.get(path);
+          if (target != null && target.hasStoredSource() != original.hasStoredSource()) {
+            selected.computeIfAbsent(
+                path.toString(),
+                name ->
+                    source.embeddedScopes(name).stream()
+                        .filter(scope -> scope.mapping() == original)
+                        .findFirst()
+                        .orElseThrow()
+                        .keys());
+          }
+        });
+    if (!selected.isEmpty()) {
+      mappings.putAll(
+          BsonDocumentBuilder.builder()
+              .fieldOmitDefaultValue(
+                  DocumentFieldDefinition.Fields.RETURN_SCOPE_SOURCES,
+                  List.copyOf(selected.values()))
+              .build());
+    }
+  }
+
+  /**
+   * Records a root facet whose source read several columns when the exported mapping alone would
+   * make the replay read one column with direct range arithmetic.
+   */
+  private void preserveFacetColumns(BsonDocument mappings) {
+    var source = new LuceneFacetContext(this.resolver, this.resolver.indexCapabilities);
+    var reduced =
+        this.facetProjections.keySet().stream()
+            .map(FieldPath::parse)
+            .filter(source::readsSeveralRootFacetColumns)
+            .toList();
+    if (reduced.isEmpty()) {
+      return;
+    }
+    Optional<LuceneFacetContext> replay = replayFacetContext(mappings);
+    for (var path : reduced) {
+      if (replay.map(context -> context.readsOneRootFacetColumnDirectly(path)).orElse(false)) {
+        this.multiColumnFacetPaths.add(new NumericPath(path.toString(), Optional.empty()));
+      }
+    }
+  }
+
+  /** Resolves the exported mapping on its own, as the field resolution of a replay would. */
+  private Optional<LuceneFacetContext> replayFacetContext(BsonDocument mappings) {
+    DocumentFieldDefinition replayMapping;
+    try (var parser = BsonDocumentParser.fromRoot(mappings.clone()).build()) {
+      replayMapping = DocumentFieldDefinition.fromMappingsBson(parser);
+    } catch (BsonParseException e) {
+      // No index, with or without the marker, can be created from an invalid mapping.
+      return Optional.empty();
+    }
+    var resolver =
+        this.resolver
+            .indexDefinition
+            .withMappingForResolution(replayMapping)
+            .forNewGeneration()
+            .createFieldDefinitionResolver(IndexFormatVersion.CURRENT);
+    return Optional.of(new LuceneFacetContext(resolver, resolver.indexCapabilities));
+  }
+
+  private void preserveFacetComparison(String path, FacetProjection projection) {
+    if (projection.legacyFacets.isEmpty()) {
+      return;
+    }
+    var fieldPath = FieldPath.parse(path);
+    var root = Optional.<FieldPath>empty();
+    var key = new NumericPath(path, Optional.empty());
+    boolean comparison = this.resolver.usesExactNumericBoundaries(fieldPath, root);
+    boolean frozenDoubleOnly = this.resolver.hasFrozenExactDoubleFacetPath(fieldPath, root);
+    var sourceFields = this.resolver.getQueryFieldDefinitions(fieldPath, root);
+    var source =
+        LuceneFacetContext.rootFacetComparison(
+            sourceFields,
+            comparison,
+            this.resolver.hasFrozenRoundedDoublePath(fieldPath, root),
+            frozenDoubleOnly);
+    // numericComparison is written on every surviving modern number declaration.
+    boolean hasModern =
+        projection.fields.stream().anyMatch(f -> f.numberFieldDefinition().isPresent());
+    if (!hasModern && sourceFields.stream().anyMatch(f -> f.numberFieldDefinition().isPresent())) {
+      this.emptyNumericPaths.add(key);
+    }
+    var replay =
+        LuceneFacetContext.rootFacetComparison(
+            projection.fields,
+            hasModern && comparison,
+            this.sourceRoundedDoublePaths.contains(key),
+            frozenDoubleOnly);
+    if (source != replay) {
+      // The rule is shared by every BSON spelling of this public path.
+      projection.legacyFacets.forEach(f -> NumberFacetFieldDefinition.encodeComparison(f, source));
+    }
   }
 
   /** Each set of fields and BSON source segments comes from the same pinned partition reader. */
@@ -676,6 +951,10 @@ public final class LuceneIndexMappingExporter {
   }
 
   public static final class MappingExportException extends IllegalStateException {
+    private MappingExportException(String message, Throwable cause) {
+      super(message, cause);
+    }
+
     private MappingExportException(String message) {
       super(message);
     }
@@ -802,8 +1081,15 @@ public final class LuceneIndexMappingExporter {
       Optional<FieldPath> parent,
       Optional<FieldPath> embeddedRoot) {
     var fields = new BsonDocument();
-    var names = new TreeSet<>(definition.fields().keySet());
-    names.addAll(observed.children.keySet());
+    Set<String> names;
+    if (this.resolver.indexDefinition.hasDynamicMappings()) {
+      names = new TreeSet<>(definition.fields().keySet());
+      names.addAll(observed.children.keySet());
+    } else {
+      // Re-register the same static declarations in source order. Dotted aliases can have
+      // different storedSource rules, and registration decides which one returnScope validates.
+      names = definition.fieldsForBson().keySet();
+    }
     for (String name : names) {
       var configured = definition.getField(name);
       var effective = configured.or(() -> this.resolver.getDynamicFieldDefinition(definition));
@@ -840,6 +1126,20 @@ public final class LuceneIndexMappingExporter {
               && (!observed.children.isEmpty()
                   || (observed.present && observed.types.isEmpty())))) {
         continue;
+      }
+      if (typeDefinition instanceof NumericFieldDefinition numeric
+          && numeric.options().representation() == Representation.DOUBLE
+          && path.toString().contains(".")) {
+        var key = new NumericPath(path.toString(), embeddedRoot.map(FieldPath::toString));
+        if (typeDefinition instanceof NumberFieldDefinition
+            && SearchFieldDefinitionResolver.contributesRoundedModernDoubleFacet(
+                definition, embeddedRoot)) {
+          this.exportedRoundedDoublePaths.add(key);
+        } else if (this.resolver.roundsModernDoubleFacetOperands(path, embeddedRoot)) {
+          // Freezing an unobserved dynamic spelling can remove its rounding policy even though
+          // another spelling populated the same column. Preserve only the query behavior.
+          this.sourceRoundedDoublePaths.add(key);
+        }
       }
       @Var BsonDocument mapping = typeDefinition.toBson();
       switch (typeDefinition) {
@@ -903,6 +1203,17 @@ public final class LuceneIndexMappingExporter {
                 Optional.of(path));
         default -> {
           // All scalar options, including string multi fields, are already in toBson().
+        }
+      }
+      if (!this.facetProjections.isEmpty()
+          && embeddedRoot.isEmpty()
+          && typeDefinition instanceof NumericFieldDefinition) {
+        var projection = this.facetProjections.get(path.toString());
+        if (projection != null) {
+          projection.fields.add(definition);
+          if (typeDefinition instanceof NumberFacetFieldDefinition) {
+            projection.legacyFacets.add(mapping);
+          }
         }
       }
       result.add(mapping);

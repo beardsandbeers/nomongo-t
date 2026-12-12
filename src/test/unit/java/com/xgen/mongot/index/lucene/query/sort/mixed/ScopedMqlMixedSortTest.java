@@ -218,15 +218,18 @@ public class ScopedMqlMixedSortTest {
   public void equals_scopedAndUnscoped_areDistinctInBothDirections() {
     MongotSortField field = new MongotSortField(PATH, UserFieldSortOptions.DEFAULT_ASC);
     MqlMixedSort scoped = MqlMixedSort.scoped(field, SCOPE, FILTERS);
-    MqlMixedSort unscoped = new MqlMixedSort(field, Optional.empty());
+    MqlMixedSort unscoped = MqlMixedSort.forQuery(field, Optional.empty());
+    MqlMixedSort returnedChild = MqlMixedSort.forQuery(field, Optional.of(SCOPE));
     SortField serialized = new SortField(PATH.toString(), SortField.Type.CUSTOM, false);
 
     assertThat(scoped.equals(unscoped)).isFalse();
     assertThat(unscoped.equals(scoped)).isFalse();
     assertThat(scoped.equals(serialized)).isFalse();
     assertThat(serialized.equals(scoped)).isFalse();
-    assertThat(unscoped).isEqualTo(serialized);
-    assertThat(unscoped.hashCode()).isEqualTo(serialized.hashCode());
+    assertThat(unscoped).isNotEqualTo(returnedChild);
+    assertThat(scoped).isNotEqualTo(returnedChild);
+    assertThat(unscoped).isNotEqualTo(serialized);
+    assertThat(returnedChild).isNotEqualTo(serialized);
   }
 
   @Test
@@ -260,7 +263,7 @@ public class ScopedMqlMixedSortTest {
         IndexSearcher searcher = new IndexSearcher(ordered);
         Sort unscoped =
             new Sort(
-                new MqlMixedSort(
+                MqlMixedSort.forQuery(
                     new MongotSortField(PATH, UserFieldSortOptions.DEFAULT_ASC), Optional.empty()));
 
         TopDocs physicalFirst =

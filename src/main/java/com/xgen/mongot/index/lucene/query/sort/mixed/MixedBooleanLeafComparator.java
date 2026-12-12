@@ -64,9 +64,13 @@ class MixedBooleanLeafComparator implements MixedLeafFieldComparator {
   }
 
   @Override
-  public BsonValue getCurrentValue() throws IOException {
-    // called after hasValue returns true
-    return BsonBoolean.valueOf(this.dv.ordValue() == this.trueOrd);
+  public long indexKey() throws IOException {
+    return this.dv.ordValue();
+  }
+
+  @Override
+  public BsonValue decodeKey(long key) {
+    return BsonBoolean.valueOf(key == this.trueOrd);
   }
 
   @Override

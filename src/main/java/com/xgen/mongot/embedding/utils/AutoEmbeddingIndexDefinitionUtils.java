@@ -200,7 +200,12 @@ public class AutoEmbeddingIndexDefinitionUtils {
     }
     try {
       return DocumentFieldDefinition.create(rawMappings.dynamic(), fieldsWithVectors)
-          .withEmptyIntegerJoinPaths(rawMappings.emptyIntegerJoinPaths());
+          .withEmptyIntegerJoinPaths(rawMappings.emptyIntegerJoinPaths())
+          .withRoundedDoublePaths(rawMappings.roundedDoublePaths())
+          .withExactDoubleFacetPaths(rawMappings.exactDoubleFacetPaths())
+          .withEmptyNumericPaths(rawMappings.emptyNumericPaths())
+          .withMultiColumnFacetPaths(rawMappings.multiColumnFacetPaths())
+          .withReturnScopeSourcePaths(rawMappings.returnScopeSourcePaths());
     } catch (IllegalEmbeddedFieldException e) {
       throw new IllegalStateException("Failed to create derived mappings", e);
     }

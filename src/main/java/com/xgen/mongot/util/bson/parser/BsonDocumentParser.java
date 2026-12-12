@@ -37,7 +37,9 @@ public class BsonDocumentParser implements DocumentParser {
   }
 
   /** Continue parsing the same document, preserving fields consumed before binding expressions. */
+  @Override
   public BsonDocumentParser withExpressionFields(Set<String> names) {
+    if (this.context.expressionFields().equals(names)) return this;
     return new BsonDocumentParser(
         this.context.withExpressionFields(names),
         this.wrapped,

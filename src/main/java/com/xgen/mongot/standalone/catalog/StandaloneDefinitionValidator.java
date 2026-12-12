@@ -13,14 +13,17 @@ import com.xgen.mongot.server.command.management.definition.common.UserIndexDefi
 import com.xgen.mongot.server.command.management.util.IndexMapper;
 import com.xgen.mongot.standalone.StandaloneBson;
 import com.xgen.mongot.standalone.grpc.IndexType;
+import com.xgen.mongot.util.FieldPath;
 import com.xgen.mongot.util.bson.parser.BsonDocumentParser;
 import com.xgen.mongot.util.bson.parser.BsonParseException;
 import java.time.Instant;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 import org.bson.BsonArray;
 import org.bson.BsonDocument;
 import org.bson.BsonString;
@@ -145,8 +148,8 @@ public final class StandaloneDefinitionValidator {
     }
   }
 
-  /** Complete user semantics, including sort, stored source, nested root and relevant defaults. */
-  public static byte[] normalize(IndexDefinition definition) {
+  /** User definition for replay. Mapping declaration order can affect dotted path aliases. */
+  public static BsonDocument publicDefinition(IndexDefinition definition) {
     var external = IndexMapper.toExternal(definition).toBson();
     if (definition instanceof SearchIndexDefinition search) {
       String analyzer =
@@ -168,7 +171,36 @@ public final class StandaloneDefinitionValidator {
                           value -> value.asDocument().getString("path").getValue()))
                   .toList()));
     }
-    return encode(canonicalize(external, false).asDocument());
+    return external;
+  }
+
+  /** Canonical options for comparisons that also check order-sensitive mapping behavior. */
+  public static byte[] normalize(IndexDefinition definition) {
+    var options = publicDefinition(definition);
+    // Compare the ordered sort and resolved writer fields separately in hasSameEffectiveMapping.
+    // A replay can omit a redundant binding. Retain it when publishing and persisting.
+    options.remove("indexSortSourcePaths");
+    return encode(canonicalize(options, false).asDocument());
+  }
+
+  static boolean hasSameEffectiveMapping(IndexDefinition existing, IndexDefinition candidate) {
+    if (existing instanceof SearchIndexDefinition left
+        && candidate instanceof SearchIndexDefinition right) {
+      return left.hasSameIndexSort(right)
+          && eligibleReturnScopes(left).equals(eligibleReturnScopes(right));
+    }
+    return true;
+  }
+
+  private static Set<FieldPath> eligibleReturnScopes(SearchIndexDefinition definition) {
+    return definition
+        .getFieldHierarchyContext()
+        .getEmbeddedFieldDefinitionByEmbeddedRoot()
+        .entrySet()
+        .stream()
+        .filter(entry -> entry.getValue().hasStoredSource())
+        .map(Map.Entry::getKey)
+        .collect(Collectors.toUnmodifiableSet());
   }
 
   private static BsonValue canonicalize(BsonValue value, boolean orderedDocument) {

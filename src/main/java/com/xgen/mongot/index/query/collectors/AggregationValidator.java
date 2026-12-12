@@ -283,17 +283,18 @@ public class AggregationValidator {
             "Multi-typed aggregation over embedded documents is not supported.");
       }
       FieldPath path = metric.path().orElseThrow();
-      if (fieldDefinitionResolver
-          .getQueryFieldDefinition(
-              path,
-              returnScope,
-              field ->
-                  Optional.of(field)
-                      .filter(
-                          f ->
-                              f.hasAnyFieldDefinitionOf(
-                                  FieldDefinition.getIndexingSortableTypes())))
-          .isEmpty()) {
+      if (!fieldDefinitionResolver.hasEmptyNumericPath(path, returnScope)
+          && fieldDefinitionResolver
+              .getQueryFieldDefinition(
+                  path,
+                  returnScope,
+                  field ->
+                      Optional.of(field)
+                          .filter(
+                              f ->
+                                  f.hasAnyFieldDefinitionOf(
+                                      FieldDefinition.getIndexingSortableTypes())))
+              .isEmpty()) {
         throw new AggregationValidationException(
             String.format(
                 "Cannot use a min/max aggregation on field \"%s\" because it was not indexed as any"
@@ -353,7 +354,8 @@ public class AggregationValidator {
     boolean legacyOnly =
         switch (boundary) {
           case FacetDefinition.NumericFacetDefinition ignored ->
-              fieldDefinitionResolver
+              !fieldDefinitionResolver.hasEmptyNumericPath(path, returnScope)
+                  && fieldDefinitionResolver
                       .getQueryFieldDefinition(
                           path, returnScope, FieldDefinition::numberFieldDefinition)
                       .isEmpty()
@@ -379,14 +381,8 @@ public class AggregationValidator {
                   + " field.",
               path));
     }
-    if (boundary instanceof FacetDefinition.NumericFacetDefinition numeric) {
-      // Grouping reads only V2 number columns, even when a legacy facet also indexes this path.
-      var error =
-          numeric.boundaryOrderError(
-              fieldDefinitionResolver.usesExactNumericBoundaries(path, returnScope));
-      if (error.isPresent()) {
-        throw new AggregationValidationException(error.get());
-      }
-    }
+    // LuceneFacetContext validates boundary order for both ordinary and metric facets against
+    // the effective facet columns, including numeric comparison rules carried by a static export.
+
   }
 }

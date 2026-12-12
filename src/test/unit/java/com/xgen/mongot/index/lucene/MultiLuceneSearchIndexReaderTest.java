@@ -63,6 +63,7 @@ import com.xgen.mongot.index.query.operators.CompoundOperator;
 import com.xgen.mongot.index.query.operators.Operator;
 import com.xgen.mongot.index.query.points.DatePoint;
 import com.xgen.mongot.index.query.points.LongPoint;
+import com.xgen.mongot.index.query.sort.SequenceToken;
 import com.xgen.mongot.util.AtomicDirectoryRemover;
 import com.xgen.mongot.util.BsonUtils;
 import com.xgen.mongot.util.Bytes;
@@ -111,14 +112,19 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import org.apache.lucene.index.TieredMergePolicy;
+import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.util.ThreadInterruptedException;
 import org.bson.BsonArray;
 import org.bson.BsonBoolean;
 import org.bson.BsonDateTime;
 import org.bson.BsonDocument;
 import org.bson.BsonInt32;
+import org.bson.BsonInt64;
+import org.bson.BsonMinKey;
+import org.bson.BsonNull;
 import org.bson.BsonNumber;
 import org.bson.BsonString;
+import org.bson.BsonValue;
 import org.bson.RawBsonDocument;
 import org.bson.types.ObjectId;
 import org.junit.After;
@@ -471,6 +477,341 @@ public class MultiLuceneSearchIndexReaderTest {
   }
 
   @Test
+  public void query_nativeSortWithBooleanAlias_paginatesOnSinglePublicKey() throws Exception {
+    SearchAggregationBootstrap.installRegistry();
+    var definition = MOCK_DYNAMIC_MULTI_FACET_DEFINITION_GENERATION.getIndexDefinition().toBson();
+    definition.put("numPartitions", new BsonInt32(2));
+    definition.put("indexFeatureVersion", new BsonInt32(4));
+    definition.put("storedSource", BsonBoolean.TRUE);
+    definition.put("sort", BsonDocument.parse("{'r.s':1}"));
+    definition.put(
+        "mappings",
+        BsonDocument.parse(
+            """
+            {dynamic:{typeSet:'d'},fields:{_id:{type:'number'},
+              r:{type:'document',fields:{s:{type:'number',representation:'int64'}}}}}
+            """));
+    definition.put("typeSets", BsonArray.parse("[{name:'d',types:[{type:'boolean'}]}]"));
+    try (var index =
+        createSearchIndex(
+            IndexGeneration.mockDefinitionGeneration(SearchIndexDefinition.fromBson(definition)),
+            this.concurrentSearchExecutor,
+            FeatureFlags.withDefaults()
+                .enable(Feature.SORTED_INDEX)
+                .enable(Feature.SEARCH_AGGREGATION)
+                .build())) {
+      // IDs 1 and 2 route together. The boolean lands on a different partition.
+      addDocumentToIndex(BsonDocument.parse("{_id:1,r:{s:-3}}"), index);
+      addDocumentToIndex(BsonDocument.parse("{_id:2,r:{s:2}}"), index);
+      addDocumentToIndex(BsonDocument.parse("{_id:3,'r.s':false}"), index);
+      addDocumentToIndex(BsonDocument.parse("{_id:4}"), index);
+      index.getReader().refresh();
+      assertPages(index, "{'r.s':1}", List.of(4, 1, 2, 3));
+      assertPages(index, "{'r.s':-1}", List.of(3, 2, 1, 4));
+      assertPages(index, "{'r.s':{order:1,noData:'highest'}}", List.of(1, 2, 3, 4));
+      assertPages(index, "{'r.s':{order:-1,noData:'highest'}}", List.of(4, 3, 2, 1));
+      var firstPage = sortedPage(index, BsonDocument.parse("{exists:{path:'r.s'},sort:{'r.s':1}}"));
+      var before =
+          BsonDocument.parse(
+                  """
+                  {sort:{'r.s':1},facet:{operator:{exists:{path:'r.s'}}, facets:{
+                    slots:{type:'number',path:'_id',boundaries:[0,10],aggregations:{
+                      first:{type:'first',path:'_id'},last:{type:'last',path:'_id'}}}}}}
+                  """)
+              .append("searchBefore", firstPage.getLast().getString("$searchSequenceToken"));
+      var page =
+          query(
+              index,
+              SearchQuery.fromBson(
+                  before,
+                  QueryOptimizationFlags.DEFAULT_OPTIONS,
+                  new SearchQueryParseOptions(false, true, true, true)));
+      try (var hits = page.searchBatchProducer) {
+        assertEquals(
+            List.of(2, 1),
+            getResults(1, hits).stream().map(doc -> doc.getInt32("_id").getValue()).toList());
+        var groups = page.metaResults.aggregation().orElseThrow().toStandaloneBson().asDocument();
+        assertEquals(
+            BsonDocument.parse("{_id:0,first:1.0,last:3.0}"),
+            groups.getDocument("slots").getArray("buckets").getFirst());
+      }
+
+      var old =
+          SequenceToken.of(
+              new BsonInt32(3),
+              new FieldDoc(0, 0, new Object[] {new BsonMinKey(), BsonBoolean.FALSE}));
+      var stage =
+          BsonDocument.parse("{exists:{path:'_id'},sort:{'r.s':1}}")
+              .append("searchAfter", old.toBson());
+      var rejected =
+          Assert.assertThrows(InvalidQueryException.class, () -> sortedPage(index, stage));
+      Truth.assertThat(rejected)
+          .hasMessageThat()
+          .contains("expected 1 sort fields but token contains 2");
+    }
+  }
+
+  @Test
+  public void query_nativeCompoundSort_paginatesAcrossEmptyAndNullablePartitions()
+      throws Exception {
+    checkNativeCompoundSort(
+        "{type:'number',representation:'int64'}",
+        new BsonInt64(10),
+        new BsonInt64(Long.MIN_VALUE),
+        new BsonInt64(Long.MAX_VALUE));
+    checkNativeCompoundSort(
+        "{type:'date'}",
+        new BsonDateTime(10),
+        new BsonDateTime(Long.MIN_VALUE),
+        new BsonDateTime(Long.MAX_VALUE));
+  }
+
+  private void checkNativeCompoundSort(String type, BsonValue value, BsonValue min, BsonValue max)
+      throws Exception {
+    var definition = MOCK_DYNAMIC_MULTI_FACET_DEFINITION_GENERATION.getIndexDefinition().toBson();
+    definition.put("numPartitions", new BsonInt32(2));
+    definition.put("indexFeatureVersion", new BsonInt32(4));
+    definition.put("sort", BsonDocument.parse("{k:1,j:1}"));
+    definition.put(
+        "mappings",
+        BsonDocument.parse(
+            """
+            {fields:{_id:{type:'number'},k:%s,
+              j:{type:'number',representation:'int64'}}}
+            """
+                .formatted(type)));
+    try (var index =
+        createSearchIndex(
+            IndexGeneration.mockDefinitionGeneration(SearchIndexDefinition.fromBson(definition)),
+            this.concurrentSearchExecutor,
+            FeatureFlags.withDefaults().enable(Feature.SORTED_INDEX).build())) {
+      // Both documents route to the same partition. The other reader has no leaf metadata.
+      addDocumentToIndex(
+          BsonDocument.parse("{_id:1,j:-8}")
+              .append("k", new BsonArray(List.of(BsonNull.VALUE, value))),
+          index);
+      addDocumentToIndex(BsonDocument.parse("{_id:2,j:1}"), index);
+      index.getReader().refresh();
+      assertPages(index, "{k:1,j:1}", List.of(1, 2));
+      addDocumentToIndex(BsonDocument.parse("{_id:3,j:2}").append("k", min), index);
+      addDocumentToIndex(BsonDocument.parse("{_id:4,j:0}").append("k", max), index);
+      addDocumentToIndex(BsonDocument.parse("{_id:5,k:null,j:-4}"), index);
+      index.getReader().refresh();
+      var keys = assertPages(index, "{k:1,j:1}", List.of(1, 5, 2, 3, 4));
+      assertEquals(
+          List.of(new BsonMinKey(), new BsonMinKey(), new BsonMinKey(), min, max),
+          keys.stream().map(doc -> doc.get("_0")).toList());
+      assertPages(index, "{k:-1,j:-1}", List.of(4, 1, 3, 2, 5));
+      assertPages(index, "{k:{order:1,noData:'highest'},j:1}", List.of(3, 1, 4, 5, 2));
+      assertPages(index, "{k:{order:-1,noData:'highest'},j:1}", List.of(1, 5, 2, 4, 3));
+    }
+  }
+
+  private static List<BsonDocument> assertPages(
+      InitializedSearchIndex index, String order, List<Integer> ids) throws Exception {
+    var stage = BsonDocument.parse("{exists:{path:'_id'},sort:" + order + "}");
+    var hits = sortedPage(index, stage);
+    assertEquals(ids, hits.stream().map(doc -> doc.getInt32("_id").getValue()).toList());
+    for (int i = 0; i < ids.size(); i++) {
+      var token = hits.get(i).getString("$searchSequenceToken");
+      assertEquals(
+          ids.subList(i + 1, ids.size()),
+          sortedPage(index, stage.clone().append("searchAfter", token)).stream()
+              .map(doc -> doc.getInt32("_id").getValue())
+              .toList());
+      assertEquals(
+          ids.subList(0, i).reversed(),
+          sortedPage(index, stage.clone().append("searchBefore", token)).stream()
+              .map(doc -> doc.getInt32("_id").getValue())
+              .toList());
+      assertEquals(
+          stage.getDocument("sort").size(), hits.get(i).getDocument("$searchSortValues").size());
+    }
+    return hits.stream().map(doc -> doc.getDocument("$searchSortValues")).toList();
+  }
+
+  private static List<BsonDocument> sortedPage(InitializedSearchIndex index, BsonDocument stage)
+      throws Exception {
+    var query =
+        SearchQuery.fromBson(
+            stage,
+            QueryOptimizationFlags.DEFAULT_OPTIONS,
+            new SearchQueryParseOptions(false, false, true, true));
+    var result =
+        index
+            .getReader()
+            .query(
+                query,
+                new QueryCursorOptions(Optional.empty(), Optional.empty(), true),
+                new ConstantBatchSizeStrategy(1),
+                QueryOptimizationFlags.DEFAULT_OPTIONS);
+    try (var hits = result.searchBatchProducer) {
+      return getResults(1, hits);
+    }
+  }
+
+  @Test
+  public void tokenFacetRanksNonemptyLabels() throws Exception {
+    SearchAggregationBootstrap.installRegistry();
+    this.facetRegistry.updateDynamicFeatureFlags(
+        List.of(
+            enabledFlag(DynamicFeatureFlags.DRILL_SIDEWAYS_FACETING),
+            enabledFlag(DynamicFeatureFlags.ENABLE_EMBEDDED_SCOPED_FACET)));
+    var definition = MOCK_DYNAMIC_MULTI_FACET_DEFINITION_GENERATION.getIndexDefinition().toBson();
+    definition.put("indexFeatureVersion", new BsonInt32(4));
+    definition.put(
+        "mappings",
+        BsonDocument.parse(
+            """
+            {fields:{tag:{type:'token'},clean:{type:'token'},team:{type:'token'},
+                     _id:{type:'number',representation:'int64'},
+                     items:{type:'embeddedDocuments',fields:{tag:{type:'token'}}}}}
+            """));
+    var flags =
+        FeatureFlags.withDefaults()
+            .enable(Feature.FACETING_OVER_TOKEN_FIELDS)
+            .enable(Feature.NEW_EMBEDDED_SEARCH_CAPABILITIES)
+            .enable(Feature.SEARCH_AGGREGATION)
+            .build();
+    var a = new FacetBucket(new BsonString("a"), 2).toBson();
+    var b = new FacetBucket(new BsonString("b"), 1).toBson();
+    var c = new FacetBucket(new BsonString("c"), 1).toBson();
+    var allIds = List.of(1, 2, 3, 4, 5);
+    var selectedIds = List.of(1, 2, 3);
+    for (int partitions : List.of(1, 2)) {
+      definition.put("numPartitions", new BsonInt32(partitions));
+      try (var index =
+          createSearchIndex(
+              IndexGeneration.mockDefinitionGeneration(SearchIndexDefinition.fromBson(definition)),
+              this.concurrentSearchExecutor,
+              flags)) {
+        for (String row :
+            List.of(
+                "{_id:1,team:'X',tag:['','a'],clean:'a',items:[{tag:''},{tag:'a'},{tag:'a'}]}",
+                "{_id:2,team:'X',tag:'a',clean:'a',items:[{tag:''},{tag:'b'}]}",
+                "{_id:3,team:'X',tag:['','b'],clean:'b'}",
+                "{_id:4,team:'Y',tag:''}",
+                "{_id:5,team:'Z',tag:'c',clean:'c'}")) {
+          addDocumentToIndex(BsonDocument.parse(row), index);
+        }
+        index.getReader().refresh();
+        var scoped =
+            tokenFacetResult(
+                index,
+                "{exists:{path:'team'}}",
+                BsonDocument.parse(
+                    """
+                    {first:{type:'string',path:'items.tag',numBuckets:1,embeddedDocument:{
+                      path:'items',operator:{exists:{path:'items.tag'}}}}}
+                    """),
+                allIds);
+        assertEquals(
+            List.of(new FacetBucket(new BsonString("a"), 1).toBson()),
+            scoped.getDocument("first").getArray("buckets").getValues());
+        for (String path : List.of("clean", "tag")) {
+          var facets =
+              BsonDocument.parse(
+                  """
+                  {first:{type:'string',path:'%1$s',numBuckets:1},
+                   all:{type:'string',path:'%1$s',numBuckets:5}}
+                  """
+                      .formatted(path));
+          var ordinary = tokenFacetResult(index, "{exists:{path:'team'}}", facets, allIds);
+          var projected =
+              tokenFacetResult(
+                  index,
+                  "{equals:{path:'team',value:'X',doesNotAffect:['first','all']}}",
+                  facets,
+                  selectedIds);
+
+          // A selection with its own dimension can use the optimized drill-sideways path.
+          facets.put("teams", BsonDocument.parse("{type:'string',path:'team'}"));
+          var selected =
+              tokenFacetResult(
+                  index,
+                  "{equals:{path:'team',value:'X',doesNotAffect:'teams'}}",
+                  facets,
+                  selectedIds);
+          assertEquals(List.of(a, b), selected.getDocument("all").getArray("buckets").getValues());
+          assertEquals(3, selected.getDocument("teams").getArray("buckets").size());
+
+          facets.put(
+              "teams",
+              BsonDocument.parse(
+                  """
+                  {type:'string',path:'team',facets:{
+                    labels:{type:'string',path:'%s',aggregations:{n:{type:'count'}}}}}
+                  """
+                      .formatted(path)));
+          facets.put(
+              "metrics",
+              BsonDocument.parse(
+                  """
+                  {type:'string',path:'%s',aggregations:{sum:{type:'sum',path:'_id'},
+                                                       avg:{type:'avg',path:'_id'}}}
+                  """
+                      .formatted(path)));
+          var aggregated = tokenFacetResult(index, "{exists:{path:'team'}}", facets, allIds);
+          for (var actual : List.of(ordinary, projected, aggregated)) {
+            assertEquals(
+                actual.toJson(),
+                List.of(a),
+                actual.getDocument("first").getArray("buckets").getValues());
+            assertEquals(
+                actual.toJson(),
+                List.of(a, b, c),
+                actual.getDocument("all").getArray("buckets").getValues());
+          }
+          var teams = aggregated.getDocument("teams").getArray("buckets");
+          var onlyEmpty = teams.get(1).asDocument();
+          assertEquals("Y", onlyEmpty.getString("_id").getValue());
+          assertEquals(1L, onlyEmpty.getDocument("count").getNumber("total").longValue());
+          assertTrue(onlyEmpty.getDocument("labels").getArray("buckets").isEmpty());
+          // Sum and average skip a document with multiple indexed grouping values.
+          var firstMetric =
+              aggregated.getDocument("metrics").getArray("buckets").get(0).asDocument();
+          assertEquals("a", firstMetric.getString("_id").getValue());
+          assertEquals(path.equals("tag") ? 2 : 3, firstMetric.getNumber("sum").intValue());
+          assertEquals(
+              path.equals("tag") ? 2.0 : 1.5, firstMetric.getNumber("avg").doubleValue(), 0.0);
+        }
+      }
+    }
+  }
+
+  private static BsonDocument tokenFacetResult(
+      InitializedSearchIndex index,
+      String operator,
+      BsonDocument definitions,
+      List<Integer> expectedIds)
+      throws Exception {
+    var stage =
+        new BsonDocument(
+            "facet",
+            new BsonDocument("operator", BsonDocument.parse(operator))
+                .append("facets", definitions));
+    var parsed =
+        SearchQuery.fromBson(
+            stage,
+            QueryOptimizationFlags.DEFAULT_OPTIONS,
+            new SearchQueryParseOptions(false, true, true, true));
+    var result = query(index, parsed);
+    try (var hits = result.searchBatchProducer) {
+      assertEquals(
+          stage.toJson(),
+          expectedIds.size(),
+          result.metaResults.count().getTotalOrLower().longValue());
+      assertEquals(
+          expectedIds,
+          getResults(1, hits).stream()
+              .map(doc -> doc.getInt32("_id").getValue())
+              .sorted()
+              .toList());
+      return result.metaResults.applyAggregationLimit().toBson().getDocument("facet");
+    }
+  }
+
+  @Test
   public void emptyProjectionCountsOnlyDocumentsInTheRequestedScope() throws Exception {
     var definition =
         MOCK_DYNAMIC_MULTI_FACET_INDEX_PARTITION_DEFINITION_GENERATION
@@ -657,7 +998,8 @@ public class MultiLuceneSearchIndexReaderTest {
         BsonDocument.parse(
             """
             {fields:{v:[{type:'numberFacet',representation:'double'},{type:'number',representation:'int64'}],
-            legacy:{type:'stringFacet'}, dual:[{type:'stringFacet'},{type:'token'}]}}
+            legacy:{type:'stringFacet'}, dual:[{type:'stringFacet'},{type:'token'}],
+            normalized:[{type:'stringFacet'},{type:'token',normalizer:'lowercase'}]}}
             """));
     var flags =
         FeatureFlags.withDefaults()
@@ -673,9 +1015,9 @@ public class MultiLuceneSearchIndexReaderTest {
               flags)) {
         for (String row :
             List.of(
-                "{_id:1,v:1.2,legacy:'A',dual:'A'}",
-                "{_id:2,v:1.7,legacy:'B',dual:'B'}",
-                "{_id:3,v:2.2,legacy:'C',dual:'C'}")) {
+                "{_id:1,v:1.2,legacy:'A',dual:'A',normalized:'Apple'}",
+                "{_id:2,v:1.7,legacy:'B',dual:'B',normalized:'apple'}",
+                "{_id:3,v:2.2,legacy:'C',dual:'C',normalized:'Apple'}")) {
           var document = BsonUtils.documentToRaw(BsonDocument.parse(row));
           index
               .getWriter()
@@ -712,25 +1054,46 @@ public class MultiLuceneSearchIndexReaderTest {
                   .map(value -> value.asDocument().getNumber("count").longValue())
                   .toList());
         }
-        for (String path : List.of("legacy", "dual", "unmapped")) {
-          var unsupported = stage.clone();
-          unsupported
-              .getDocument("facet")
-              .getDocument("facets")
-              .put("bins", BsonDocument.parse("{type:'string',path:'%s'}".formatted(path)));
-          var failure =
-              Assert.assertThrows(
-                  InvalidQueryException.class,
-                  () ->
-                      query(
-                          index,
-                          SearchQuery.fromBson(
-                              unsupported, QueryOptimizationFlags.DEFAULT_OPTIONS, options)));
-          assertTrue(
-              failure.getMessage(),
-              failure
-                  .getMessage()
-                  .contains(path.equals("unmapped") ? "not indexed" : "legacy stringFacet"));
+        var plain =
+            BsonDocument.parse(
+                "{facet:{operator:{exists:{path:'v'}},facets:{tags:{type:'string',path:'normalized'}}}}");
+        var ordinary =
+            query(
+                index,
+                SearchQuery.fromBson(plain, QueryOptimizationFlags.DEFAULT_OPTIONS, options));
+        try (var hits = ordinary.searchBatchProducer) {
+          var buckets = ordinary.metaResults.facet().orElseThrow().get("tags").buckets();
+          assertEquals(2, buckets.size());
+          assertStringBucket(buckets, 0, "Apple", 2);
+          assertStringBucket(buckets, 1, "apple", 1);
+        }
+        for (String path : List.of("normalized", "dual", "legacy", "unmapped")) {
+          for (String countFacet : List.of("bins", "other")) {
+            var unsupported = stage.clone();
+            var facets = unsupported.getDocument("facet").getDocument("facets");
+            facets.put("bins", BsonDocument.parse("{type:'string',path:'%s'}".formatted(path)));
+            var metrics = facets.getDocument("other").remove("aggregations");
+            facets.getDocument(countFacet).put("aggregations", metrics);
+            var failure =
+                Assert.assertThrows(
+                    InvalidQueryException.class,
+                    () ->
+                        query(
+                            index,
+                            SearchQuery.fromBson(
+                                unsupported, QueryOptimizationFlags.DEFAULT_OPTIONS, options)));
+            if (path.equals("unmapped")) {
+              assertTrue(failure.getMessage(), failure.getMessage().contains("not indexed"));
+            } else {
+              assertEquals(
+                  "Cannot aggregate on field \""
+                      + path
+                      + "\" because aggregation does not support"
+                      + " legacy stringFacet labels. A stringFacet mapping takes precedence over a"
+                      + " token mapping on the same path.",
+                  failure.getMessage());
+            }
+          }
         }
         stage
             .getDocument("facet")
@@ -952,6 +1315,71 @@ public class MultiLuceneSearchIndexReaderTest {
                     .filter(b -> b.getId().equals(new BsonString("outside")))
                     .mapToLong(FacetBucket::getCount)
                     .sum());
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  public void annotatedFacetCompoundWithAProhibitionRemainsRequired() throws Exception {
+    for (String row : List.of("{_id:-2,v:1}", "{_id:-1,v:2}", "{_id:1,v:3}", "{_id:2}")) {
+      addDocument(BsonDocument.parse(row));
+    }
+    String prohibited = "mustNot:[{equals:{path:'v',value:1}}]";
+    String mixed = "filter:[{exists:{path:'v'}}]," + prohibited;
+    record Selection(String clauses, List<Integer> expectedIds) {}
+    var selections =
+        List.of(
+            new Selection("filter:[{equals:{path:'v',value:3}}]", List.of(-1, 1)),
+            new Selection(prohibited, List.of(-1)),
+            new Selection(mixed, List.of(-1)),
+            new Selection("must:[{compound:{" + mixed + "}}]", List.of(-1)),
+            new Selection(
+                "should:[{compound:{" + prohibited + "}}],minimumShouldMatch:1", List.of(-1)));
+    for (var index : List.of(this.searchIndexNoPartition, this.searchIndexWithPartitions)) {
+      index.getReader().refresh();
+      for (var selection : selections) {
+        for (boolean computed : List.of(false, true)) {
+          var stage =
+              BsonDocument.parse(
+                  """
+                  {count:{type:'total'},facet:{operator:{compound:{filter:[
+                     {range:{path:'%s',gte:-4}},
+                     {equals:{path:'v',value:2,doesNotAffect:'f'}},
+                     {compound:{doesNotAffect:'f',%s}}]}},facets:{
+                     f:{type:'number',path:'v',boundaries:[0,4],default:'missing'},
+                     ids:{type:'number',path:'_id',boundaries:[-4,4]}}}}
+                  """
+                      .formatted(computed ? "gate" : "_id", selection.clauses()));
+          if (computed) {
+            stage.put("computedFields", BsonDocument.parse("{gate:1}"));
+          }
+          var parsed =
+              SearchQuery.fromBson(
+                  stage,
+                  QueryOptimizationFlags.DEFAULT_OPTIONS,
+                  new SearchQueryParseOptions(false, false, true, true));
+          var result = query(index, parsed);
+          try (var hits = result.searchBatchProducer) {
+            assertEquals(
+                stage.toJson(),
+                selection.expectedIds(),
+                getResults(1, hits).stream()
+                    .map(doc -> doc.getInt32("_id").getValue())
+                    .sorted()
+                    .toList());
+            assertEquals(
+                selection.expectedIds().size(),
+                result.metaResults.count().getTotal().orElseThrow().longValue());
+            var facets = result.metaResults.facet().orElseThrow();
+            assertEquals(
+                selection.expectedIds().size(), facets.get("ids").buckets().getFirst().getCount());
+            if (computed) {
+              assertEquals(
+                  List.of(3L, 1L),
+                  facets.get("f").buckets().stream().map(FacetBucket::getCount).toList());
+            }
           }
         }
       }

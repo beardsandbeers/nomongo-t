@@ -2,26 +2,45 @@ package com.xgen.mongot.server.command.management.util;
 
 import static com.xgen.mongot.index.status.IndexStatus.StatusCode;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import com.xgen.mongot.index.definition.IndexDefinition;
 import com.xgen.mongot.index.definition.IndexNamespaceDefinition;
+import com.xgen.mongot.index.definition.SearchIndexDefinition;
 import com.xgen.mongot.index.definition.VectorIndexDefinition;
 import com.xgen.mongot.index.definition.quantization.VectorQuantization;
 import com.xgen.mongot.server.command.management.definition.common.UserSearchIndexDefinition;
 import com.xgen.mongot.server.command.management.definition.common.UserVectorIndexDefinition;
 import com.xgen.mongot.util.FieldPath;
+import com.xgen.testing.mongot.index.definition.SearchIndexDefinitionBuilder;
 import com.xgen.testing.mongot.index.definition.VectorIndexDefinitionBuilder;
 import com.xgen.testing.mongot.server.command.management.definition.UserSearchIndexDefinitionBuilder;
 import com.xgen.testing.mongot.server.command.management.definition.UserVectorIndexDefinitionBuilder;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
+import org.bson.BsonDocument;
 import org.bson.types.ObjectId;
 import org.junit.Test;
 
 /** Tests for {@link IndexMapper} vector definition mapping, including nestedRoot round-trip. */
 public class IndexMapperTest {
+
+  @Test
+  public void areEquivalent_sortPriorityOrDirectionChanged_returnsFalse() throws Exception {
+    var bson =
+        SearchIndexDefinitionBuilder.builder().defaultMetadata().dynamicMapping().build().toBson();
+    bson.put("mappings", BsonDocument.parse("{fields:{a:{type:'number'},b:{type:'number'}}}"));
+    bson.put("sort", BsonDocument.parse("{a:1,b:1}"));
+    var original = SearchIndexDefinition.fromBson(bson);
+
+    assertTrue(IndexMapper.areEquivalent(original, SearchIndexDefinition.fromBson(bson)));
+    bson.put("sort", BsonDocument.parse("{b:1,a:1}"));
+    assertFalse(IndexMapper.areEquivalent(original, SearchIndexDefinition.fromBson(bson)));
+    bson.put("sort", BsonDocument.parse("{a:-1,b:1}"));
+    assertFalse(IndexMapper.areEquivalent(original, SearchIndexDefinition.fromBson(bson)));
+  }
 
   private static final String INDEX_NAME = "testVectorIndex";
   private static final ObjectId INDEX_ID = new ObjectId("507f191e810c19729de860ea");

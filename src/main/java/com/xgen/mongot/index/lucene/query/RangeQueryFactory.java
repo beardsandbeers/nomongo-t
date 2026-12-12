@@ -136,12 +136,21 @@ class RangeQueryFactory {
         "unsupported fused bound type: " + bounds.getClass().getSimpleName());
   }
 
+  static void validateNumericOrder(RangeBound<?> bounds, boolean computed)
+      throws InvalidQueryException {
+    if (bounds instanceof NumericRangeBound numeric) {
+      var error = numeric.errorForResolvedPath(computed);
+      if (error.isPresent()) throw new InvalidQueryException(error.get());
+    }
+  }
+
   Query fromBounds(
       RangeBound<?> bounds, List<FieldPath> queryPaths, SingleQueryContext singleQueryContext)
       throws InvalidQueryException {
     checkState(
         bounds.getLower().isPresent() || bounds.getUpper().isPresent(),
         "RangeOperator::getUpper() or " + "RangeOperator::getLower() must be present");
+    validateNumericOrder(bounds, false);
     BooleanComposer.StreamUtils<FieldPath> paths = BooleanComposer.StreamUtils.from(queryPaths);
 
     return switch (bounds) {
@@ -153,7 +162,8 @@ class RangeQueryFactory {
       case NumericRangeBound numericRangeBound ->
           paths.mapWithBoundSecondArgument(
               singleQueryContext.getEmbeddedRoot(),
-              this.numericRangeQueryFactory.fromBounds(numericRangeBound),
+              this.numericRangeQueryFactory.fromBounds(
+                  numericRangeBound, singleQueryContext.getIndexReader()),
               BooleanClause.Occur.SHOULD);
       case ObjectIdRangeBound objectIdRangeBound ->
           paths.mapWithBoundSecondArgument(

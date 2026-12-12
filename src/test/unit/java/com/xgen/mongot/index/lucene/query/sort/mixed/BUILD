@@ -9,6 +9,7 @@ java_test_suite(
         "MixedNullLeafComparatorTest.java",
         "MixedNumericLeafComparatorTest.java",
         "MixedOrdinalLeafComparatorTest.java",
+        "MqlMixedIndexSorterTest.java",
         "MqlMixedSortTest.java",
         "ScopedMqlMixedSortTest.java",
     ],

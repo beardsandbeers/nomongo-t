@@ -260,6 +260,19 @@ public class MultiLuceneIndexWriterTest {
   }
 
   @Test
+  public void getIndexPartitionId_aliasFacetFixtureIds_spanBothPartitionsOnEachShard() {
+    // The standalone and wire alias-facet fixtures split shards at _id 0 and rely on this layout.
+    int[] ids = {-1, 3, -3, 1, 5, -4};
+    int[] partitions = new int[ids.length];
+    for (int i = 0; i < ids.length; i++) {
+      byte[] encoded = LuceneDocumentIdEncoder.encodeDocumentId(new BsonInt32(ids[i]));
+      partitions[i] = MultiLuceneIndexWriter.getIndexPartitionId(new BytesRef(encoded), 2);
+    }
+
+    Assert.assertArrayEquals(new int[] {0, 1, 1, 0, 1, 0}, partitions);
+  }
+
+  @Test
   public void testGetIndexPartitionIdBackwardCompatibility() {
     // Note: override with a seed to reproduce a failure.
     long seed = ThreadLocalRandom.current().nextLong();

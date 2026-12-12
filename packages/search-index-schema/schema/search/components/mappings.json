@@ -4,12 +4,167 @@
   "markdownDescription": "Object that defines how Atlas Search indexes fields for this index. To learn more, see [Review Atlas Search Index Syntax](https://dochub.mongodb.org/core/index-definition-fts).",
   "description": "Object that defines how Atlas Search indexes fields for this index.",
   "type": "object",
+  "definitions": {
+    "numericReplayPath": {
+      "type": "object",
+      "properties": {
+        "path": { "type": "string" },
+        "embeddedRoot": { "type": "string" }
+      },
+      "required": ["path"],
+      "additionalProperties": false
+    },
+    "staticFields": {
+      "type": "object",
+      "additionalProperties": {
+        "anyOf": [
+          { "$ref": "#/definitions/staticField" },
+          { "type": "array", "items": { "$ref": "#/definitions/staticField" } }
+        ]
+      }
+    },
+    "staticField": {
+      "type": "object",
+      "properties": {
+        "dynamic": { "const": false },
+        "fields": { "$ref": "#/definitions/staticFields" }
+      }
+    },
+    "staticDocumentFields": {
+      "type": "object",
+      "additionalProperties": {
+        "anyOf": [
+          { "$ref": "#/definitions/staticDocumentField" },
+          { "type": "array", "items": { "$ref": "#/definitions/staticDocumentField" } }
+        ]
+      }
+    },
+    "staticDocumentField": {
+      "type": "object",
+      "if": {
+        "required": ["type"],
+        "properties": { "type": { "const": "embeddedDocuments" } }
+      },
+      "else": {
+        "properties": {
+          "dynamic": { "const": false },
+          "fields": { "$ref": "#/definitions/staticDocumentFields" }
+        }
+      }
+    },
+    "declaresFacetComparison": {
+      "type": "object",
+      "not": {
+        "additionalProperties": {
+          "not": {
+            "anyOf": [
+              { "$ref": "#/definitions/fieldDeclaresFacetComparison" },
+              {
+                "type": "array",
+                "contains": { "$ref": "#/definitions/fieldDeclaresFacetComparison" }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "fieldDeclaresFacetComparison": {
+      "type": "object",
+      "anyOf": [
+        { "required": ["facetComparison"] },
+        {
+          "required": ["fields"],
+          "properties": { "fields": { "$ref": "#/definitions/declaresFacetComparison" } }
+        }
+      ]
+    },
+    "directFacetComparison": {
+      "anyOf": [
+        { "type": "object", "required": ["facetComparison"] },
+        { "type": "array", "contains": { "type": "object", "required": ["facetComparison"] } }
+      ]
+    },
+    "facetComparisonOutsideEmbeddedDocuments": {
+      "type": "object",
+      "additionalProperties": {
+        "anyOf": [
+          { "$ref": "#/definitions/fieldOutsideEmbeddedDocuments" },
+          {
+            "type": "array",
+            "items": { "$ref": "#/definitions/fieldOutsideEmbeddedDocuments" }
+          }
+        ]
+      }
+    },
+    "fieldOutsideEmbeddedDocuments": {
+      "type": "object",
+      "if": {
+        "required": ["type"],
+        "properties": { "type": { "const": "embeddedDocuments" } }
+      },
+      "then": {
+        "properties": { "fields": { "not": { "$ref": "#/definitions/declaresFacetComparison" } } }
+      },
+      "else": {
+        "properties": {
+          "fields": { "$ref": "#/definitions/facetComparisonOutsideEmbeddedDocuments" }
+        }
+      }
+    }
+  },
   "properties": {
+    "returnScopeSourcePaths": {
+      "description": "Standalone replay selections for colliding embedded roots. Each path lists the BSON components of the declaration used to validate returned child storage.",
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "array", "minItems": 1, "items": { "type": "string" } }
+    },
+    "roundedDoublePaths": {
+      "type": "array",
+      "items": { "$ref": "#/definitions/numericReplayPath" },
+      "uniqueItems": true,
+      "description": "Numeric paths where a static export preserves the original index's rounding of int64 query operands in a double column. An embeddedRoot identifies the embedded-document scope."
+    },
+    "exactDoubleFacetPaths": {
+      "type": "array",
+      "items": { "$ref": "#/definitions/numericReplayPath" },
+      "uniqueItems": true,
+      "description": "Paths where a static export preserves validation of numeric facet boundaries against an omitted double-only facet column."
+    },
     "emptyIntegerJoinPaths": {
       "type": "array",
       "items": { "type": "string" },
       "uniqueItems": true,
       "description": "Paths with an integer equality domain and no eligible integer column in this static export."
+    },
+    "emptyNumericPaths": {
+      "type": "array",
+      "items": {
+        "allOf": [
+          { "$ref": "#/definitions/numericReplayPath" },
+          {
+            "not": { "required": ["embeddedRoot"] },
+            "properties": { "path": { "pattern": "\\." } }
+          }
+        ]
+      },
+      "uniqueItems": true,
+      "description": "Root numberFacet paths where the exported static mapping retains eligibility for an empty modern numeric value."
+    },
+    "multiColumnFacetPaths": {
+      "type": "array",
+      "items": {
+        "allOf": [
+          { "$ref": "#/definitions/numericReplayPath" },
+          {
+            "not": { "required": ["embeddedRoot"] },
+            "properties": { "path": { "pattern": "\\." } }
+          }
+        ]
+      },
+      "uniqueItems": true,
+      "description": "Root numeric facet paths whose source index read several facet columns. A static export keeps the source's per-column boundary arithmetic when only one column remains."
     },
     "dynamic": {
       "$ref": "dynamic.json",
@@ -28,6 +183,67 @@
     },
     {
       "required": ["fields"]
+    }
+  ],
+  "allOf": [
+    {
+      "if": {
+        "anyOf": [
+          { "required": ["returnScopeSourcePaths"] },
+          {
+            "required": ["emptyNumericPaths"],
+            "properties": { "emptyNumericPaths": { "minItems": 1 } }
+          },
+          {
+            "required": ["multiColumnFacetPaths"],
+            "properties": { "multiColumnFacetPaths": { "minItems": 1 } }
+          },
+          {
+            "required": ["roundedDoublePaths"],
+            "properties": { "roundedDoublePaths": { "minItems": 1 } }
+          },
+          {
+            "required": ["exactDoubleFacetPaths"],
+            "properties": { "exactDoubleFacetPaths": { "minItems": 1 } }
+          },
+          {
+            "required": ["fields"],
+            "properties": { "fields": { "$ref": "#/definitions/declaresFacetComparison" } }
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "dynamic": { "const": false },
+          "fields": { "$ref": "#/definitions/staticFields" }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["emptyIntegerJoinPaths"],
+        "properties": { "emptyIntegerJoinPaths": { "minItems": 1 } }
+      },
+      "then": {
+        "properties": {
+          "dynamic": { "const": false },
+          "fields": { "$ref": "#/definitions/staticDocumentFields" }
+        }
+      }
+    },
+    {
+      "properties": {
+        "fields": {
+          "allOf": [
+            { "$ref": "#/definitions/facetComparisonOutsideEmbeddedDocuments" },
+            {
+              "patternProperties": {
+                "^[^.]*$": { "not": { "$ref": "#/definitions/directFacetComparison" } }
+              }
+            }
+          ]
+        }
+      }
     }
   ],
   "if": {

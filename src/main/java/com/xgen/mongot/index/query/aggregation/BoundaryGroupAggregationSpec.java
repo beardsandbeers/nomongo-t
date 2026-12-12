@@ -92,7 +92,8 @@ public final class BoundaryGroupAggregationSpec extends GroupAggregationSpec {
   }
 
   /**
-   * Builds a boundary group spec for shard merge planning when index field metadata is unavailable.
+   * Builds a boundary group with ordinal edges. Merge planning needs only the public keys. A sparse
+   * replay can likewise supply resolved bucket ordinals without a modern number field.
    *
    * <p>Encoded doc-value edges are unused by {@link GroupAggregationSpec#buildShardMergePipeline};
    * placeholder edges keep the constructor's ascending-edge invariant while range keys carry the

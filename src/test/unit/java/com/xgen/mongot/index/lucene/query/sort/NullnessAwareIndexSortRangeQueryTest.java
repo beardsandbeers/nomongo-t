@@ -11,11 +11,19 @@ import static com.xgen.mongot.index.lucene.query.sort.NullnessPrefixedIndexTestU
 import static com.xgen.mongot.index.lucene.query.sort.NullnessPrefixedIndexTestUtils.expectedMatchingIds;
 import static com.xgen.mongot.index.lucene.query.sort.NullnessPrefixedIndexTestUtils.idsOf;
 
+import com.xgen.mongot.index.lucene.field.FieldName;
 import com.xgen.mongot.index.lucene.query.custom.NullnessAwareIndexSortRangeQuery;
 import com.xgen.mongot.index.lucene.query.range.RangeQueryUtils;
+import com.xgen.mongot.index.lucene.query.sort.mixed.MqlMixedSort;
 import com.xgen.mongot.index.lucene.util.LuceneDoubleConversionUtils;
+import com.xgen.mongot.index.query.sort.MongotSortField;
+import com.xgen.mongot.index.query.sort.UserFieldSortOptions;
+import com.xgen.mongot.util.FieldPath;
 import java.io.IOException;
+import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.LongField;
@@ -31,6 +39,9 @@ import org.apache.lucene.search.IndexSortSortedNumericDocValuesRangeQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.ScorerSupplier;
+import org.apache.lucene.search.Sort;
+import org.apache.lucene.search.SortField;
+import org.apache.lucene.search.SortedNumericSortField;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
@@ -50,6 +61,131 @@ import org.junit.Test;
  */
 public class NullnessAwareIndexSortRangeQueryTest {
 
+  private static final FieldPath DATE_PATH = FieldPath.newRoot("d");
+  private static final String DATE_COLUMN =
+      FieldName.TypeField.DATE_V2.getLuceneFieldName(DATE_PATH, Optional.empty());
+
+  @Test
+  public void rangeQuery_mixedPrimaryWithDateColumnName_usesOrdinaryRange() throws IOException {
+    assertRangeMembership(new Sort(mixedSort(DATE_COLUMN)), DATE_COLUMN);
+  }
+
+  @Test
+  public void rangeQuery_mixedPrimaryWithCompanionName_keepsLeadingKey() throws IOException {
+    String companion = FieldName.getNullnessFieldName(DATE_PATH);
+    var indexSort =
+        new Sort(
+            mixedSort(companion),
+            new SortedNumericSortField(companion, SortField.Type.LONG),
+            new SortedNumericSortField(DATE_COLUMN, SortField.Type.LONG));
+
+    assertRangeMembership(indexSort, companion);
+  }
+
+  @Test
+  public void rangeQuery_onlyMixedKeyWithCompanionName_usesOrdinaryRange() throws IOException {
+    String companion = FieldName.getNullnessFieldName(DATE_PATH);
+    assertRangeMembership(new Sort(mixedSort(companion)), companion);
+  }
+
+  private static MqlMixedSort mixedSort(String key) {
+    return new MqlMixedSort(
+        new MongotSortField(FieldPath.newRoot(key), UserFieldSortOptions.DEFAULT_ASC),
+        Optional.empty());
+  }
+
+  private static void assertRangeMembership(Sort indexSort, String mixedKey) throws IOException {
+    String mixedColumn =
+        FieldName.TypeField.NUMBER_INT64_V2.getLuceneFieldName(
+            FieldPath.newRoot(mixedKey), Optional.empty());
+    try (Directory directory = new ByteBuffersDirectory()) {
+      try (var writer =
+          new IndexWriter(directory, new IndexWriterConfig().setIndexSort(indexSort))) {
+        for (int id = 1; id <= 900; id++) {
+          Document doc = new Document();
+          doc.add(new LongField(mixedColumn, (id % 2) * 900L + id, Field.Store.NO));
+          doc.add(new LongField(DATE_COLUMN, id, Field.Store.NO));
+          doc.add(new LongField(FieldName.getNullnessFieldName(DATE_PATH), 0, Field.Store.NO));
+          doc.add(new StoredField("id", Integer.toString(id)));
+          writer.addDocument(doc);
+        }
+      }
+      try (var reader = DirectoryReader.open(directory)) {
+        var searcher = new IndexSearcher(reader);
+        var delegate =
+            (IndexSortSortedNumericDocValuesRangeQuery)
+                LongField.newRangeQuery(DATE_COLUMN, 201, 401);
+        Query query =
+            new NullnessAwareIndexSortRangeQuery(
+                delegate, Optional.of(FieldName.getNullnessFieldName(DATE_PATH)));
+        Set<String> expected =
+            IntStream.rangeClosed(201, 401).mapToObj(Integer::toString).collect(Collectors.toSet());
+
+        assertThat(idsOf(searcher, delegate.getFallbackQuery())).isEqualTo(expected);
+        assertThat(idsOf(searcher, query)).isEqualTo(expected);
+        assertThat(searcher.count(query)).isEqualTo(expected.size());
+        Weight weight = searcher.createWeight(searcher.rewrite(query), ScoreMode.COMPLETE, 1f);
+        LeafReaderContext leaf = reader.leaves().getFirst();
+        var stored = leaf.reader().storedFields();
+        for (int doc = 0; doc < leaf.reader().maxDoc(); doc++) {
+          boolean matches = expected.contains(stored.document(doc).get("id"));
+          assertThat(weight.matches(leaf, doc) != null).isEqualTo(matches);
+          assertThat(weight.explain(leaf, doc).isMatch()).isEqualTo(matches);
+        }
+      }
+    }
+  }
+
+  @Test
+  public void rangeQuery_unprefixedNativeDoublePrimary_retainsFastPath() throws IOException {
+    FieldPath path = FieldPath.newRoot("price");
+    SortField nativeDouble =
+        new MqlDoubleSort(
+            FieldName.TypeField.NUMBER_DOUBLE_V2,
+            new MongotSortField(path, UserFieldSortOptions.DEFAULT_ASC),
+            true,
+            Optional.empty(),
+            true,
+            true);
+    String field = nativeDouble.getField();
+    try (Directory directory = new ByteBuffersDirectory()) {
+      try (var writer =
+          new IndexWriter(
+              directory, new IndexWriterConfig().setIndexSort(new Sort(nativeDouble)))) {
+        for (int id = 900; id >= 1; id--) {
+          Document doc = new Document();
+          long encoded = LuceneDoubleConversionUtils.toMqlSortableLong(id + 0.5);
+          doc.add(new LongField(field, encoded, Field.Store.NO));
+          doc.add(new StoredField("id", Integer.toString(id)));
+          writer.addDocument(doc);
+        }
+      }
+      try (var reader = DirectoryReader.open(directory)) {
+        var searcher = new IndexSearcher(reader);
+        var delegate =
+            (IndexSortSortedNumericDocValuesRangeQuery)
+                LongField.newRangeQuery(
+                    field,
+                    LuceneDoubleConversionUtils.toMqlSortableLong(201.5),
+                    LuceneDoubleConversionUtils.toMqlSortableLong(401.5));
+        Query wrapped =
+            new NullnessAwareIndexSortRangeQuery(
+                delegate, Optional.of(FieldName.getNullnessFieldName(path)));
+        Set<String> expected =
+            IntStream.rangeClosed(201, 401).mapToObj(Integer::toString).collect(Collectors.toSet());
+        var leaf = reader.leaves().getFirst();
+        Weight weight = searcher.createWeight(searcher.rewrite(wrapped), ScoreMode.COMPLETE, 1f);
+        Query fallback = delegate.getFallbackQuery();
+        Weight ordinary = searcher.createWeight(searcher.rewrite(fallback), ScoreMode.COMPLETE, 1f);
+
+        assertThat(weight.scorerSupplier(leaf).cost()).isEqualTo(expected.size());
+        assertThat(ordinary.scorerSupplier(leaf).cost()).isNotEqualTo((long) expected.size());
+        assertThat(idsOf(searcher, wrapped)).isEqualTo(expected);
+        assertThat(searcher.count(wrapped)).isEqualTo(expected.size());
+      }
+    }
+  }
+
   @Test
   public void wrappedQuery_usesFastPath_andMatchesExpectedResults() throws IOException {
     try (Directory directory = buildNullnessPrefixedIndex();
@@ -59,7 +195,9 @@ public class NullnessAwareIndexSortRangeQueryTest {
       IndexSortSortedNumericDocValuesRangeQuery delegate =
           (IndexSortSortedNumericDocValuesRangeQuery)
               LongField.newRangeQuery(VALUE_FIELD, QUERY_LOWER, QUERY_UPPER);
-      NullnessAwareIndexSortRangeQuery wrapped = new NullnessAwareIndexSortRangeQuery(delegate);
+      NullnessAwareIndexSortRangeQuery wrapped =
+          new NullnessAwareIndexSortRangeQuery(
+              delegate, Optional.of(NullnessPrefixedIndexTestUtils.NULLNESS_FIELD));
 
       Weight weight = searcher.createWeight(searcher.rewrite(wrapped), ScoreMode.COMPLETE, 1f);
       LeafReaderContext context = reader.leaves().get(0);
@@ -111,7 +249,9 @@ public class NullnessAwareIndexSortRangeQueryTest {
       IndexSortSortedNumericDocValuesRangeQuery delegate =
           (IndexSortSortedNumericDocValuesRangeQuery)
               LongField.newRangeQuery(VALUE_FIELD, QUERY_LOWER, QUERY_UPPER);
-      NullnessAwareIndexSortRangeQuery wrapped = new NullnessAwareIndexSortRangeQuery(delegate);
+      NullnessAwareIndexSortRangeQuery wrapped =
+          new NullnessAwareIndexSortRangeQuery(
+              delegate, Optional.of(NullnessPrefixedIndexTestUtils.NULLNESS_FIELD));
 
       // Today's actual production baseline: the legacy NUMERIC-indexed field, queried with the
       // real RangeQueryUtils production code, with no index sort/V2/optimization involved at all.

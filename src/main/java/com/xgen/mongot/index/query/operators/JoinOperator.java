@@ -7,6 +7,7 @@ import com.xgen.mongot.util.bson.parser.BsonParseException;
 import com.xgen.mongot.util.bson.parser.DocumentParser;
 import com.xgen.mongot.util.bson.parser.Field;
 import java.util.Optional;
+import java.util.Set;
 import org.bson.BsonValue;
 
 /** An existence join whose foreign predicate is resolved by shared query planning. */
@@ -22,7 +23,9 @@ public record JoinOperator(
         Field.builder("foreignField").stringField().mustNotBeEmpty().required();
     static final Field.Required<Operator> OPERATOR =
         Field.builder("operator")
-            .classField(Operator::exactlyOneFromBson)
+            // The foreign predicate is compiled against its own index, including on self-joins.
+            .classField(
+                parser -> Operator.exactlyOneFromBson(parser.withExpressionFields(Set.of())))
             .disallowUnknownFields()
             .required();
   }

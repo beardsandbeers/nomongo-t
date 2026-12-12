@@ -36,6 +36,8 @@ public class StandaloneIndexUpdatesRecoveryTest {
   enum Damage {
     MISSING_MANIFEST,
     MALFORMED_MANIFEST,
+    REORDERED_SOURCE_SORT,
+    REORDERED_TARGET_SORT,
     MISSING_COMMIT,
     MISSING_DIRECTORY
   }
@@ -54,10 +56,14 @@ public class StandaloneIndexUpdatesRecoveryTest {
     return new Object[][] {
       {false, Damage.MISSING_MANIFEST},
       {false, Damage.MALFORMED_MANIFEST},
+      {false, Damage.REORDERED_SOURCE_SORT},
+      {false, Damage.REORDERED_TARGET_SORT},
       {false, Damage.MISSING_COMMIT},
       {false, Damage.MISSING_DIRECTORY},
       {true, Damage.MISSING_MANIFEST},
       {true, Damage.MALFORMED_MANIFEST},
+      {true, Damage.REORDERED_SOURCE_SORT},
+      {true, Damage.REORDERED_TARGET_SORT},
       {true, Damage.MISSING_COMMIT},
       {true, Damage.MISSING_DIRECTORY}
     };
@@ -136,7 +142,7 @@ public class StandaloneIndexUpdatesRecoveryTest {
     }
   }
 
-  private static boolean retry(StandaloneRuntime runtime, String id) {
+  private boolean retry(StandaloneRuntime runtime, String id) {
     try {
       runtime.updateIndex(update(id, 2));
       return true;
@@ -154,6 +160,22 @@ public class StandaloneIndexUpdatesRecoveryTest {
       case MISSING_MANIFEST -> Files.delete(directory.resolve(".standalone-seed.json"));
       case MALFORMED_MANIFEST ->
           Files.writeString(directory.resolve(".standalone-seed.json"), "{broken");
+      case REORDERED_SOURCE_SORT, REORDERED_TARGET_SORT -> {
+        IndexSeed.verifyPrepared(root, migration);
+        var path = directory.resolve(".standalone-seed.json");
+        var manifest = BsonDocument.parse(Files.readString(path));
+        String generation = this.damage == Damage.REORDERED_SOURCE_SORT ? "source" : "target";
+        var sort = manifest.getDocument(generation).getDocument("index").getDocument("sort");
+        sort.append("n", sort.remove("n"));
+        assertThat(sort.keySet()).containsExactly("b", "n").inOrder();
+        Files.writeString(
+            path,
+            manifest.toJson(
+                org.bson.json.JsonWriterSettings.builder()
+                    .outputMode(org.bson.json.JsonMode.EXTENDED)
+                    .build()));
+        assertThrows(java.io.IOException.class, () -> IndexSeed.verifyPrepared(root, migration));
+      }
       case MISSING_COMMIT -> {
         try (var files = Files.list(directory)) {
           Files.delete(
@@ -179,7 +201,22 @@ public class StandaloneIndexUpdatesRecoveryTest {
     }
   }
 
-  private static String create(StandaloneRuntime runtime, String name) throws Exception {
+  private ByteString definition(String json) {
+    if (this.damage != Damage.REORDERED_SOURCE_SORT
+        && this.damage != Damage.REORDERED_TARGET_SORT) {
+      return bson(json);
+    }
+    var definition = BsonDocument.parse(json);
+    definition
+        .getDocument("mappings")
+        .getDocument("fields")
+        .append("n", BsonDocument.parse("{type:'number'}"))
+        .append("b", BsonDocument.parse("{type:'number'}"));
+    definition.append("sort", BsonDocument.parse("{n:1,b:-1}"));
+    return ByteString.copyFrom(StandaloneDefinitionValidator.encode(definition));
+  }
+
+  private String create(StandaloneRuntime runtime, String name) throws Exception {
     String id =
         runtime
             .catalog()
@@ -187,7 +224,7 @@ public class StandaloneIndexUpdatesRecoveryTest {
                 CreateIndexRequest.newBuilder()
                     .setName(name)
                     .setType(IndexType.INDEX_TYPE_SEARCH)
-                    .setDefinitionBson(bson(ORIGINAL))
+                    .setDefinitionBson(definition(ORIGINAL))
                     .build())
             .getIndexId();
     runtime.catalogChanged();
@@ -215,11 +252,11 @@ public class StandaloneIndexUpdatesRecoveryTest {
         .getDocumentCount();
   }
 
-  private static UpdateIndexRequest update(String id, long revision) {
+  private UpdateIndexRequest update(String id, long revision) {
     return UpdateIndexRequest.newBuilder()
         .setIndexId(id)
         .setExpectedRevision(revision)
-        .setDefinitionBson(bson(UPDATED))
+        .setDefinitionBson(definition(UPDATED))
         .build();
   }
 

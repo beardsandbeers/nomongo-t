@@ -656,6 +656,65 @@ def exercise_search_meta_facets(client, name):
         )
 
 
+def raw_definition(client, index):
+    exported = client.call(
+        "GetIndexMappings",
+        {
+            "indexId": index["indexId"],
+            "generationId": index["generationId"],
+            "returnDefinitionBson": True,
+        },
+    )
+    check(exported["generationId"] == index["generationId"], "Export changed generation")
+    check(exported["activeVersion"] == index["activeVersion"], "Export changed version")
+    check(
+        not any(exported.get(k) for k in ("definitionJson", "mappingsJson", "vectorFieldsJson")),
+        "BSON export duplicated the JSON payload",
+    )
+    return exported["definitionBson"]
+
+
+def exercise_raw_mapping_replay(client, name):
+    # Extended JSON interprets "$date" as a type tag. JS objects enumerate "2" before "10".
+    fields = {
+        "10": {"type": "number"},
+        "2": {"type": "number"},
+        "p": {"type": "document", "fields": {"$date": {"type": "number"}}},
+    }
+    priority = {"10": 1, "2": -1}
+    definition = {"mappings": {"dynamic": True, "fields": fields}, "sort": priority}
+    docs = [
+        encoded({"_id": i, "10": a, "2": b, "p": {"$date": 20}, "title": "coffee"})
+        for i, a, b in [(1, 2, 1), (2, 1, 0), (3, 1, 3)]
+    ]
+    with ExitStack() as cleanup:
+        body = encoded(definition)
+        for suffix in ("-ordered", "-replay"):
+            created = client.call(
+                "CreateIndex",
+                {"name": name + suffix, "type": "INDEX_TYPE_SEARCH", "definitionBson": body},
+            )
+            index_id = created["indexId"]
+            cleanup.callback(
+                client.call, "DropIndex", {"indexId": index_id, "expectedRevision": "1"}
+            )
+            index = ready(client, index_id)
+            client.call("Upsert", {"indexId": index_id, "documentsBson": docs})
+            query = {"equals": {"path": "p.$date", "value": 20}, "sort": priority}
+            response = client.call("Search", {"indexId": index_id, "queryBson": encoded(query)})
+            actual = [hit["_id"] for hit in all_results(client, response)]
+            check(actual == [3, 2, 1], f"Literal field query on {suffix} returned {actual}")
+
+            # Inspect the bytes independently and pass the original bytes back to CreateIndex.
+            body = raw_definition(client, index)
+            exported = decoded(body)
+            check(list(exported["sort"]) == ["10", "2"], "Export changed sort priority")
+            mapping = exported["mappings"]
+            check(mapping["dynamic"] is False, "Raw export kept the dynamic mapping")
+            check(mapping["fields"]["title"]["type"] == "string", "Missing observed field")
+            check("$date" in mapping["fields"]["p"]["fields"], "Missing literal field")
+
+
 def exercise(client):
     checks = []
     name = client.language + "-" + uuid.uuid4().hex
@@ -781,6 +840,8 @@ def exercise(client):
     )
     client.call("DropIndex", {"indexId": static["indexId"], "expectedRevision": "1"})
     checks.append("dynamic mapping export reused to create and query a static index")
+    exercise_raw_mapping_replay(client, name)
+    checks.append("raw BSON replay preserves literal field names and compound sort priority")
     response = search(client, text, "coffee", size=1)
     cursor = response["cursorId"]
     client.call("KillCursor", {"cursorId": str(cursor)})
@@ -961,6 +1022,8 @@ def exercise(client):
         },
     )
     vector = ready(client, vector["indexId"])
+    vector_definition = decoded(raw_definition(client, vector))
+    check(vector_definition["fields"][0]["path"] == "embedding", "Missing vector mapping")
     client.call(
         "Upsert",
         {

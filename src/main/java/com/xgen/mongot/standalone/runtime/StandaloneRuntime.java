@@ -1,12 +1,14 @@
 package com.xgen.mongot.standalone.runtime;
 
 import com.google.errorprone.annotations.Var;
+import com.google.protobuf.ByteString;
 import com.xgen.mongot.catalog.DefaultIndexCatalog;
 import com.xgen.mongot.catalog.IndexCatalog;
 import com.xgen.mongot.catalog.InitializedIndexCatalog;
 import com.xgen.mongot.config.backup.ConfigJournalV1;
 import com.xgen.mongot.config.backup.QuarantinePolicy;
 import com.xgen.mongot.config.manager.DefaultConfigManager;
+import com.xgen.mongot.config.manager.GenerationReadLeases;
 import com.xgen.mongot.config.manager.IncompatibleIndexes;
 import com.xgen.mongot.config.util.HysteresisConfig;
 import com.xgen.mongot.cursor.CursorConfig;
@@ -33,6 +35,7 @@ import com.xgen.mongot.metrics.MeterAndFtdcRegistry;
 import com.xgen.mongot.monitor.ReplicationStateMonitor;
 import com.xgen.mongot.replication.mongodb.common.IndexingWorkSchedulerFactory;
 import com.xgen.mongot.standalone.catalog.LocalIndexCatalog;
+import com.xgen.mongot.standalone.catalog.StandaloneDefinitionValidator;
 import com.xgen.mongot.standalone.config.StandaloneConfig;
 import com.xgen.mongot.standalone.grpc.GetIndexMappingsRequest;
 import com.xgen.mongot.standalone.grpc.GetIndexMappingsResponse;
@@ -57,6 +60,7 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.jetbrains.annotations.Nullable;
@@ -417,12 +421,42 @@ public final class StandaloneRuntime implements Closeable {
 
   /** Exports one active generation under a producer-independent resource lease. */
   public GetIndexMappingsResponse getIndexMappings(GetIndexMappingsRequest request) {
-    try (var lease = this.reads.acquire(request.getIndexId(), request.getGenerationId())) {
+    return getIndexMappings(
+        request.getIndexId(),
+        () -> this.reads.acquire(request.getIndexId(), request.getGenerationId()),
+        request.getReturnDefinitionBson());
+  }
+
+  GetIndexMappingsResponse getIndexMappings(
+      String indexId, Supplier<GenerationReadLeases.Lease> acquireLease) {
+    return getIndexMappings(indexId, acquireLease, false);
+  }
+
+  private GetIndexMappingsResponse getIndexMappings(
+      String indexId, Supplier<GenerationReadLeases.Lease> acquireLease, boolean raw) {
+    // A compatible schema update may publish a new logical reader over the same physical files.
+    // Retry once with the caller's original generation constraint if it crossed the handoff.
+    for (int attempt = 0; attempt < 2; attempt++) {
+      try (var lease = acquireLease.get()) {
+        var response = exportIndexMappings(indexId, lease, raw);
+        if (response.isPresent()) {
+          return response.get();
+        }
+      }
+    }
+    throw Status.UNAVAILABLE
+        .withDescription("Index schema changed while acquiring mapping metadata")
+        .asRuntimeException();
+  }
+
+  private Optional<GetIndexMappingsResponse> exportIndexMappings(
+      String indexId, GenerationReadLeases.Lease lease, boolean raw) {
+    try {
       var definition = lease.definition();
       var external = this.reads.publicDefinition(definition);
       var response =
           GetIndexMappingsResponse.newBuilder()
-              .setIndexId(request.getIndexId())
+              .setIndexId(indexId)
               .setGenerationId(lease.index().getGenerationId().uniqueString())
               .setActiveRevision(this.reads.revision(definition))
               .setActiveVersion(this.reads.version(definition));
@@ -431,29 +465,56 @@ public final class StandaloneRuntime implements Closeable {
         var search = definition.asSearchDefinition();
         var version = lease.index().getGenerationId().generation.formatVersion.asLucene();
         org.bson.BsonDocument mappings;
-        if (search.requiresMappingObservations()) {
+        if (search.requiresMappingObservations() || search.getSort().isPresent()) {
           try (var snapshot = reader.acquireStatisticsSnapshot()) {
+            if (!this.reads.hasCurrentMappingDefinition(lease)) {
+              return Optional.empty();
+            }
             mappings =
-                LuceneIndexMappingExporter.exportSnapshot(search, version, snapshot.readers());
+                search.requiresMappingObservations()
+                    ? LuceneIndexMappingExporter.exportSnapshot(search, version, snapshot.readers())
+                    : LuceneIndexMappingExporter.export(
+                        search,
+                        version,
+                        snapshot.readers().stream()
+                            .map(org.apache.lucene.index.FieldInfos::getMergedFieldInfos)
+                            .toList());
+            external.put("mappings", mappings);
+            if (search.getSort().isPresent()) {
+              LuceneIndexMappingExporter.preserveIndexSort(
+                  search, version, external, snapshot.readers());
+            }
           }
         } else {
-          mappings = LuceneIndexMappingExporter.export(search, version, reader.getFieldInfos());
+          var fields = reader.getFieldInfos();
+          if (!this.reads.hasCurrentMappingDefinition(lease)) {
+            return Optional.empty();
+          }
+          mappings = LuceneIndexMappingExporter.export(search, version, fields);
+          external.put("mappings", mappings);
         }
-        external.put("mappings", mappings);
-        response
-            .setMappingsJson(mappings.toJson())
-            .setIndexType(com.xgen.mongot.standalone.grpc.IndexType.INDEX_TYPE_SEARCH);
+        response.setIndexType(com.xgen.mongot.standalone.grpc.IndexType.INDEX_TYPE_SEARCH);
+        if (!raw) {
+          response.setMappingsJson(mappings.toJson());
+        }
       } else {
-        response
-            .setIndexType(com.xgen.mongot.standalone.grpc.IndexType.INDEX_TYPE_VECTOR_SEARCH)
-            .setVectorFieldsJson(vectorFieldsJson(external));
+        response.setIndexType(com.xgen.mongot.standalone.grpc.IndexType.INDEX_TYPE_VECTOR_SEARCH);
+        if (!raw) {
+          response.setVectorFieldsJson(vectorFieldsJson(external));
+        }
       }
       if (lease.retired()) {
         throw Status.UNAVAILABLE
             .withDescription("Mapping generation was retired")
             .asRuntimeException();
       }
-      return response.setDefinitionJson(external.toJson()).build();
+      if (raw) {
+        response.setDefinitionBson(
+            ByteString.copyFrom(StandaloneDefinitionValidator.encode(external)));
+      } else {
+        response.setDefinitionJson(external.toJson());
+      }
+      return Optional.of(response.build());
     } catch (LuceneIndexMappingExporter.MappingExportException error) {
       throw Status.FAILED_PRECONDITION
           .withDescription(error.getMessage())

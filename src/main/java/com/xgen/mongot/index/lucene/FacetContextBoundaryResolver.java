@@ -38,6 +38,16 @@ record FacetContextBoundaryResolver(LuceneFacetContext context, Optional<FieldPa
   public BoundaryArgs resolve(BoundaryFacetDefinition<?> facet) {
     var path = FieldPath.parse(facet.path());
     boolean numeric = facet instanceof NumericFacetDefinition;
+    if (numeric
+        && this.context.getFieldDefinitionResolver().hasEmptyNumericPath(path, this.scope)) {
+      return new BoundaryArgs(
+          facet.boundaries(),
+          facet.defaultBucketName().map(BsonString::new),
+          Optional.of(getBoundaryFacetFieldType(facet)),
+          Optional.empty(),
+          false,
+          this.context.aggregationBoundaryOrdinals(facet, this.scope, Optional.empty()));
+    }
     var field =
         this.context
             .getFieldDefinitionResolver()
@@ -62,6 +72,7 @@ record FacetContextBoundaryResolver(LuceneFacetContext context, Optional<FieldPa
         facet.defaultBucketName().map(BsonString::new),
         Optional.of(type),
         Optional.of(field),
-        this.context.aggregationBoundaryOrdinals(facet, this.scope, type));
+        this.context.roundsDoubleFacetOperands(path, this.scope, type),
+        this.context.aggregationBoundaryOrdinals(facet, this.scope, Optional.of(type)));
   }
 }

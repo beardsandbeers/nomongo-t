@@ -89,6 +89,9 @@ public abstract sealed class TermsAccumulator extends BucketsAccumulator
     LeafReaderContext leaf = context.getLeafReaderContext();
     SortedSetDocValues segmentValues = DocValues.getSortedSet(leaf.reader(), this.luceneField);
     int segmentIndex = leaf.ord;
+    // The empty token sorts first in the dictionary and has no facet bucket.
+    long firstBucketOrd =
+        segmentValues.getValueCount() > 0 && segmentValues.lookupOrd(0).length == 0 ? 1 : 0;
 
     // Single-value unwrap to avoid wrapping class overhead.
     Optional<SortedDocValues> singleValues =
@@ -100,8 +103,10 @@ public abstract sealed class TermsAccumulator extends BucketsAccumulator
           if (!singleValues.get().advanceExact(doc)) {
             return;
           }
-          long globalOrd = segmentToGlobal(segmentIndex, singleValues.get().ordValue());
-          collectGlobalOrd(owningBucketOrd, doc, globalOrd, children);
+          int ord = singleValues.get().ordValue();
+          if (ord >= firstBucketOrd) {
+            collectGlobalOrd(owningBucketOrd, doc, segmentToGlobal(segmentIndex, ord), children);
+          }
         }
       };
     }
@@ -112,12 +117,15 @@ public abstract sealed class TermsAccumulator extends BucketsAccumulator
         if (!segmentValues.advanceExact(doc)) {
           return;
         }
+        // Sum and average use the number of indexed values, including an empty token.
         if (segmentValues.docValueCount() > 1) {
           context.markMultiValued(doc);
         }
         for (int i = 0; i < segmentValues.docValueCount(); i++) {
-          long globalOrd = segmentToGlobal(segmentIndex, segmentValues.nextOrd());
-          collectGlobalOrd(owningBucketOrd, doc, globalOrd, children);
+          long ord = segmentValues.nextOrd();
+          if (ord >= firstBucketOrd) {
+            collectGlobalOrd(owningBucketOrd, doc, segmentToGlobal(segmentIndex, ord), children);
+          }
         }
       }
     };

@@ -2,6 +2,7 @@ package com.xgen.mongot.standalone.catalog;
 
 import com.google.protobuf.ByteString;
 import com.xgen.mongot.config.backup.ConfigJournalV1;
+import com.xgen.mongot.config.backup.IndexConfigJson;
 import com.xgen.mongot.config.backup.QuarantinePolicy;
 import com.xgen.mongot.index.definition.IndexDefinition;
 import com.xgen.mongot.index.definition.SearchIndexDefinition;
@@ -44,6 +45,8 @@ import org.bson.types.ObjectId;
 
 /** Persists index definitions only. Content is stored exclusively by Lucene. */
 public final class LocalIndexCatalog implements Closeable {
+  private static final int NUMERIC_REPLAY_CATALOG_VERSION = 8;
+  private static final int SOURCE_PATHS_CATALOG_VERSION = 9;
   private final Path path;
   private final Path ownershipPath;
   private final Set<String> ownedIds = new HashSet<>();
@@ -96,11 +99,11 @@ public final class LocalIndexCatalog implements Closeable {
                 + " reingest content.");
       }
       if (!Files.notExists(this.path)) {
-        var document = BsonDocument.parse(Files.readString(this.path));
+        var document = IndexConfigJson.parse(Files.readString(this.path));
         this.versioned = document.containsKey("catalogVersion");
         if (this.versioned) {
           int version = document.getInt32("catalogVersion").getValue();
-          if (version < 2 || version > 7) {
+          if (version < 2 || version > SOURCE_PATHS_CATALOG_VERSION) {
             throw new IOException("Unsupported standalone catalog version " + version);
           }
           if (version >= 3) {
@@ -254,7 +257,9 @@ public final class LocalIndexCatalog implements Closeable {
         if (Arrays.equals(
                 StandaloneDefinitionValidator.normalize(existing),
                 candidate.normalizedUserDefinition())
-            && existing.getType() == candidate.internal().getType()) {
+            && existing.getType() == candidate.internal().getType()
+            && StandaloneDefinitionValidator.hasSameEffectiveMapping(
+                existing, candidate.internal())) {
           return describe(existing);
         }
         throw Status.ALREADY_EXISTS
@@ -647,6 +652,14 @@ public final class LocalIndexCatalog implements Closeable {
   }
 
   private static int requiredCatalogVersion(SearchIndexDefinition search) {
+    return switch (search.getStandaloneReplayRequirement()) {
+      case SOURCE_PATHS -> SOURCE_PATHS_CATALOG_VERSION;
+      case NUMERIC -> NUMERIC_REPLAY_CATALOG_VERSION;
+      case NONE -> requiredMappingCatalogVersion(search);
+    };
+  }
+
+  private static int requiredMappingCatalogVersion(SearchIndexDefinition search) {
     if (search.getMappingVersion() == SearchIndexDefinition.MappingVersion.FACET_ALIASES) {
       return 7;
     }
@@ -795,7 +808,9 @@ public final class LocalIndexCatalog implements Closeable {
                 .setDefinitionVersion(definition.getDefinitionVersion().orElse(1L)))
         .setDesiredRevision(definition.getDefinitionVersion().orElse(1L))
         .setDesiredDefinitionBson(
-            ByteString.copyFrom(StandaloneDefinitionValidator.normalize(definition)))
+            ByteString.copyFrom(
+                StandaloneDefinitionValidator.encode(
+                    StandaloneDefinitionValidator.publicDefinition(definition))))
         .setLifecycleState("PENDING")
         .build();
   }

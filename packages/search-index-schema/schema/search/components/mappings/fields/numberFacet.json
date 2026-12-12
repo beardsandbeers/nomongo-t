@@ -11,6 +11,11 @@
       "const": "numberFacet",
       "$ref": "../field.json#/definitions/typeErrorMessage"
     },
+    "facetComparison": {
+      "type": "string",
+      "enum": ["bson", "mapped", "mappedWithDoubleCeiling", "mappedWithDoubleRounding"],
+      "description": "Source boundary comparison and modern double checks retained by a static export for a dotted facet path."
+    },
     "representation": {
       "suggestSortText": "1",
       "type": "string",

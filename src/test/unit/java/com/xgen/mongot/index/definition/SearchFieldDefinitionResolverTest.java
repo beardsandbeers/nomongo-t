@@ -75,6 +75,36 @@ public class SearchFieldDefinitionResolverTest {
     };
   }
 
+  @Test
+  public void roundedDoubleOperandsUseAllSpellingsInTheRequestedScope() throws Exception {
+    var raw = SearchIndexDefinitionBuilder.VALID_INDEX.toBson();
+    raw.put(
+        "mappings",
+        BsonDocument.parse(
+            """
+            {fields:{
+              'items.a.b':{type:'number',indexIntegers:false},
+              'items.c.d':{type:'number'},
+              items:{type:'embeddedDocuments',fields:{
+                'a.b':{type:'number',indexIntegers:false},
+                a:{type:'document',fields:{b:{type:'number',indexDoubles:false}}},
+                'c.d':{type:'number',indexIntegers:false}
+              }}
+            }}
+            """));
+    var resolver =
+        SearchIndexDefinition.fromBson(raw)
+            .createFieldDefinitionResolver(IndexFormatVersion.CURRENT);
+    var items = FieldPath.parse("items");
+    for (var path : List.of(FieldPath.parse("items.a.b"), items.newChild("a.b"))) {
+      Assert.assertFalse(resolver.roundsIntegerOperandsForDoubleColumn(path, Optional.empty()));
+      Assert.assertTrue(resolver.roundsIntegerOperandsForDoubleColumn(path, Optional.of(items)));
+    }
+    var sibling = FieldPath.parse("items.c.d");
+    Assert.assertTrue(resolver.roundsIntegerOperandsForDoubleColumn(sibling, Optional.empty()));
+    Assert.assertFalse(resolver.roundsIntegerOperandsForDoubleColumn(sibling, Optional.of(items)));
+  }
+
   public record DynamicFieldDefinitionData(
       DynamicDefinition dynamicDefinition,
       FieldDefinition correspondingFieldDefinition,

@@ -117,7 +117,12 @@ public final class StandaloneClient implements AutoCloseable {
   }
 
   public GetIndexMappingsResponse getIndexMappings(GetIndexMappingsRequest request) {
-    return catalog.withDeadlineAfter(timeoutNanos, TimeUnit.NANOSECONDS).getIndexMappings(request);
+    var response =
+        catalog.withDeadlineAfter(timeoutNanos, TimeUnit.NANOSECONDS).getIndexMappings(request);
+    if (request.getReturnDefinitionBson() && response.getDefinitionBson().isEmpty()) {
+      throw new IllegalStateException("Server does not support raw BSON mapping export");
+    }
+    return response;
   }
 
   public ListIndexesResponse listIndexes(ListIndexesRequest request) {

@@ -12,6 +12,8 @@ public enum IndexChangeReason {
   INDEX_FEATURE_VERSION("indexFeatureVersion has changed"),
   ANALYZER("analyzer has changed"),
   SEARCH_ANALYZER("searchAnalyzer has changed"),
+  SORT("index sort has changed"),
+  TYPE_SETS("type sets have changed"),
   MAPPINGS("mappings have changed"),
   ANALYZERS("analyzers have changed"),
   SYNONYMS("synonyms have changed"),

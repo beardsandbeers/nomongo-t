@@ -3,7 +3,12 @@ package com.xgen.mongot.index.query.aggregation;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 
+import com.xgen.mongot.index.lucene.query.sort.LuceneSortFactory;
+import com.xgen.mongot.index.lucene.query.sort.mixed.MqlMixedSort;
+import com.xgen.mongot.index.query.sort.MongotSortField;
+import com.xgen.mongot.index.query.sort.UserFieldSortOptions;
 import com.xgen.mongot.util.FieldPath;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import org.apache.lucene.search.FieldDoc;
@@ -115,9 +120,13 @@ public class FirstLastShardMergeTest {
   public void nullnessExpandedSort_emitsOneComponentPerQuerySortField() {
     Sort expandedSort =
         new Sort(
-            new SortField("$meta/nullness/price", SortField.Type.LONG),
+            LuceneSortFactory.createNullnessSortField(
+                new MongotSortField(
+                    FieldPath.newRoot("$meta/nullness/price"), UserFieldSortOptions.DEFAULT_ASC)),
             new SortField("price", SortField.Type.LONG),
-            new SortField("$meta/nullness/rating", SortField.Type.LONG, true),
+            LuceneSortFactory.createNullnessSortField(
+                new MongotSortField(
+                    FieldPath.newRoot("$meta/nullness/rating"), UserFieldSortOptions.DEFAULT_DESC)),
             new SortField("rating", SortField.Type.LONG, true));
     FirstAggregationResult result =
         new FirstAggregationResult(
@@ -132,6 +141,27 @@ public class FirstLastShardMergeTest {
              "first_key_cheapest": {"_0": {"$numberLong": "10"}, "_1": {"$numberLong": "4"}}}
             """),
         result.toIntermediateMetricPartials());
+  }
+
+  @Test
+  public void toIntermediateMetricPartials_userKeyResemblingNullness_keepsWinningBoolean() {
+    var field =
+        new MongotSortField(
+            FieldPath.newRoot("$meta/nullness/x"), UserFieldSortOptions.DEFAULT_ASC);
+    var first =
+        new FirstAggregationResult(
+            "firstResult",
+            Optional.of(new Sort(MqlMixedSort.forQuery(field, Optional.empty()))),
+            winner(BsonBoolean.FALSE));
+    var last =
+        new LastAggregationResult(
+            "lastResult",
+            Optional.of(new Sort(MqlMixedSort.forQuery(field.invert(), Optional.empty()))),
+            winner(BsonBoolean.FALSE));
+
+    var key = new BsonDocument("_0", BsonBoolean.FALSE);
+    assertEquals(key, first.toIntermediateMetricPartials().getDocument("first_key_firstResult"));
+    assertEquals(key, last.toIntermediateMetricPartials().getDocument("last_key_lastResult"));
   }
 
   /**
@@ -170,6 +200,23 @@ public class FirstLastShardMergeTest {
             {"first_has_cheapest": false}
             """),
         result.toIntermediateMetricPartials());
+  }
+
+  @Test
+  public void mergePipeline_maximumSortWidth_keepsAll32UserKeysWithinMongoLimit() {
+    var pipeline = pipelineFor(new FirstAggregationSpec("head", COLOR), Collections.nCopies(32, 1));
+    var group =
+        pipeline.stream()
+            .filter(stage -> stage.containsKey("$group"))
+            .findFirst()
+            .orElseThrow()
+            .getDocument("$group");
+
+    var sortBy = group.getDocument("m3").getDocument("$top").getDocument("sortBy");
+
+    assertEquals(32, sortBy.size());
+    assertEquals("m2._0", sortBy.getFirstKey());
+    assertEquals(1, sortBy.getInt32("m2._31").getValue());
   }
 
   @Test

@@ -1372,6 +1372,34 @@ public class IndexableFieldFactoryTest {
   }
 
   @Test
+  public void addNumericLookupField_distinctScalarSpelling_keepsOnlyTheFirstScalar() {
+    var wrapper =
+        DocumentWrapper.createRootStandalone(
+            DUMMY_ENCODED_BYTES,
+            new KeywordAnalyzer(),
+            SearchIndex.MOCK_INDEX_DEFINITION
+                .forNewGeneration()
+                .createFieldDefinitionResolver(IndexFormatVersion.CURRENT),
+            new IndexingMetricsUpdater(
+                SearchIndex.mockMetricsFactory(), IndexDefinition.Type.SEARCH),
+            FeatureFlags.getDefault());
+    FieldPath literal = FieldPath.newRoot("a.b");
+    FieldPath nested = FieldPath.parse("a.b");
+    String scalar = FieldName.TypeField.NUMBER_INT64.getLuceneFieldName(literal, Optional.empty());
+    String multiple =
+        FieldName.TypeField.NUMBER_INT64_MULTIPLE.getLuceneFieldName(literal, Optional.empty());
+
+    IndexableFieldFactory.addIntegralValueToNumericField(
+        wrapper, literal, 1, Representation.INT64, false);
+    IndexableFieldFactory.addIntegralValueToNumericField(
+        wrapper, nested, 10, Representation.INT64, false);
+
+    assertThat(wrapper.luceneDocument.getFields(scalar)).hasLength(2);
+    assertThat(wrapper.luceneDocument.getField(scalar).numericValue()).isEqualTo(1L);
+    assertThat(wrapper.luceneDocument.getFields(multiple)).isEmpty();
+  }
+
+  @Test
   public void addIntegralNumericField_duplicateSingleValuedField_skipsSecondAdd() {
     DocumentWrapper wrapper =
         DocumentWrapper.createRootStandalone(

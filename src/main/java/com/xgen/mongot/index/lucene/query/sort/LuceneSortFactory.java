@@ -3,6 +3,10 @@ package com.xgen.mongot.index.lucene.query.sort;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSetMultimap;
 import com.google.common.collect.Streams;
+import com.xgen.mongot.index.definition.DateFieldDefinition;
+import com.xgen.mongot.index.definition.FieldDefinition;
+import com.xgen.mongot.index.definition.NumberFieldDefinition;
+import com.xgen.mongot.index.definition.NumericFieldOptions;
 import com.xgen.mongot.index.lucene.explain.explainers.SortFeatureExplainer;
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.index.lucene.field.FieldName;
@@ -17,6 +21,7 @@ import com.xgen.mongot.index.query.sort.MongotSortField;
 import com.xgen.mongot.index.query.sort.SequenceToken;
 import com.xgen.mongot.index.query.sort.Sort;
 import com.xgen.mongot.index.query.sort.SortBetaV1;
+import com.xgen.mongot.index.query.sort.SortKeyMetadata;
 import com.xgen.mongot.index.query.sort.SortSpec;
 import com.xgen.mongot.index.query.sort.UserFieldSortOptions;
 import com.xgen.mongot.index.version.IndexCapabilities;
@@ -129,25 +134,6 @@ public class LuceneSortFactory {
         String.format("%s is not indexed as sortable", sortField.field()));
   }
 
-  /**
-   * Determines whether a sort field needs a prepended $nullness field for correct null/missing
-   * ordering in index sort. Checks the index sort definition (not per-shard data) to ensure
-   * consistent expansion across all shards in a sharded cluster.
-   */
-  private static boolean needsNullnessField(
-      Optional<org.apache.lucene.search.Sort> indexSort, MongotSortField field) {
-    if (indexSort.isEmpty() || !(field.options() instanceof UserFieldSortOptions)) {
-      return false;
-    }
-    String nullnessFieldName = FieldName.getNullnessFieldName(field.field());
-    for (SortField sortField : indexSort.get().getSort()) {
-      if (nullnessFieldName.equals(sortField.getField())) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   private record ExpandedSortFields(
       List<MongotSortField> fields, ImmutableSet<Long> nullnessFieldIndexes) {}
 
@@ -181,7 +167,8 @@ public class LuceneSortFactory {
                         && this.context.usesExactNumericOrder(
                             field.field(), scopedSortPath(field).or(() -> embeddedRoot)));
     ExpandedSortFields expandedSortFields =
-        expandWithNullnessFields(sortSpec, exactOrder ? Optional.empty() : indexSort);
+        expandWithNullnessFields(
+            sortSpec, exactOrder || embeddedRoot.isPresent() ? Optional.empty() : indexSort);
     List<MongotSortField> expandedFields = expandedSortFields.fields();
 
     if (sequenceToken.isPresent()) {
@@ -193,6 +180,17 @@ public class LuceneSortFactory {
                 "Sequence token is incompatible with sort specification: "
                     + "expected %d sort fields but token contains %d",
                 sortFieldCount, tokenFieldCount));
+      }
+      for (long position : expandedSortFields.nullnessFieldIndexes()) {
+        int i = Math.toIntExact(position);
+        Object[] keys = sequenceToken.get().fieldDoc().fields;
+        var options = (UserFieldSortOptions) expandedFields.get(i).options();
+        var missing = options.nullEmptySortPosition().getNullMissingSortValue();
+        // Older readers could emit a present marker even when an array selected null.
+        InvalidQueryException.validate(
+            missing.equals(keys[i]) == missing.equals(keys[i + 1])
+                && (missing.equals(keys[i]) || keys[i] instanceof BsonInt64),
+            "Sequence token is incompatible with sort specification. Restart pagination.");
       }
     }
 
@@ -216,10 +214,13 @@ public class LuceneSortFactory {
         Streams.mapWithIndex(
                 expandedFields.stream(),
                 (field, idx) ->
-                    scopedOverrides.containsKey(field.field())
-                        ? scopedOverrides.get(field.field())
-                        : expandedSortFields.nullnessFieldIndexes().contains(idx)
-                            ? createNullnessSortField(field)
+                    expandedSortFields.nullnessFieldIndexes().contains(idx)
+                        ? MqlNullnessSortField.forQuery(
+                            field,
+                            expandedFields.get(Math.toIntExact(idx + 1)).field(),
+                            fieldsToSortableTypesMapping)
+                        : scopedOverrides.containsKey(field.field())
+                            ? scopedOverrides.get(field.field())
                             : createLuceneSortField(
                                 field,
                                 Optional.of(
@@ -254,9 +255,7 @@ public class LuceneSortFactory {
   }
 
   public static boolean usesExactNumericOrder(SortField field) {
-    var underlying = field instanceof ExplainSortField explain ? explain.getSortField() : field;
-    return underlying instanceof ComputedSort
-        || underlying instanceof MqlMixedSort mixed && mixed.usesExactNumericOrder();
+    return SortKeyMetadata.usesExactNumericOrder(field);
   }
 
   public static List<Integer> exactNumericPositions(SortField[] fields) {
@@ -306,10 +305,17 @@ public class LuceneSortFactory {
     List<MongotSortField> expanded = new ArrayList<>();
     ImmutableSet.Builder<Long> nullnessFieldIndexes = ImmutableSet.builder();
 
+    var physical = indexSort.get().getSort();
     for (MongotSortField field : mongotFields) {
-      // Scoped sort keys derive their value from matching children, not the root's own stored
-      // value, so the $nullness companion field (read from the root's value) does not apply.
-      if (scopedSortPath(field).isEmpty() && needsNullnessField(indexSort, field)) {
+      if (IndexSortUtils.hasNullnessCompanion(physical, expanded.size(), field.field())) {
+        // A native marker describes one column. A different BSON spelling may contribute a
+        // boolean, date or another numeric representation with no marker. Decide from the
+        // schema, even on a partition where only the native column has been seen.
+        if (!(field.options() instanceof UserFieldSortOptions)
+            || scopedSortPath(field).isPresent()
+            || !markerCoversQueryValues(field.field(), physical[expanded.size() + 1])) {
+          return new ExpandedSortFields(mongotFields, ImmutableSet.of());
+        }
         FieldPath nullnessPath = FieldPath.newRoot(FieldName.getNullnessFieldName(field.field()));
         nullnessFieldIndexes.add((long) expanded.size());
         expanded.add(new MongotSortField(nullnessPath, field.options()));
@@ -319,6 +325,31 @@ public class LuceneSortFactory {
     }
 
     return new ExpandedSortFields(expanded, nullnessFieldIndexes.build());
+  }
+
+  private boolean markerCoversQueryValues(FieldPath path, SortField valueColumn) {
+    boolean date =
+        FieldName.TypeField.DATE_V2
+            .getLuceneFieldName(path, Optional.empty())
+            .equals(valueColumn.getField());
+    var contributors =
+        this.context
+            .getFieldDefinitionResolver()
+            .getQueryFieldDefinitions(path, Optional.empty())
+            .stream()
+            .flatMap(FieldDefinition::getAllDefinitions)
+            .flatMap(Optional::stream)
+            .filter(type -> FieldDefinition.getIndexingSortableTypes().contains(type.getType()))
+            .toList();
+    return !contributors.isEmpty()
+        && contributors.stream()
+            .allMatch(
+                type ->
+                    date
+                        ? type instanceof DateFieldDefinition
+                        : type instanceof NumberFieldDefinition number
+                            && number.options().representation()
+                                == NumericFieldOptions.Representation.INT64);
   }
 
   /**
@@ -351,7 +382,7 @@ public class LuceneSortFactory {
                 embeddedRoot,
                 this.context.getIndexCapabilities(),
                 indexSorted)
-            .orElseGet(() -> new MqlMixedSort(mongotSortField, embeddedRoot));
+            .orElseGet(() -> MqlMixedSort.forQuery(mongotSortField, embeddedRoot));
   }
 
   /**

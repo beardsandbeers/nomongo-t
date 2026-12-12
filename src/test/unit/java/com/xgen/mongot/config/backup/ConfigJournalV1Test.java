@@ -645,6 +645,73 @@ public class ConfigJournalV1Test {
     }
 
     @Test
+    public void fromFileIfExists_literalNamesAndQuarantine_preserveBsonValuesInBothModes()
+        throws Exception {
+      try {
+        assertLiteralNamesAndQuarantine(false);
+        assertLiteralNamesAndQuarantine(true);
+      } finally {
+        JsonCodec.setLosslessWriterSupplier(() -> false);
+      }
+    }
+
+    private void assertLiteralNamesAndQuarantine(boolean lossless) throws Exception {
+      JsonCodec.setLosslessWriterSupplier(() -> lossless);
+      Path path = getFilePath();
+      var journal =
+          ConfigJournalV1Builder.builder()
+              .liveIndex(searchDefinition("012345678901234567890123", "future", 1, 2))
+              .liveIndex(searchDefinition("012345678901234567890124", "literal", 1, 2))
+              .build();
+      var raw = withUnknownFieldInFirstElement(journal.toBson(), "indexes");
+      var entries = raw.getArray("indexes");
+      var future = entries.get(0).asDocument();
+      future.put("opaque", BsonDocument.parse("{sort:{'$date':12345}}"));
+      var fields = new BsonDocument("$oid", BsonDocument.parse("{type:'number'}"));
+      fields.append(
+          "other",
+          BsonDocument.parse("{type:'string'}")
+              .append("multi", new BsonDocument("$binary", BsonDocument.parse("{type:'string'}"))));
+      entries
+          .get(1)
+          .asDocument()
+          .getDocument("index")
+          .getDocument("mappings")
+          .put("fields", fields);
+      write(path, raw);
+
+      // Check the persisted order before the mapping parser applies its generation's policy.
+      var decoded = IndexConfigJson.parse(java.nio.file.Files.readString(path)).getArray("indexes");
+      var decodedFields =
+          decoded
+              .get(1)
+              .asDocument()
+              .getDocument("index")
+              .getDocument("mappings")
+              .getDocument("fields");
+      Assert.assertEquals(List.of("$oid", "other"), List.copyOf(decodedFields.keySet()));
+      var loaded =
+          ConfigJournalV1.fromFileIfExists(path, QuarantinePolicy.QUARANTINE).orElseThrow();
+      Assert.assertEquals(1, loaded.getLiveIndexes().size());
+      Assert.assertEquals(1, loaded.getQuarantinedEntries().size());
+      var after = loaded.toBson().getArray("indexes");
+      Assert.assertEquals(JsonCodec.toJson(future), JsonCodec.toJson(after.get(0).asDocument()));
+      var opaque = after.get(0).asDocument();
+      Assert.assertTrue(opaque.getDocument("opaque").get("sort").isDateTime());
+      Assert.assertEquals(lossless, opaque.getDocument("index").get("indexID").isObjectId());
+      Assert.assertEquals(lossless, opaque.getDocument("index").get("collectionUUID").isBinary());
+      var restored =
+          after
+              .get(1)
+              .asDocument()
+              .getDocument("index")
+              .getDocument("mappings")
+              .getDocument("fields");
+      Assert.assertTrue(restored.containsKey("$oid"));
+      Assert.assertTrue(restored.getDocument("other").getDocument("multi").containsKey("$binary"));
+    }
+
+    @Test
     public void fromFileIfExists_quarantine_healthyEntriesInSameArrayStillParse() throws Exception {
       Path path = getFilePath();
       var journal =

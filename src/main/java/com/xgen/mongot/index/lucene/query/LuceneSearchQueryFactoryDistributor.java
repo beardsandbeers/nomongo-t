@@ -84,6 +84,7 @@ import com.xgen.mongot.index.synonym.SynonymRegistry;
 import com.xgen.mongot.index.version.IndexFormatVersion;
 import com.xgen.mongot.util.FieldPath;
 import com.xgen.mongot.util.bson.parser.BsonDocumentParser;
+import com.xgen.mongot.util.bson.parser.BsonParseContext;
 import com.xgen.mongot.util.bson.parser.BsonParseException;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -92,6 +93,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 import org.apache.lucene.index.IndexReader;
@@ -812,8 +814,7 @@ public class LuceneSearchQueryFactoryDistributor {
           this.queryFactoryContext.getIndexCapabilities().supportsEmbeddedNumericAndDateV2(),
           "embeddedDocument-scoped numeric sort requires index feature version 4 or later");
       EmbeddedSortScope sortScope = userOptions.embeddedScope().orElseThrow();
-      EmbeddedDocumentScope scope =
-          parseSortScope(field.field(), sortScope.toBson(), computed.isPresent());
+      EmbeddedDocumentScope scope = parseSortScope(field.field(), sortScope.toBson(), computed);
       Query childQuery;
       if (Explain.isEnabled()) {
         childQuery =
@@ -854,7 +855,7 @@ public class LuceneSearchQueryFactoryDistributor {
           this.queryFactoryContext.getObjectIdFieldDefinition(
               field.field(), Optional.of(scopePath));
       // A field declared as more than one sortable type sorts by MongoDB's cross-type bracket
-      // order, via the mixed engine. Single number/date/token fields keep specialized engines.
+      // order, via the mixed engine.
       int declaredTypes =
           (numericDefinition.isPresent() ? 1 : 0)
               + (dateDefinition.isPresent() ? 1 : 0)
@@ -868,7 +869,6 @@ public class LuceneSearchQueryFactoryDistributor {
               + " field '%s' is not indexed as sortable under scope '%s'",
           field.field(),
           scopePath);
-      // Types without a specialized scoped engine also use the mixed comparator on their own.
       boolean multiType =
           declaredTypes > 1
               || this.queryFactoryContext.usesExactNumericOrder(
@@ -876,11 +876,6 @@ public class LuceneSearchQueryFactoryDistributor {
               || this.queryFactoryContext
                   .getFieldDefinitionResolver()
                   .hasBothNumericRepresentations(field.field(), Optional.of(scopePath));
-      boolean useMixed =
-          multiType
-              || booleanDefinition.isPresent()
-              || uuidDefinition.isPresent()
-              || objectIdDefinition.isPresent();
       Optional<FieldName.TypeField> sortType;
       if (multiType) {
         sortType = Optional.empty();
@@ -906,9 +901,8 @@ public class LuceneSearchQueryFactoryDistributor {
           fieldsToSortableTypesMapping
               .getFieldToSortableTypes(Optional.of(scopePath))
               .get(field.field());
-      // FieldInfos may be empty on a shard with no values. The schema still determines the
-      // comparator. Nulls are missing values. A single-type field must not have indexed values of
-      // some other type; a multi-type field is handled by the mixed engine's bracket ordering.
+      // Validate against the declared type even when a null column requires mixed comparison.
+      // An empty partition or one with only nulls still uses its schema's comparator.
       InvalidQueryException.validate(
           multiType
               || types.stream()
@@ -919,6 +913,16 @@ public class LuceneSearchQueryFactoryDistributor {
           field.field(),
           scopePath,
           types);
+      // A typed column skips both missing and null. Only the mixed engine can select an explicit
+      // null over a value in the same child or another matching child.
+      boolean useMixed =
+          multiType
+              || booleanDefinition.isPresent()
+              || uuidDefinition.isPresent()
+              || objectIdDefinition.isPresent()
+              || (types.size() > 1
+                  && types.contains(FieldName.TypeField.NULL)
+                  && userOptions.selectsNullOverValue());
       // Recover the scope operator from the raw operator BSON carried on the sort option (it
       // survives query serialization, unlike a query-level side channel) and compile it against
       // child docs (needs the reader) only after the cheap validations above pass. The sort option
@@ -961,11 +965,14 @@ public class LuceneSearchQueryFactoryDistributor {
 
   /** Parses a scoped sort key and validates its operator against the scope's embedded root. */
   private static EmbeddedDocumentScope parseSortScope(
-      FieldPath field, BsonDocument embeddedDocument, boolean hasComputedFields)
+      FieldPath field, BsonDocument embeddedDocument, Optional<ComputedBinding> computed)
       throws InvalidQueryException {
-    try (var parser = BsonDocumentParser.fromRoot(embeddedDocument).build()) {
+    var context =
+        BsonParseContext.root()
+            .withExpressionFields(computed.map(ComputedBinding::names).orElse(Set.of()));
+    try (var parser = BsonDocumentParser.withContext(context, embeddedDocument).build()) {
       var scope = EmbeddedDocumentScope.fromBson(parser);
-      new OperatorEmbeddedRootValidator(parser.getContext(), hasComputedFields).validate(scope);
+      new OperatorEmbeddedRootValidator(parser.getContext(), computed.isPresent()).validate(scope);
       return scope;
     } catch (BsonParseException e) {
       throw new InvalidQueryException(
@@ -1072,6 +1079,10 @@ public class LuceneSearchQueryFactoryDistributor {
         clauses.add(
             this.inQueryFactory.fromValues(in.values(), in.getValueType(), physical, context));
     }
+    // A mixed range retains the native physical diagnostic if both orderings reject it.
+    if (operator instanceof RangeOperator range) {
+      RangeQueryFactory.validateNumericOrder(range.bounds(), true);
+    }
     Query query;
     if (clauses.size() == 1) {
       query = clauses.getFirst();
@@ -1112,9 +1123,7 @@ public class LuceneSearchQueryFactoryDistributor {
                 embeddedDocumentOperator, singleQueryContext, this);
         case EqualsOperator equalsOperator ->
             this.equalsQueryFactory.fromValue(
-                equalsOperator.value(),
-                equalsOperator.path(),
-                singleQueryContext.getEmbeddedRoot());
+                equalsOperator.value(), equalsOperator.path(), singleQueryContext);
         case ExistsOperator existsOperator ->
             this.existsQueryFactory.fromExistsOperator(existsOperator, singleQueryContext);
         case GeoShapeOperator geoShapeOperator ->
@@ -1134,9 +1143,7 @@ public class LuceneSearchQueryFactoryDistributor {
                         || inOperator.getValueType() == NonNullValueType.UUID
                         || inOperator.getValueType() == NonNullValueType.OBJECT_ID))
                 ? this.equalsQueryFactory.fromValue(
-                    inOperator.values().getFirst(),
-                    inOperator.paths().get(0),
-                    singleQueryContext.getEmbeddedRoot())
+                    inOperator.values().getFirst(), inOperator.paths().get(0), singleQueryContext)
                 : this.inQueryFactory.fromValues(
                     inOperator.values(),
                     inOperator.getValueType(),
@@ -1214,8 +1221,7 @@ public class LuceneSearchQueryFactoryDistributor {
       // TODO(CLOUDP-320167) Handle searchMeta special case to omit documents
       InvalidQueryException.validate(
           embeddedDocumentsFieldDefinition
-              .flatMap(EmbeddedDocumentsFieldDefinition::storedSourceDefinition)
-              .map(storedSourceDefinition -> !storedSourceDefinition.isAllExcluded())
+              .map(EmbeddedDocumentsFieldDefinition::hasStoredSource)
               .orElse(false),
           "returnScope path '%s' must be indexed as "
               + "embeddedDocument with a non-empty storedSource definition",

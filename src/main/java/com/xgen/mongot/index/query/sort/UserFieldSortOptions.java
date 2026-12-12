@@ -48,6 +48,14 @@ public record UserFieldSortOptions(
     this(order, selector, nullEmptySortPosition, Optional.empty());
   }
 
+  /** Whether explicit null wins when reducing a set that also contains a non-null value. */
+  public boolean selectsNullOverValue() {
+    return switch (this.selector) {
+      case MIN -> this.nullEmptySortPosition == NullEmptySortPosition.LOWEST;
+      case MAX -> this.nullEmptySortPosition == NullEmptySortPosition.HIGHEST;
+    };
+  }
+
   /**
    * Returns a new {@link SortOptions} object that has all the same settings, except it has an
    * inverted {@link SortOrder}.

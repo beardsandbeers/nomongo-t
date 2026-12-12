@@ -35,6 +35,7 @@ import com.xgen.mongot.util.bson.parser.BsonDocumentParser;
 import com.xgen.mongot.util.bson.parser.BsonParseException;
 import com.xgen.testing.mongot.index.definition.DocumentFieldDefinitionBuilder;
 import com.xgen.testing.mongot.index.definition.FieldDefinitionBuilder;
+import com.xgen.testing.mongot.index.definition.NumericFieldDefinitionBuilder;
 import com.xgen.testing.mongot.index.definition.SearchIndexDefinitionBuilder;
 import com.xgen.testing.mongot.index.definition.StringFieldDefinitionBuilder;
 import com.xgen.testing.mongot.index.definition.VectorIndexDefinitionBuilder;
@@ -904,7 +905,28 @@ public class AutoEmbeddingIndexDefinitionUtilsTest {
             .field(
                 "active",
                 FieldDefinitionBuilder.builder().bool(new BooleanFieldDefinition()).build())
-            .build();
+            .field(
+                "price",
+                FieldDefinitionBuilder.builder()
+                    .number(
+                        NumericFieldDefinitionBuilder.builder()
+                            .indexIntegers(false)
+                            .buildNumberField())
+                    .build())
+            .field(
+                "legacy.price",
+                FieldDefinitionBuilder.builder()
+                    .numberFacet(NumericFieldDefinitionBuilder.builder().buildNumberFacetField())
+                    .build())
+            .build()
+            .withRoundedDoublePaths(
+                List.of(new DocumentFieldDefinition.NumericPath("price", Optional.empty())))
+            .withExactDoubleFacetPaths(
+                List.of(new DocumentFieldDefinition.NumericPath("legacy.price", Optional.empty())))
+            .withEmptyNumericPaths(
+                List.of(new DocumentFieldDefinition.NumericPath("legacy.price", Optional.empty())))
+            .withMultiColumnFacetPaths(
+                List.of(new DocumentFieldDefinition.NumericPath("legacy.price", Optional.empty())));
 
     SearchIndexDefinition rawDefinition =
         SearchIndexDefinitionBuilder.builder().defaultMetadata().mappings(mappings).build();
@@ -951,6 +973,14 @@ public class AutoEmbeddingIndexDefinitionUtilsTest {
         autoEmbedField.specification().similarity(), vectorField.specification().similarity());
 
     FieldDefinition activeField = derivedDefinition.getMappings().fields().get("active");
+    Assert.assertEquals(
+        mappings.roundedDoublePaths(), derivedDefinition.getMappings().roundedDoublePaths());
+    Assert.assertEquals(
+        mappings.exactDoubleFacetPaths(), derivedDefinition.getMappings().exactDoubleFacetPaths());
+    Assert.assertEquals(
+        mappings.emptyNumericPaths(), derivedDefinition.getMappings().emptyNumericPaths());
+    Assert.assertEquals(
+        mappings.multiColumnFacetPaths(), derivedDefinition.getMappings().multiColumnFacetPaths());
     Assert.assertTrue(
         "Non-auto-embed fields should be preserved",
         activeField.booleanFieldDefinition().isPresent());

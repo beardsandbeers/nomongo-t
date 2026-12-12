@@ -1,16 +1,19 @@
 package com.xgen.mongot.standalone.runtime;
 
 import com.google.errorprone.annotations.Var;
+import com.xgen.mongot.config.backup.IndexConfigJson;
 import com.xgen.mongot.index.definition.IndexDefinitionGeneration;
 import com.xgen.mongot.index.lucene.directory.IndexDirectoryHelper;
 import com.xgen.mongot.index.version.Generation;
 import com.xgen.mongot.standalone.catalog.IndexMigration;
 import com.xgen.mongot.util.FileUtils;
+import com.xgen.mongot.util.bson.parser.BsonParseException;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
+import java.util.List;
 import org.apache.lucene.codecs.CodecUtil;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.store.FSDirectory;
@@ -147,16 +150,19 @@ final class IndexSeed {
   static void verifyPrepared(Path root, IndexMigration migration) throws IOException {
     try {
       verifyManifest(root, migration);
-    } catch (org.bson.BsonInvalidOperationException | org.bson.json.JsonParseException e) {
+    } catch (org.bson.BsonInvalidOperationException
+        | org.bson.json.JsonParseException
+        | BsonParseException e) {
       throw new IOException("Unreadable preserved index seed manifest", e);
     }
   }
 
-  private static void verifyManifest(Path root, IndexMigration migration) throws IOException {
+  private static void verifyManifest(Path root, IndexMigration migration)
+      throws IOException, BsonParseException {
     Path directory = path(root, migration.target());
-    var manifest = BsonDocument.parse(Files.readString(directory.resolve(MANIFEST)));
-    if (!manifest.getDocument("source").equals(migration.source().toBson())
-        || !manifest.getDocument("target").equals(migration.target().toBson())
+    var manifest = IndexConfigJson.parse(Files.readString(directory.resolve(MANIFEST)));
+    if (!matchesGeneration(manifest.getDocument("source"), migration.source().toBson())
+        || !matchesGeneration(manifest.getDocument("target"), migration.target().toBson())
         || !manifest
             .getArray("partitions")
             .equals(
@@ -164,6 +170,16 @@ final class IndexSeed {
                     directory, migration.target().getIndexDefinition().getNumPartitions(), true))) {
       throw new IOException("Preserved index seed does not match its migration manifest");
     }
+  }
+
+  private static boolean matchesGeneration(BsonDocument actual, BsonDocument expected) {
+    // BsonDocument.equals ignores key order. The sort's key order sets physical priority.
+    return actual.equals(expected) && sortKeys(actual).equals(sortKeys(expected));
+  }
+
+  private static List<String> sortKeys(BsonDocument generation) {
+    return List.copyOf(
+        generation.getDocument("index").getDocument("sort", new BsonDocument()).keySet());
   }
 
   static void remove(Path directory) throws IOException {

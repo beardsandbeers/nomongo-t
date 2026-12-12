@@ -8,7 +8,6 @@ import com.xgen.mongot.index.definition.IndexDefinitionGeneration;
 import com.xgen.mongot.index.definition.SearchIndexDefinitionGeneration;
 import com.xgen.mongot.index.definition.VectorIndexDefinitionGeneration;
 import com.xgen.mongot.index.version.GenerationId;
-import com.xgen.mongot.util.bson.JsonCodec;
 import com.xgen.mongot.util.bson.parser.BsonDocumentBuilder;
 import com.xgen.mongot.util.bson.parser.BsonDocumentParser;
 import com.xgen.mongot.util.bson.parser.BsonParseContext;
@@ -194,7 +193,7 @@ public final class ConfigJournalV1 implements DocumentEncodable {
     }
 
     String json = Files.readString(path);
-    BsonDocument document = JsonCodec.fromJson(json);
+    BsonDocument document = IndexConfigJson.parse(json);
 
     try (BsonDocumentParser parser =
         BsonDocumentParser.fromRoot(document).allowUnknownFields(true).build()) {

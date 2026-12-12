@@ -53,7 +53,18 @@ interface MixedLeafFieldComparator {
    *
    * <p>This function is only called if {@link #hasValue(int)} returned true.
    */
-  BsonValue getCurrentValue() throws IOException;
+  default BsonValue getCurrentValue() throws IOException {
+    return decodeKey(indexKey());
+  }
+
+  /**
+   * The selected doc value, comparable as a signed long within this column. The writer can retain
+   * an ordinal instead of the full token while ordering documents within a leaf.
+   */
+  long indexKey() throws IOException;
+
+  /** Converts a local key to BSON for comparison with a different column or segment. */
+  BsonValue decodeKey(long key) throws IOException;
 
   /**
    * Called whenever we encounter a new bottom or there is an existing bottom when a new

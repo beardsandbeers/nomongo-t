@@ -9,6 +9,7 @@ import com.xgen.mongot.featureflag.FeatureFlags;
 import com.xgen.mongot.index.IndexMetricsUpdater;
 import com.xgen.mongot.index.analyzer.wrapper.LuceneAnalyzer;
 import com.xgen.mongot.index.definition.IndexDefinition;
+import com.xgen.mongot.index.definition.NumericFieldOptions;
 import com.xgen.mongot.index.lucene.explain.explainers.SortFeatureExplainer;
 import com.xgen.mongot.index.lucene.explain.information.SearchExplainInformationBuilder;
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
@@ -30,6 +31,10 @@ import com.xgen.mongot.index.query.sort.SortSpec;
 import com.xgen.mongot.index.query.sort.UserFieldSortOptions;
 import com.xgen.mongot.util.FieldPath;
 import com.xgen.testing.mongot.index.analyzer.AnalyzerRegistryBuilder;
+import com.xgen.testing.mongot.index.definition.DateFieldDefinitionBuilder;
+import com.xgen.testing.mongot.index.definition.DocumentFieldDefinitionBuilder;
+import com.xgen.testing.mongot.index.definition.FieldDefinitionBuilder;
+import com.xgen.testing.mongot.index.definition.NumericFieldDefinitionBuilder;
 import com.xgen.testing.mongot.index.lucene.synonym.SynonymRegistryBuilder;
 import com.xgen.testing.mongot.index.query.sort.SortFieldBuilder;
 import com.xgen.testing.mongot.index.query.sort.SortOptionsBuilder;
@@ -50,6 +55,7 @@ import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.join.QueryBitSetProducer;
 import org.bson.BsonDocument;
 import org.bson.BsonInt64;
+import org.bson.BsonMinKey;
 import org.bson.BsonString;
 import org.bson.BsonValue;
 import org.junit.Test;
@@ -897,6 +903,38 @@ public class LuceneSortFactoryTest {
   }
 
   @Test
+  public void createLuceneSort_oldPresentMarkerWithSelectedNull_requiresRestart() {
+    var spec =
+        SortSpecBuilder.builder()
+            .sortField(
+                new MongotSortField(FieldPath.newRoot("foo"), UserFieldSortOptions.DEFAULT_ASC))
+            .buildSort();
+    var physical =
+        new Sort(
+            new SortedNumericSortField("$meta/nullness/foo", SortField.Type.LONG),
+            new SortedNumericSortField("$type:int64V2/foo", SortField.Type.LONG));
+    var token =
+        new SequenceToken(new FieldDoc(0, 0, new Object[] {new BsonInt64(0), new BsonMinKey()}));
+    var mapping =
+        new FieldToSortableTypesMapping(
+            ImmutableSetMultimap.of(FieldPath.newRoot("foo"), FieldName.TypeField.NUMBER_INT64_V2),
+            ImmutableMap.of());
+
+    var rejected =
+        assertThrows(
+            InvalidQueryException.class,
+            () ->
+                new LuceneSortFactory(newQueryFactoryContext())
+                    .createLuceneSort(
+                        spec,
+                        Optional.of(token),
+                        mapping,
+                        Optional.empty(),
+                        Optional.of(physical)));
+    Truth.assertThat(rejected).hasMessageThat().contains("Restart pagination");
+  }
+
+  @Test
   public void createLuceneSort_sequenceTokenMismatchWithNullness_throwsInvalidQuery() {
     SortSpec sortSpec =
         SortSpecBuilder.builder()
@@ -1229,7 +1267,7 @@ public class LuceneSortFactoryTest {
   }
 
   @Test
-  public void createLuceneSort_consistentExpansionAcrossShards_withDifferentTypes()
+  public void createLuceneSort_heterogeneousDeclaration_omitsMarkerOnEveryShard()
       throws InvalidQueryException {
     SortSpec sortSpec =
         SortSpecBuilder.builder()
@@ -1271,20 +1309,36 @@ public class LuceneSortFactoryTest {
       Sort sort =
           factory.createLuceneSort(
               sortSpec, Optional.empty(), mapping, Optional.empty(), Optional.of(indexSort));
-      Truth.assertThat(sort.getSort().length).isEqualTo(2);
-      Truth.assertThat(sort.getSort()[0]).isInstanceOf(MqlNullnessSortField.class);
-      Truth.assertThat(sort.getSort()[0].getField()).isEqualTo("$meta/nullness/age");
+      Truth.assertThat(sort.getSort()).hasLength(1);
+      Truth.assertThat(sort.getSort()[0]).isNotInstanceOf(MqlNullnessSortField.class);
     }
   }
 
   private SearchQueryFactoryContext newQueryFactoryContext() {
+    var int64 =
+        FieldDefinitionBuilder.builder()
+            .number(
+                NumericFieldDefinitionBuilder.builder()
+                    .representation(NumericFieldOptions.Representation.INT64)
+                    .buildNumberField())
+            .build();
+    var date =
+        FieldDefinitionBuilder.builder().date(DateFieldDefinitionBuilder.builder().build()).build();
+    var definition =
+        SearchIndex.mockDefinitionBuilder(
+                DocumentFieldDefinitionBuilder.builder()
+                    .dynamic(true)
+                    .field("foo", int64)
+                    .field("num", int64)
+                    .field("ts", date)
+                    .build())
+            .build();
     var fieldDefinitionResolver =
-        SearchIndex.MOCK_INDEX_DEFINITION.createFieldDefinitionResolver(
+        definition.createFieldDefinitionResolver(
             SearchIndex.MOCK_INDEX_DEFINITION_GENERATION.generation().formatVersion.asLucene());
     return new SearchQueryFactoryContext(
         AnalyzerRegistryBuilder.empty(),
-        LuceneAnalyzer.queryAnalyzer(
-            SearchIndex.MOCK_INDEX_DEFINITION, AnalyzerRegistryBuilder.empty()),
+        LuceneAnalyzer.queryAnalyzer(definition, AnalyzerRegistryBuilder.empty()),
         fieldDefinitionResolver,
         SynonymRegistryBuilder.empty(),
         new IndexMetricsUpdater.QueryingMetricsUpdater(SearchIndex.mockMetricsFactory()),

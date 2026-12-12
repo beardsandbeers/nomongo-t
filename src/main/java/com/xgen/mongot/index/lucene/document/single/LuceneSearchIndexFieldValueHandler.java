@@ -126,7 +126,7 @@ public class LuceneSearchIndexFieldValueHandler implements FieldValueHandler {
     if (this.documentWrapper.isNumberAndDateSortable
         && this.fieldDefinition.dateFieldDefinition().isPresent()) {
       IndexableFieldFactory.addSortableDateV2Field(this.documentWrapper, this.path, supplier.get());
-      addNullnessFieldIfNeeded(Optional.empty());
+      addNullnessFieldIfNeeded(FieldName.TypeField.DATE_V2);
     }
   }
 
@@ -215,7 +215,10 @@ public class LuceneSearchIndexFieldValueHandler implements FieldValueHandler {
           supplier.get(),
           numberFieldDefinition.options().representation(),
           needsNumberFacetAliasColumn(numberFieldDefinition));
-      addNullnessFieldIfNeeded(Optional.of(numberFieldDefinition.options().representation()));
+      if (numberFieldDefinition.options().representation()
+          == NumericFieldOptions.Representation.INT64) {
+        addNullnessFieldIfNeeded(FieldName.TypeField.NUMBER_INT64_V2);
+      }
     }
   }
 
@@ -344,7 +347,10 @@ public class LuceneSearchIndexFieldValueHandler implements FieldValueHandler {
                 supplier.get(),
                 org.apache.lucene.document.Field.Store.NO));
       }
-      addNullnessFieldIfNeeded(Optional.of(numberFieldDefinition.options().representation()));
+      if (numberFieldDefinition.options().representation()
+          == NumericFieldOptions.Representation.INT64) {
+        addNullnessFieldIfNeeded(FieldName.TypeField.NUMBER_INT64_V2);
+      }
     }
   }
 
@@ -577,14 +583,27 @@ public class LuceneSearchIndexFieldValueHandler implements FieldValueHandler {
                     this.documentWrapper, documentFieldDefinition, this.path, this.isMultiValued));
   }
 
-  private void addNullnessFieldIfNeeded(
-      Optional<NumericFieldOptions.Representation> representation) {
-    if (representation.isPresent()
-        && representation.get() != NumericFieldOptions.Representation.INT64) {
+  private void addNullnessFieldIfNeeded(FieldName.TypeField column) {
+    // The marker means that this particular physical value column has a value. A dotted alias
+    // can share the logical path while writing a different column (e.g. date vs. int64).
+    var field = this.documentWrapper.resolver.indexDefinition.getIndexSortFields().get(this.path);
+    if (field == null) {
       return;
     }
-
-    if (this.documentWrapper.getIndexSortNullnessFields().contains(this.path)) {
+    boolean selected =
+        switch (column) {
+          case DATE_V2 -> field.dateFieldDefinition().isPresent();
+          case NUMBER_INT64_V2 ->
+              field
+                  .numberFieldDefinition()
+                  .filter(
+                      number ->
+                          number.options().representation()
+                              == NumericFieldOptions.Representation.INT64)
+                  .isPresent();
+          default -> false;
+        };
+    if (selected) {
       IndexableFieldFactory.addNullnessField(this.documentWrapper, this.path);
     }
   }

@@ -2,6 +2,7 @@ load("//bazel/java:test.bzl", "mongot_java_unit_test_suite")
 
 mongot_java_unit_test_suite(
     name = "lib",
+    data = ["//packages/search-index-schema:test/index-definitions.json"],
     deps = [
         "//src/main/java/com/xgen/mongot/config/backup",
         "//src/main/java/com/xgen/mongot/index/definition",

@@ -134,13 +134,18 @@ class GetIndexRequest(_message.Message):
     def __init__(self, index_id: _Optional[str] = ...) -> None: ...
 
 class GetIndexMappingsRequest(_message.Message):
-    __slots__ = ("index_id", "generation_id")
+    __slots__ = ("index_id", "generation_id", "return_definition_bson")
     INDEX_ID_FIELD_NUMBER: _ClassVar[int]
     GENERATION_ID_FIELD_NUMBER: _ClassVar[int]
+    RETURN_DEFINITION_BSON_FIELD_NUMBER: _ClassVar[int]
     index_id: str
     generation_id: str
+    return_definition_bson: bool
     def __init__(
-        self, index_id: _Optional[str] = ..., generation_id: _Optional[str] = ...
+        self,
+        index_id: _Optional[str] = ...,
+        generation_id: _Optional[str] = ...,
+        return_definition_bson: _Optional[bool] = ...,
     ) -> None: ...
 
 class GetIndexMappingsResponse(_message.Message):
@@ -153,6 +158,7 @@ class GetIndexMappingsResponse(_message.Message):
         "index_type",
         "vector_fields_json",
         "active_version",
+        "definition_bson",
     )
     INDEX_ID_FIELD_NUMBER: _ClassVar[int]
     GENERATION_ID_FIELD_NUMBER: _ClassVar[int]
@@ -162,6 +168,7 @@ class GetIndexMappingsResponse(_message.Message):
     INDEX_TYPE_FIELD_NUMBER: _ClassVar[int]
     VECTOR_FIELDS_JSON_FIELD_NUMBER: _ClassVar[int]
     ACTIVE_VERSION_FIELD_NUMBER: _ClassVar[int]
+    DEFINITION_BSON_FIELD_NUMBER: _ClassVar[int]
     index_id: str
     generation_id: str
     active_revision: int
@@ -170,6 +177,7 @@ class GetIndexMappingsResponse(_message.Message):
     index_type: IndexType
     vector_fields_json: str
     active_version: IndexVersion
+    definition_bson: bytes
     def __init__(
         self,
         index_id: _Optional[str] = ...,
@@ -180,6 +188,7 @@ class GetIndexMappingsResponse(_message.Message):
         index_type: _Optional[_Union[IndexType, str]] = ...,
         vector_fields_json: _Optional[str] = ...,
         active_version: _Optional[_Union[IndexVersion, _Mapping]] = ...,
+        definition_bson: _Optional[bytes] = ...,
     ) -> None: ...
 
 class IndexNamespace(_message.Message):

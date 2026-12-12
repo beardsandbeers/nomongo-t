@@ -43,8 +43,12 @@ class MixedNullLeafComparator implements MixedLeafFieldComparator {
   }
 
   @Override
-  public BsonValue getCurrentValue() throws IOException {
-    // Called after hasValue returns true
+  public long indexKey() {
+    return 0;
+  }
+
+  @Override
+  public BsonValue decodeKey(long key) {
     return this.nullMissingSortValue;
   }
 

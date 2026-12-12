@@ -37,6 +37,10 @@ public record NumericFieldOptions(
    */
   public NumericFieldOptions {}
 
+  public boolean indexesIntegersAsDoubles() {
+    return this.representation == Representation.DOUBLE && this.indexIntegers;
+  }
+
   static NumericFieldOptions fromBson(DocumentParser parser) throws BsonParseException {
     var indexDoubles = parser.getField(Fields.INDEX_DOUBLES).unwrap();
     var indexIntegers = parser.getField(Fields.INDEX_INTEGERS).unwrap();

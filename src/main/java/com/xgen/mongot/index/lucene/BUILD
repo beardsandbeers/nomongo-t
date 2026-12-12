@@ -141,6 +141,7 @@ java_library(
         "//src/main/java/com/xgen/mongot/index/lucene/query/util",
         "//src/main/java/com/xgen/mongot/index/lucene/searcher",
         "//src/main/java/com/xgen/mongot/index/lucene/similarity",
+        "//src/main/java/com/xgen/mongot/index/lucene/sort",
         "//src/main/java/com/xgen/mongot/index/lucene/streaming",
         "//src/main/java/com/xgen/mongot/index/lucene/synonym",
         "//src/main/java/com/xgen/mongot/index/lucene/util",

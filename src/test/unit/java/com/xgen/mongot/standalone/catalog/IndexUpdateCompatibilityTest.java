@@ -22,7 +22,50 @@ public class IndexUpdateCompatibilityTest {
 
   @Parameterized.Parameters(name = "{0}")
   public static Object[][] cases() {
+    String sortedTitle =
+        "{mappings:{fields:{title:[{type:'token'},{type:'string'%s}]}},sort:{title:1}}";
+    String mixed =
+        """
+        {mappings:{fields:{'a.b':[{type:'date'},{type:'token'}],
+          a:{type:'document',fields:{b:{type:'number'}}}}},sort:{'a.b':1}%s}
+        """;
+    String selected =
+        """
+        {mappings:{fields:{'a.b':{type:'number',representation:'int64'},
+          a:{type:'document',fields:{b:{type:'number'}}}}},sort:{'a.b':1},
+          indexSortSourcePaths:{'a.b':%s}}
+        """;
     return new Object[][] {
+      {
+        "new string multi alongside a sorted token",
+        sortedTitle.formatted(""),
+        sortedTitle.formatted(",multi:{exact:{type:'string',analyzer:'lucene.keyword'}}"),
+        "PRESERVE_CONTENT"
+      },
+      {
+        "changed index analyzer alongside a sorted token",
+        sortedTitle.formatted(""),
+        sortedTitle.formatted(",analyzer:'lucene.keyword'"),
+        "REBUILD_REQUIRED"
+      },
+      {
+        "different mixed selections use the same path-wide writer",
+        mixed.formatted(",indexSortSourcePaths:{'a.b':[['a.b']]}"),
+        mixed.formatted(""),
+        "NO_CHANGE"
+      },
+      {
+        "changing from a mixed to a native writer",
+        mixed.formatted(""),
+        mixed.formatted(",indexSortSourcePaths:{'a.b':[['a','b']]}"),
+        "REBUILD_REQUIRED"
+      },
+      {
+        "the same public sort selects a different numeric writer",
+        selected.formatted("[['a.b']]"),
+        selected.formatted("[['a','b']]"),
+        "REBUILD_REQUIRED"
+      },
       {
         "add multi to explicit root field under dynamic root",
         "{mappings:{dynamic:true,fields:{title:{type:'string'}}}}",

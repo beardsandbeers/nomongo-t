@@ -3,6 +3,7 @@ package com.xgen.mongot.server.command.management.definition.common;
 import com.google.errorprone.annotations.Var;
 import com.xgen.mongot.index.analyzer.definition.CustomAnalyzerDefinition;
 import com.xgen.mongot.index.definition.DocumentFieldDefinition;
+import com.xgen.mongot.index.definition.IndexSortValidator;
 import com.xgen.mongot.index.definition.StoredSourceDefinition;
 import com.xgen.mongot.index.definition.SynonymMappingDefinition;
 import com.xgen.mongot.index.definition.TypeSetDefinition;
@@ -15,6 +16,7 @@ import com.xgen.mongot.util.bson.parser.Field;
 import com.xgen.mongot.util.bson.parser.FieldPathField;
 import com.xgen.mongot.util.bson.parser.Value;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import org.bson.BsonDocument;
 
@@ -91,6 +93,9 @@ public record UserSearchIndexDefinition(
             .field(UserIndexDefinition.Fields.STORED_SOURCE, this.storedSource)
             .field(Fields.TYPE_SETS, this.typeSets)
             .field(Fields.SORT, this.sort)
+            .fieldOmitDefaultValue(
+                IndexSortValidator.SOURCE_PATHS,
+                this.sort.map(Sort::indexSortSourcePaths).orElse(Map.of()))
             .field(Fields.SYNONYMS, this.synonyms);
 
     if (this.numPartitions() != UserIndexDefinition.Fields.NUM_PARTITIONS.getDefaultValue()) {
@@ -131,7 +136,7 @@ public record UserSearchIndexDefinition(
         parser.getField(Fields.ANALYZERS).unwrap(),
         parser.getField(UserIndexDefinition.Fields.STORED_SOURCE).unwrap(),
         parser.getField(Fields.TYPE_SETS).unwrap(),
-        parser.getField(Fields.SORT).unwrap(),
+        IndexSortValidator.parseSort(parser, Fields.SORT, mappings),
         parser.getField(Fields.SYNONYMS).unwrap(),
         parser.getField(UserIndexDefinition.Fields.NUM_PARTITIONS).unwrap());
   }

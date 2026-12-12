@@ -3,12 +3,18 @@ package com.xgen.mongot.index.definition;
 import com.google.common.collect.ImmutableSet;
 import com.xgen.mongot.featureflag.Feature;
 import com.xgen.mongot.featureflag.FeatureFlags;
+import com.xgen.mongot.index.lucene.field.FieldName.TypeField;
 import com.xgen.mongot.index.query.sort.MetaSortOptions;
 import com.xgen.mongot.index.query.sort.MongotSortField;
 import com.xgen.mongot.index.query.sort.Sort;
 import com.xgen.mongot.index.query.sort.UserFieldSortOptions;
+import com.xgen.mongot.index.version.IndexCapabilities;
 import com.xgen.mongot.util.Check;
+import com.xgen.mongot.util.FieldPath;
 import com.xgen.mongot.util.bson.parser.BsonParseException;
+import com.xgen.mongot.util.bson.parser.DocumentParser;
+import com.xgen.mongot.util.bson.parser.Field;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -19,6 +25,127 @@ import org.apache.commons.collections4.Trie;
 import org.apache.commons.collections4.trie.PatriciaTrie;
 
 public class IndexSortValidator {
+  public static final Field.WithDefault<Map<String, List<List<String>>>> SOURCE_PATHS =
+      Field.builder("indexSortSourcePaths")
+          .stringField()
+          .asList()
+          .mustNotBeEmpty()
+          .asList()
+          .mustNotBeEmpty()
+          .mustBeUnique()
+          .asMap()
+          .mustNotBeEmpty()
+          .optional()
+          .withDefault(Map.of());
+
+  /** These paths restrict the physical sort only. Logical reads still merge all declarations. */
+  public static Optional<Sort> parseSort(
+      DocumentParser parser, Field.Optional<Sort> field, DocumentFieldDefinition mapping)
+      throws BsonParseException {
+    var sort = parser.getField(field).unwrap();
+    var sources = parser.getField(SOURCE_PATHS).unwrap();
+    if (sources.isEmpty()) {
+      return sort;
+    }
+    if (sort.isEmpty() || SearchIndexDefinition.hasDynamicMappings(mapping)) {
+      return parser
+          .getContext()
+          .handleSemanticError("indexSortSourcePaths requires a sort and static mappings");
+    }
+    var selected = new Sort(sort.get().fields(), sources);
+    resolveSources(selected, mapping);
+    return Optional.of(selected);
+  }
+
+  static Map<String, FieldDefinition> resolveSources(Sort sort, DocumentFieldDefinition mapping)
+      throws BsonParseException {
+    if (sort.indexSortSourcePaths().isEmpty()) {
+      return Map.of();
+    }
+    var selected = new LinkedHashMap<String, FieldDefinition>();
+    for (var entry : sort.indexSortSourcePaths().entrySet()) {
+      String key = entry.getKey();
+      if (sort.fields().stream().noneMatch(f -> f.field().toString().equals(key))) {
+        throw new BsonParseException(
+            "indexSortSourcePaths refers to an unknown sort key: " + key, Optional.empty());
+      }
+      for (var segments : entry.getValue()) {
+        FieldDefinition declaration =
+            declarationAt(mapping, segments, 0)
+                .orElseThrow(
+                    () ->
+                        new BsonParseException(
+                            "indexSortSourcePaths must select declared root fields for " + key,
+                            Optional.empty()));
+        if (!String.join(".", segments).equals(key)) {
+          throw new BsonParseException(
+              "indexSortSourcePaths path does not match sort key " + key, Optional.empty());
+        }
+        if (!contributesLeaf(declaration)) {
+          throw new BsonParseException(
+              "indexSortSourcePaths cannot select a container for " + key, Optional.empty());
+        }
+        selected.merge(key, declaration, FieldDefinition::mergeQueryAliases);
+      }
+    }
+    return Map.copyOf(selected);
+  }
+
+  private static Optional<FieldDefinition> declarationAt(
+      DocumentFieldDefinition mapping, List<String> keys, int index) {
+    var child = mapping.getField(keys.get(index));
+    return index == keys.size() - 1
+        ? child
+        : child
+            .flatMap(FieldDefinition::documentFieldDefinition)
+            .flatMap(doc -> declarationAt(doc, keys, index + 1));
+  }
+
+  /** Traverse in registration order. A literal dotted key is a single BSON component. */
+  public static List<List<String>> sourcePaths(DocumentFieldDefinition mapping, String key) {
+    var paths = new ArrayList<List<String>>();
+    collectSources(mapping, key, new ArrayList<>(), paths);
+    return paths;
+  }
+
+  private static void collectSources(
+      DocumentFieldDefinition mapping,
+      String remaining,
+      List<String> prefix,
+      List<List<String>> paths) {
+    mapping
+        .fields()
+        .forEach(
+            (name, field) -> {
+              prefix.add(name);
+              if (remaining.equals(name)) {
+                if (contributesLeaf(field)) {
+                  paths.add(List.copyOf(prefix));
+                }
+              } else if (remaining.startsWith(name + ".")) {
+                field
+                    .documentFieldDefinition()
+                    .ifPresent(
+                        child ->
+                            collectSources(
+                                child, remaining.substring(name.length() + 1), prefix, paths));
+              }
+              prefix.removeLast();
+            });
+  }
+
+  // mergeQueryAliases deliberately drops earlier containers. An explicit selection must
+  // contribute a leaf even in that position. Validate string/token combinations after merging.
+  private static boolean contributesLeaf(FieldDefinition field) {
+    return field
+        .getAllDefinitions()
+        .flatMap(Optional::stream)
+        .anyMatch(
+            type ->
+                type.getType() != FieldTypeDefinition.Type.DOCUMENT
+                    && type.getType() != FieldTypeDefinition.Type.EMBEDDED_DOCUMENTS);
+  }
+
   private static Trie<String, FieldDefinition> buildStaticFieldsIndex(
       DocumentFieldDefinition mappings) {
     Trie<String, FieldDefinition> fields = new PatriciaTrie<>();
@@ -103,24 +230,9 @@ public class IndexSortValidator {
       FieldDefinition fieldDefinition =
           Check.isNotNull(staticFields.get(sortField.field().toString()), "fieldDefinition");
 
-      List<FieldTypeDefinition.Type> allTypes =
-          fieldDefinition
-              .getAllDefinitions()
-              .flatMap(Optional::stream)
-              .map(FieldTypeDefinition::getType)
-              .toList();
-
-      List<FieldTypeDefinition.Type> effectiveTypes = filterStringishTypes(allTypes);
-
-      if (effectiveTypes.isEmpty()) {
-        unsortableFields.put(sortField.field().toString(), allTypes);
-        continue;
-      }
-
-      boolean allSortable =
-          effectiveTypes.stream().allMatch(FieldDefinition.INDEXING_SORTABLE_TYPES::contains);
-      if (!allSortable) {
-        unsortableFields.put(sortField.field().toString(), effectiveTypes);
+      var types = sortTypes(fieldDefinition);
+      if (!areSortable(types)) {
+        unsortableFields.put(sortField.field().toString(), types);
       }
     }
 
@@ -131,6 +243,62 @@ public class IndexSortValidator {
               unsortableFields, FieldDefinition.INDEXING_SORTABLE_TYPES),
           Optional.empty());
     }
+  }
+
+  /** A static replay may introduce an unsortable declaration on a formerly dynamic spelling. */
+  public static boolean isSortable(FieldDefinition definition) {
+    return areSortable(sortTypes(definition));
+  }
+
+  /**
+   * Which column a validated key sorts on. All multi-type keys use the same mixed comparator for a
+   * given path and sort options. A co-declared string or autocomplete adds no column.
+   */
+  public static Optional<TypeField> nativeSortColumn(
+      FieldPath path, FieldDefinition field, IndexCapabilities capabilities) {
+    var columns = ImmutableSet.<TypeField>builder();
+    if (field.booleanFieldDefinition().isPresent()
+        && capabilities.supportsObjectIdAndBooleanDocValues()) {
+      columns.add(TypeField.BOOLEAN);
+    }
+    if (field.dateFieldDefinition().isPresent()) {
+      columns.add(TypeField.DATE_V2);
+    }
+    if (field.tokenFieldDefinition().isPresent()) {
+      columns.add(TypeField.TOKEN);
+    }
+    if (field.uuidFieldDefinition().isPresent()) {
+      columns.add(TypeField.UUID);
+    }
+    if (field.objectIdFieldDefinition().isPresent()) {
+      columns.add(TypeField.OBJECT_ID);
+    }
+    if (field.numberFieldDefinition().isPresent()) {
+      columns.add(
+          switch (field.numberFieldDefinition().get().options().representation()) {
+            case INT64 -> TypeField.NUMBER_INT64_V2;
+            case DOUBLE -> TypeField.NUMBER_DOUBLE_V2;
+          });
+    }
+    var types = columns.build();
+    if (types.isEmpty()) {
+      throw new IllegalArgumentException("No supported sortable type found for field: " + path);
+    }
+    return types.size() == 1 ? Optional.of(types.iterator().next()) : Optional.empty();
+  }
+
+  private static List<FieldTypeDefinition.Type> sortTypes(FieldDefinition definition) {
+    return filterStringishTypes(
+        definition
+            .getAllDefinitions()
+            .flatMap(Optional::stream)
+            .map(FieldTypeDefinition::getType)
+            .toList());
+  }
+
+  private static boolean areSortable(List<FieldTypeDefinition.Type> types) {
+    return !types.isEmpty()
+        && types.stream().allMatch(FieldDefinition.INDEXING_SORTABLE_TYPES::contains);
   }
 
   static List<FieldTypeDefinition.Type> filterStringishTypes(List<FieldTypeDefinition.Type> types) {
@@ -161,7 +329,9 @@ public class IndexSortValidator {
     if (optionalSort.isEmpty()) {
       return;
     }
-    validateSortFields(optionalSort, buildStaticFieldsIndex(mappings));
+    var fields = buildStaticFieldsIndex(mappings);
+    fields.putAll(resolveSources(optionalSort.get(), mappings));
+    validateSortFields(optionalSort, fields);
   }
 
   /**

@@ -44,6 +44,7 @@ import com.xgen.mongot.index.lucene.query.sort.IndexSortUtils;
 import com.xgen.mongot.index.lucene.query.util.DisableBulkScorerQuery;
 import com.xgen.mongot.index.lucene.searcher.LuceneIndexSearcher;
 import com.xgen.mongot.index.lucene.searcher.LuceneSearcherManager;
+import com.xgen.mongot.index.lucene.sort.LuceneIndexSortFactory;
 import com.xgen.mongot.index.query.CollectorQuery;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.MaterializedVectorSearchQuery;
@@ -804,10 +805,7 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
         Optional<SequenceToken> searchAfter =
             searchQuery.pagination().map(Pagination::sequenceToken);
 
-        Optional<Sort> indexSort =
-            this.featureFlags.isEnabled(Feature.SORTED_INDEX)
-                ? IndexSortUtils.extractFirstIndexSort(indexSearcher.getIndexReader())
-                : Optional.empty();
+        Optional<Sort> indexSort = indexSortForQuery(indexSearcher);
 
         Optional<Sort> luceneSort =
             this.queryFactory.createSort(
@@ -942,10 +940,7 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
 
     Optional<SequenceToken> searchAfter = query.pagination().map(Pagination::sequenceToken);
 
-    Optional<Sort> indexSort =
-        this.featureFlags.isEnabled(Feature.SORTED_INDEX)
-            ? IndexSortUtils.extractFirstIndexSort(indexSearcher.getIndexReader())
-            : Optional.empty();
+    Optional<Sort> indexSort = indexSortForQuery(indexSearcher);
 
     Optional<Sort> luceneSort =
         this.queryFactory.createSort(
@@ -2331,6 +2326,24 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
             this.featureFlags)
         : LuceneIndexSearcherReference.create(
             this.searcherManager, this.queryingMetricsUpdater, this.featureFlags);
+  }
+
+  private Optional<Sort> indexSortForQuery(LuceneIndexSearcher searcher) {
+    if (!this.featureFlags.isEnabled(Feature.SORTED_INDEX)) {
+      return Optional.empty();
+    }
+    var reader = searcher.getIndexReader();
+    if (!reader.leaves().isEmpty()) {
+      return IndexSortUtils.extractFirstIndexSort(reader);
+    }
+    // A partition with no segments still validates tokens from populated partitions. It must
+    // reserve the same positions for native nullness companions before it has leaf metadata.
+    return this.indexDefinition
+        .getSort()
+        .map(
+            sort ->
+                new LuceneIndexSortFactory(this.facetContext.getFieldDefinitionResolver())
+                    .createIndexSort(sort));
   }
 
   @VisibleForTesting

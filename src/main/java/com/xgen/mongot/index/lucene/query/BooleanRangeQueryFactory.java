@@ -109,15 +109,16 @@ public class BooleanRangeQueryFactory {
       EffectiveValue effectiveValue, FieldPath path, Optional<FieldPath> embeddedRoot)
       throws InvalidQueryException {
     return switch (effectiveValue) {
-      case TRUE -> this.equalsQueryFactory.fromValue(new BooleanValue(true), path, embeddedRoot);
-      case FALSE -> this.equalsQueryFactory.fromValue(new BooleanValue(false), path, embeddedRoot);
+      case TRUE -> this.equalsQueryFactory.booleanQuery(new BooleanValue(true), path, embeddedRoot);
+      case FALSE ->
+          this.equalsQueryFactory.booleanQuery(new BooleanValue(false), path, embeddedRoot);
       case EITHER ->
           new BooleanQuery.Builder()
               .add(
-                  this.equalsQueryFactory.fromValue(new BooleanValue(true), path, embeddedRoot),
+                  this.equalsQueryFactory.booleanQuery(new BooleanValue(true), path, embeddedRoot),
                   BooleanClause.Occur.SHOULD)
               .add(
-                  this.equalsQueryFactory.fromValue(new BooleanValue(false), path, embeddedRoot),
+                  this.equalsQueryFactory.booleanQuery(new BooleanValue(false), path, embeddedRoot),
                   BooleanClause.Occur.SHOULD)
               .build();
       case NEITHER -> new MatchNoDocsQuery();

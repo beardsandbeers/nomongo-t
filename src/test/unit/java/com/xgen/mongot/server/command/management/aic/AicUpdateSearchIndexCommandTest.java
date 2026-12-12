@@ -573,6 +573,43 @@ public class AicUpdateSearchIndexCommandTest {
   }
 
   @Test
+  public void update_ordinarySortWithSupportedReplayOptions_publishesDefinition()
+      throws MetadataServiceException {
+    var mockAic = mock(AuthoritativeIndexCatalog.class);
+    var indexId = new ObjectId();
+    var existing =
+        SearchIndexDefinitionBuilder.builder()
+            .database(DATABASE_NAME)
+            .collectionUuid(COLLECTION_UUID)
+            .lastObservedCollectionName(COLLECTION_NAME)
+            .indexId(indexId)
+            .name(INDEX_NAME)
+            .dynamicMapping()
+            .definitionVersion(1L)
+            .definitionVersionCreatedAt(Instant.now())
+            .definitionVersionId(new ObjectId())
+            .build();
+    when(mockAic.listIndexes(COLLECTION_UUID)).thenReturn(List.of(toIndexEntry(existing)));
+    var update =
+        new UpdateSearchIndexCommandDefinition(
+            COLLECTION_NAME,
+            Optional.of(indexId),
+            Optional.empty(),
+            Optional.of(IndexDefinition.Type.SEARCH),
+            bson(
+                """
+                {"mappings":{"fields":{"n":{"type":"number"},
+                  "a.b":{"type":"number","numericComparison":"bson"}},
+                  "emptyIntegerJoinPaths":["a.b"]},"sort":{"n":1}}
+                """));
+
+    var response = makeTarget(mockAic, update).run();
+
+    assertEquals(1, response.getInt32("ok").getValue());
+    verify(mockAic).updateIndex(any(), any(), eq(update.definitionBson()));
+  }
+
+  @Test
   public void testSearchAutoEmbedUpdateWithUnsortableSort_rejected()
       throws MetadataServiceException {
     String model = "aic-update-search-ae-unsortable-sort";

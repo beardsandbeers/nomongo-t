@@ -53,10 +53,13 @@ class MixedOrdinalLeafComparator implements MixedLeafFieldComparator {
   }
 
   @Override
-  public BsonValue getCurrentValue() throws IOException {
-    // called after hasValue returns true
-    BytesRef reusableBuffer = this.dv.lookupOrd(this.dv.ordValue());
-    return this.converter.apply(reusableBuffer);
+  public long indexKey() throws IOException {
+    return this.dv.ordValue();
+  }
+
+  @Override
+  public BsonValue decodeKey(long key) throws IOException {
+    return this.converter.apply(this.dv.lookupOrd(Math.toIntExact(key)));
   }
 
   private static BytesRef extractTerm(BsonValue value) {

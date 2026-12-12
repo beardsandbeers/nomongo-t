@@ -134,6 +134,7 @@ public class AicCreateSearchIndexesCommand implements Command {
             searchIndex.validateEmbeddedDocumentsNestingLevel(
                 this.indexDefinitionConfig.getMaxEmbeddedDocumentsNestingLevel());
             searchIndex.validateSortDefinition();
+            searchIndex.validateNativeReplayCompatibility();
           }
           if (newIndex.internal.isAutoEmbeddingIndex()) {
             AutoEmbeddingIndexValidator.validate(newIndex.internal);

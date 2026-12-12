@@ -30,6 +30,17 @@ public class BoundaryEncoderTest {
     assertEquals(
         LuceneDoubleConversionUtils.toMqlSortableLong(Math.nextUp(0x1.0p53)),
         BoundaryEncoder.encode(
+            new BsonInt64(edge),
+            new NumberFieldDefinition(new NumericFieldOptions(Representation.DOUBLE, true, false)),
+            TypeField.NUMBER_DOUBLE_V2));
+  }
+
+  @Test
+  public void doubleColumnThatAcceptsIntegersUsesTheirIndexedBoundary() {
+    long edge = (1L << 53) + 1;
+    assertEquals(
+        LuceneDoubleConversionUtils.toMqlIndexedLong(edge),
+        BoundaryEncoder.encode(
             new BsonInt64(edge), number(Representation.DOUBLE), TypeField.NUMBER_DOUBLE_V2));
   }
 

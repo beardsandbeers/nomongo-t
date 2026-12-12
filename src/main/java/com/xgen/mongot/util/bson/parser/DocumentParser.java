@@ -1,6 +1,11 @@
 package com.xgen.mongot.util.bson.parser;
 
+import java.util.Set;
+
 public interface DocumentParser extends AutoCloseable {
+
+  /** Continue parsing the same document with the expression names visible in this scope. */
+  DocumentParser withExpressionFields(Set<String> names);
 
   /**
    * Attempts to parse a required field, throwing a BsonParseException if it does not exist or is

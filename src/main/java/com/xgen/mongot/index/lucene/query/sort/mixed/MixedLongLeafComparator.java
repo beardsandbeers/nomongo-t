@@ -1,7 +1,6 @@
 package com.xgen.mongot.index.lucene.query.sort.mixed;
 
 import com.xgen.mongot.index.query.sort.NullEmptySortPosition;
-import java.io.IOException;
 import org.apache.lucene.index.NumericDocValues;
 import org.bson.BsonInt64;
 import org.bson.BsonType;
@@ -20,7 +19,7 @@ class MixedLongLeafComparator extends MixedNumericLeafComparator {
   }
 
   @Override
-  public BsonValue getCurrentValue() throws IOException {
-    return new BsonInt64(this.dv.longValue());
+  public BsonValue decodeKey(long key) {
+    return new BsonInt64(key);
   }
 }

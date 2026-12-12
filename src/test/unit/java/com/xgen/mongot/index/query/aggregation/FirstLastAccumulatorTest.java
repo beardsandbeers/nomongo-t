@@ -12,6 +12,7 @@ import com.xgen.mongot.index.lucene.field.FieldName.TypeField;
 import com.xgen.mongot.index.lucene.query.ComputedBinding;
 import com.xgen.mongot.index.lucene.query.sort.LuceneSortFactory;
 import com.xgen.mongot.index.lucene.query.sort.common.ExplainSortField;
+import com.xgen.mongot.index.lucene.query.sort.mixed.MqlMixedSort;
 import com.xgen.mongot.index.lucene.util.LuceneDoubleConversionUtils;
 import com.xgen.mongot.index.query.ComputedFields;
 import com.xgen.mongot.index.query.aggregation.AggregationRegistry.GroupingArgs.TermsArgs;
@@ -828,6 +829,32 @@ public class FirstLastAccumulatorTest extends AggregationTestSupport {
     assertEquals(new BsonString("blue"), merge(last1, last0).toStandaloneBson());
   }
 
+  @Test
+  public void mergeAcrossPartitions_numericPolicySurvivesExplainWrapper() {
+    var key = priceSpec(UserFieldSortOptions.DEFAULT_ASC).getFirst();
+    var spec = new com.xgen.mongot.index.query.sort.Sort(ImmutableList.of(key));
+    var explain = new SortFeatureExplainer(spec, ImmutableSetMultimap.of());
+    var legacy = new Sort(MqlMixedSort.forQuery(key, Optional.empty()));
+    var exact =
+        new Sort(new ExplainSortField(MqlMixedSort.exactNumeric(key, Optional.empty()), explain));
+    var higher = candidate(0, 0, new Object[] {new BsonInt64((1L << 53) + 1)}, "higher");
+    var lower = candidate(1, 0, new Object[] {new BsonDouble(1L << 53)}, "lower");
+
+    // The older comparator rounds the integer and takes the first partition on this tie.
+    assertEquals(
+        new BsonString("higher"),
+        merge(
+                new FirstAggregationResult("first", Optional.of(legacy), higher),
+                new FirstAggregationResult("first", Optional.of(legacy), lower))
+            .toStandaloneBson());
+    assertEquals(
+        new BsonString("lower"),
+        merge(
+                new FirstAggregationResult("first", Optional.of(exact), higher),
+                new FirstAggregationResult("first", Optional.of(exact), lower))
+            .toStandaloneBson());
+  }
+
   /** With no sort the whole ordering is encounter order, so partition must lead there too. */
   @Test
   public void mergeAcrossPartitions_withoutSort_ordersByPartitionThenDocId() {
@@ -852,7 +879,7 @@ public class FirstLastAccumulatorTest extends AggregationTestSupport {
 
   /** The same key on both sides, so only the tiebreak decides. */
   private static Object[] tiedKey() {
-    return new Object[] {10L};
+    return new Object[] {new BsonInt64(10)};
   }
 
   private static AggregationResult firstResult(

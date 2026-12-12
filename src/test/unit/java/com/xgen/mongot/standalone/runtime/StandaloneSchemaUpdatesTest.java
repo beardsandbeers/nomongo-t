@@ -4,11 +4,19 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
 import com.google.protobuf.ByteString;
+import com.xgen.mongot.config.backup.ConfigJournalV1;
+import com.xgen.mongot.config.backup.JournalEditor;
+import com.xgen.mongot.config.backup.JournalWriter;
+import com.xgen.mongot.config.manager.GenerationReadLeases;
+import com.xgen.mongot.standalone.catalog.IndexMigration;
+import com.xgen.mongot.standalone.catalog.LocalIndexCatalog;
 import com.xgen.mongot.standalone.catalog.StandaloneDefinitionValidator;
 import com.xgen.mongot.standalone.config.StandaloneConfig;
 import com.xgen.mongot.standalone.grpc.CreateIndexRequest;
 import com.xgen.mongot.standalone.grpc.DocumentWriteConcern;
 import com.xgen.mongot.standalone.grpc.DropIndexRequest;
+import com.xgen.mongot.standalone.grpc.GetIndexMappingsRequest;
+import com.xgen.mongot.standalone.grpc.GetIndexMappingsResponse;
 import com.xgen.mongot.standalone.grpc.GetIndexStatsRequest;
 import com.xgen.mongot.standalone.grpc.IndexType;
 import com.xgen.mongot.standalone.grpc.IndexUpdateMode;
@@ -20,8 +28,12 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import org.bson.BsonDocument;
+import org.bson.BsonInt32;
+import org.bson.RawBsonDocument;
 import org.bson.types.ObjectId;
 import org.junit.Rule;
 import org.junit.Test;
@@ -33,6 +45,339 @@ public class StandaloneSchemaUpdatesTest {
   private static final String UPDATED =
       "{numPartitions:2,mappings:{fields:{title:{type:'string'},tag:{type:'token'}}}}";
   @Rule public final TemporaryFolder folder = new TemporaryFolder();
+
+  @Test
+  public void recover_literalDateField_reopensBothIndexes() throws Exception {
+    assertLiteralFieldSurvivesRestart("$date");
+  }
+
+  @Test
+  public void recover_literalNumberLongField_reopensBothIndexes() throws Exception {
+    assertLiteralFieldSurvivesRestart("$numberLong");
+  }
+
+  @Test
+  public void recover_ordinaryDateField_reopensBothIndexes() throws Exception {
+    assertLiteralFieldSurvivesRestart("date");
+  }
+
+  private void assertLiteralFieldSurvivesRestart(String field) throws Exception {
+    String ordinary;
+    String literal;
+    try (var runtime = new StandaloneRuntime(config())) {
+      ordinary = create(runtime, "ordinary");
+      write(runtime, ordinary, "ordinary");
+      literal = create(runtime, "literal", nestedField(field));
+      write(runtime, literal, "literal");
+    }
+
+    try (var runtime = new StandaloneRuntime(config())) {
+      ready(runtime, ordinary, 1);
+      ready(runtime, literal, 1);
+      assertThat(count(runtime, ordinary)).isEqualTo(1);
+      assertThat(count(runtime, literal)).isEqualTo(1);
+      assertLiteralField(runtime, literal, field);
+    }
+  }
+
+  private static BsonDocument nestedField(String field) {
+    // Construct the raw request without asking an Extended JSON parser to interpret the name.
+    var child = BsonDocument.parse("{type:'number',representation:'int64'}");
+    var parent =
+        BsonDocument.parse("{type:'document'}").append("fields", new BsonDocument(field, child));
+    return new BsonDocument("mappings", new BsonDocument("fields", new BsonDocument("p", parent)));
+  }
+
+  private static void assertLiteralField(StandaloneRuntime runtime, String id, String field) {
+    var definition =
+        new RawBsonDocument(runtime.describeIndex(id).getDesiredDefinitionBson().toByteArray());
+    assertThat(
+            definition
+                .getDocument("mappings")
+                .getDocument("fields")
+                .getDocument("p")
+                .getDocument("fields")
+                .keySet())
+        .containsExactly(field);
+  }
+
+  @Test
+  public void recover_interruptedSchemaWithLiteralField_journalSurvivesSecondRestart()
+      throws Exception {
+    String id;
+    try (var runtime = new StandaloneRuntime(config())) {
+      id = create(runtime, "schema", "{mappings:{fields:{title:{type:'string'}}}}");
+      write(runtime, id, "before");
+      var addition = nestedField("$date");
+      addition
+          .getDocument("mappings")
+          .getDocument("fields")
+          .append("title", BsonDocument.parse("{type:'string'}"));
+      runtime
+          .updatesForTesting()
+          .atCheckpoint(
+              checkpoint -> {
+                if (checkpoint == StandaloneIndexUpdates.Checkpoint.ACCEPTED) {
+                  throw new IllegalStateException("Stopped after catalog acceptance");
+                }
+              });
+      var request =
+          UpdateIndexRequest.newBuilder()
+              .setIndexId(id)
+              .setExpectedRevision(1)
+              .setDefinitionBson(
+                  ByteString.copyFrom(StandaloneDefinitionValidator.encode(addition)))
+              .build();
+      assertThrows(IllegalStateException.class, () -> runtime.updateIndex(request));
+      assertThat(runtime.catalog().getIndex(id).getDesiredRevision()).isEqualTo(2);
+    }
+
+    try (var runtime = new StandaloneRuntime(config())) {
+      ready(runtime, id, 2);
+      assertLiteralField(runtime, id, "$date");
+      assertThat(count(runtime, id)).isEqualTo(1);
+      write(runtime, id, "after");
+    }
+    try (var runtime = new StandaloneRuntime(config())) {
+      ready(runtime, id, 2);
+      assertLiteralField(runtime, id, "$date");
+      assertThat(count(runtime, id)).isEqualTo(2);
+    }
+  }
+
+  @Test
+  public void recover_sortOnLiteralDate_verifiesPreparedAndStagedSeed() throws Exception {
+    var root = config().dataPath();
+    var fields =
+        new BsonDocument("$date", BsonDocument.parse("{type:'number'}"))
+            .append("b", BsonDocument.parse("{type:'number'}"));
+    var definition =
+        new BsonDocument("mappings", new BsonDocument("fields", fields))
+            .append(
+                "sort", new BsonDocument("$date", new BsonInt32(1)).append("b", new BsonInt32(-1)));
+    IndexMigration migration;
+    try (var runtime = new StandaloneRuntime(config())) {
+      String id = create(runtime, "literal", definition);
+      write(runtime, id, "preserved");
+      fields.append("c", BsonDocument.parse("{type:'number'}"));
+      runtime
+          .updatesForTesting()
+          .atCheckpoint(
+              checkpoint -> {
+                if (checkpoint == StandaloneIndexUpdates.Checkpoint.INSTALLED) {
+                  throw new IllegalStateException("Stopped after seed installation");
+                }
+              });
+      runtime
+          .updatesForTesting()
+          .startLegacyCopyForTesting(
+              UpdateIndexRequest.newBuilder()
+                  .setIndexId(id)
+                  .setExpectedRevision(1)
+                  .setDefinitionBson(
+                      ByteString.copyFrom(StandaloneDefinitionValidator.encode(definition)))
+                  .build());
+      runtime.catalogChanged();
+      await(() -> runtime.describeIndex(id).getLifecycleState().equals("FAILED"));
+      migration = runtime.catalog().migration(id).orElseThrow();
+    }
+
+    IndexSeed.verifyPrepared(root, migration);
+    try (var catalog = new LocalIndexCatalog(root)) {
+      catalog.setMigration(migration.withState(IndexMigration.State.PREPARED, ""));
+      StandaloneIndexUpdates.recover(root, catalog);
+      assertThat(catalog.migration(migration.indexId()).orElseThrow().state())
+          .isEqualTo(IndexMigration.State.PREPARED);
+      var file = root.resolve("configJournal.json");
+      var journal = ConfigJournalV1.fromFileIfExists(file).orElseThrow();
+      new JournalWriter(file)
+          .persist(JournalEditor.on(journal).addStaged(migration.target()).journal());
+    }
+    try (var catalog = new LocalIndexCatalog(root)) {
+      StandaloneIndexUpdates.recover(root, catalog);
+      assertThat(catalog.migration(migration.indexId()).orElseThrow().state())
+          .isEqualTo(IndexMigration.State.STAGED);
+    }
+    try (var runtime = new StandaloneRuntime(config())) {
+      ready(runtime, migration.indexId(), 2);
+      assertThat(count(runtime, migration.indexId())).isEqualTo(1);
+    }
+  }
+
+  @Test
+  public void getIndexMappings_updatedStaticSchema_retriesBeforeInterpretingNewFieldInfo()
+      throws Exception {
+    assertExportAcrossUpdate(
+        "{mappings:{fields:{n:{type:'number'}}},sort:{n:1}}",
+        "{mappings:{fields:{n:{type:'number'},added:{type:'token'}}},sort:{n:1}}",
+        "{_id:2,n:2,added:'new'}",
+        "added");
+  }
+
+  @Test
+  public void getIndexMappings_updatedDynamicSchema_cannotPublishNewFieldsUnderOldRevision()
+      throws Exception {
+    String original =
+        "{mappings:{dynamic:true,fields:{n:{type:'number'},"
+            + "s:{type:'document',dynamic:false,fields:{fixed:{type:'boolean'}}}}},sort:{n:1}}";
+    var mappings =
+        assertExportAcrossUpdate(
+            original,
+            original.replace("fixed:{", "added:{type:'number'},fixed:{"),
+            "{_id:2,n:2,s:{added:20},future:true}",
+            "future");
+    assertThat(mappings.getDocument("fields").getDocument("s").getDocument("fields").keySet())
+        .containsExactly("fixed", "added");
+  }
+
+  private BsonDocument assertExportAcrossUpdate(
+      String original, String updated, String newDocument, String newField) throws Exception {
+    try (var runtime = new StandaloneRuntime(config())) {
+      String id = create(runtime, "export", original);
+      var request = GetIndexMappingsRequest.newBuilder().setIndexId(id).build();
+      var before = runtime.getIndexMappings(request);
+      assertThat(before.getActiveRevision()).isEqualTo(1);
+      assertThat(BsonDocument.parse(before.getMappingsJson()).getDocument("fields").keySet())
+          .doesNotContain(newField);
+
+      var attempts = new AtomicInteger();
+      var after =
+          exportAfterLeaseAcquisition(
+              runtime,
+              request.toBuilder().setGenerationId(before.getGenerationId()).build(),
+              attempts,
+              lease -> {
+                // Publish between the export's first lease and its refresh. Both logical
+                // readers use the same searchers and the preserving update keeps the lease live.
+                if (attempts.get() == 1) {
+                  runtime.updateIndex(update(id, 1, updated));
+                  runtime
+                      .ingestion()
+                      .write(
+                          id,
+                          () -> 2L,
+                          before.getGenerationId(),
+                          List.of(bson(newDocument)),
+                          false,
+                          DocumentWriteConcern.DOCUMENT_WRITE_CONCERN_VISIBLE);
+                  assertThat(lease.retired()).isFalse();
+                }
+              });
+
+      assertThat(attempts.get()).isEqualTo(2);
+      assertThat(after.getGenerationId()).isEqualTo(before.getGenerationId());
+      assertThat(after.getActiveRevision()).isEqualTo(2);
+      var mappings = BsonDocument.parse(after.getMappingsJson());
+      assertThat(mappings.getDocument("fields").keySet()).contains(newField);
+      assertThat(BsonDocument.parse(after.getDefinitionJson()).getDocument("mappings"))
+          .isEqualTo(mappings);
+      return mappings;
+    }
+  }
+
+  @Test
+  public void getIndexMappings_updateAfterBothAcquisitions_releasesLeasesAndReturnsUnavailable()
+      throws Exception {
+    try (var runtime = new StandaloneRuntime(config())) {
+      String id = create(runtime, "churn");
+      String generation = runtime.describeIndex(id).getGenerationId();
+      var request =
+          GetIndexMappingsRequest.newBuilder().setIndexId(id).setGenerationId(generation).build();
+      double baseline = activeReadLeases(runtime);
+      var revisions = List.of(UPDATED, UPDATED.replace("tag:", "other:{type:'token'},tag:"));
+      var attempts = new AtomicInteger();
+
+      var error =
+          assertThrows(
+              StatusRuntimeException.class,
+              () ->
+                  exportAfterLeaseAcquisition(
+                      runtime,
+                      request,
+                      attempts,
+                      lease -> {
+                        int attempt = attempts.get();
+                        runtime.updateIndex(update(id, attempt, revisions.get(attempt - 1)));
+                      }));
+
+      assertThat(error.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+      assertThat(attempts.get()).isEqualTo(2);
+      assertThat(activeReadLeases(runtime)).isEqualTo(baseline);
+      var fresh = runtime.getIndexMappings(request);
+      assertThat(fresh.getGenerationId()).isEqualTo(generation);
+      assertThat(fresh.getActiveRevision()).isEqualTo(3);
+      assertThat(BsonDocument.parse(fresh.getMappingsJson()).getDocument("fields").keySet())
+          .containsExactly("title", "tag", "other");
+    }
+  }
+
+  @Test
+  public void getIndexMappings_generationRetiredAfterAcquisition_releasesLeaseWithoutRetry()
+      throws Exception {
+    try (var runtime = new StandaloneRuntime(config())) {
+      String id = create(runtime, "retired");
+      var request = GetIndexMappingsRequest.newBuilder().setIndexId(id).build();
+      double baseline = activeReadLeases(runtime);
+      var attempts = new AtomicInteger();
+
+      var error =
+          assertThrows(
+              StatusRuntimeException.class,
+              () ->
+                  exportAfterLeaseAcquisition(
+                      runtime,
+                      request,
+                      attempts,
+                      lease -> {
+                        runtime
+                            .ingestion()
+                            .coordinate(
+                                () ->
+                                    runtime
+                                        .catalog()
+                                        .dropIndex(
+                                            DropIndexRequest.newBuilder()
+                                                .setIndexId(id)
+                                                .setExpectedRevision(1)
+                                                .build()));
+                        runtime.reads().invalidate(id);
+                        runtime.catalogChanged();
+                        assertThat(lease.retired()).isTrue();
+                      }));
+
+      assertThat(error.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+      assertThat(attempts.get()).isEqualTo(1);
+      assertThat(activeReadLeases(runtime)).isEqualTo(baseline);
+    }
+  }
+
+  private static GetIndexMappingsResponse exportAfterLeaseAcquisition(
+      StandaloneRuntime runtime,
+      GetIndexMappingsRequest request,
+      AtomicInteger attempts,
+      Consumer<GenerationReadLeases.Lease> afterAcquisition) {
+    return runtime.getIndexMappings(
+        request.getIndexId(),
+        () -> {
+          attempts.incrementAndGet();
+          var lease = runtime.reads().acquire(request.getIndexId(), request.getGenerationId());
+          try {
+            afterAcquisition.accept(lease);
+            return lease;
+          } catch (RuntimeException | Error error) {
+            lease.close();
+            throw error;
+          }
+        });
+  }
+
+  private static double activeReadLeases(StandaloneRuntime runtime) throws Exception {
+    return runtime.serviceStatus().getMetricsList().stream()
+        .filter(metric -> metric.getName().equals("standalone.reads.active"))
+        .findFirst()
+        .orElseThrow()
+        .getMeasurementsOrThrow("value");
+  }
 
   @Test
   public void isGenerationReady_unpublishedCompatibleSchema_preservesLeaseUntilRebuild()
@@ -312,6 +657,16 @@ public class StandaloneSchemaUpdatesTest {
   }
 
   private static String create(StandaloneRuntime runtime, String name) throws Exception {
+    return create(runtime, name, ORIGINAL);
+  }
+
+  private static String create(StandaloneRuntime runtime, String name, String definition)
+      throws Exception {
+    return create(runtime, name, BsonDocument.parse(definition));
+  }
+
+  private static String create(StandaloneRuntime runtime, String name, BsonDocument definition)
+      throws Exception {
     String id =
         runtime
             .catalog()
@@ -319,7 +674,8 @@ public class StandaloneSchemaUpdatesTest {
                 CreateIndexRequest.newBuilder()
                     .setName(name)
                     .setType(IndexType.INDEX_TYPE_SEARCH)
-                    .setDefinitionBson(bson(ORIGINAL))
+                    .setDefinitionBson(
+                        ByteString.copyFrom(StandaloneDefinitionValidator.encode(definition)))
                     .build())
             .getIndexId();
     runtime.catalogChanged();

@@ -405,14 +405,16 @@ def check_token_pages(collection, query, expected_ids, identity="_id"):
 
 
 def check_computed_scoped_sort(client, collection, owners):
-    scope = {
-        "path": "windows",
-        "operator": {"range": {"path": "windows.openCopy", "gte": 7}},
-    }
-    for key, ids in [
-        ("windows.freePlaces", [433, 418, 417]),
-        ("windows.capacity", [433, 417, 418]),
+    for key, bounds, ids in [
+        ("windows.freePlaces", {"gte": 7}, [433, 418, 417]),
+        ("windows.capacity", {"gte": 7}, [433, 417, 418]),
+        # Under computed ordering NaN is below 2. Only parent 417 has a qualifying child.
+        ("windows.capacity", {"gte": float("nan"), "lte": 2.0}, [418, 433, 417]),
     ]:
+        scope = {
+            "path": "windows",
+            "operator": {"range": {"path": "windows.openCopy", **bounds}},
+        }
         stage = {
             "computedFields": {
                 "windows.openCopy": CHILD_FREE_PLACES,
@@ -731,6 +733,12 @@ def check_virtual_fields(client, collection, owners, physical_order, facet, expe
     rejected = {**joined, "computedFields": {"capacity": 1}}
     rows = list(collection.aggregate([{"$search": {"index": "pickup", **joined}}]))
     assert [row["_id"] for row in rows] == [418], rows
+    foreign_range = {
+        **joined["compound"]["filter"][0]["join"],
+        "operator": {"range": {"path": "available", "gt": -0.0, "lte": 0.0}},
+    }
+    empty_join = {**joined, "compound": {"filter": [{"join": foreign_range}]}}
+    assert list(collection.aggregate([{"$search": {"index": "pickup", **empty_join}}])) == []
     try:
         list(collection.aggregate([{"$search": {"index": "pickup", **rejected}}]))
     except OperationFailure as exc:
@@ -739,6 +747,7 @@ def check_virtual_fields(client, collection, owners, physical_order, facet, expe
         raise AssertionError("Search accepted a virtual local join key")
     for owner in owners:
         assert direct_hits(client, owner.index_id, joined) == rows
+        assert direct_hits(client, owner.index_id, empty_join) == []
         try:
             direct_hits(client, owner.index_id, rejected)
         except grpc.RpcError as exc:

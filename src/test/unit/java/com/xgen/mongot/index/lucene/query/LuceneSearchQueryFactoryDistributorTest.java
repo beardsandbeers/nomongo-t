@@ -1,6 +1,7 @@
 package com.xgen.mongot.index.lucene.query;
 
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.truth.Truth.assertWithMessage;
 import static com.xgen.mongot.index.lucene.query.util.BooleanComposer.filterClause;
 import static com.xgen.mongot.index.lucene.query.util.BooleanComposer.shouldClause;
 import static com.xgen.mongot.index.query.QueryOptimizationFlags.DEFAULT_OPTIONS;
@@ -95,6 +96,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
 import java.util.UUID;
@@ -648,6 +650,125 @@ public class LuceneSearchQueryFactoryDistributorTest {
         Optional.empty(),
         Optional.of(
             new ComputedBinding(parsed.computedFields().orElseThrow(), index, prune, memo)));
+  }
+
+  @Test
+  public void numericRangeOrderingFollowsTheResolvedDocumentScope() throws Exception {
+    var definition = SearchIndexDefinitionBuilder.VALID_INDEX.toBson();
+    definition.put(
+        "mappings",
+        BsonDocument.parse(
+            "{fields:{'items.v':{type:'number'},items:{type:'embeddedDocuments',fields:{v:{type:'number'},other:{type:'number'}}}}}"));
+    var index = SearchIndexDefinition.fromBson(definition);
+    var flags = FeatureFlags.withQueryFeaturesEnabled();
+    var factory =
+        LuceneSearchQueryFactoryDistributor.create(
+            index,
+            IndexFormatVersion.CURRENT,
+            AnalyzerRegistryBuilder.empty(),
+            SynonymRegistryBuilder.empty(),
+            queryMetrics(),
+            false,
+            flags);
+    try (var analyzer = new KeywordAnalyzer();
+        var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig(analyzer))) {
+      var policy =
+          DefaultIndexingPolicy.create(
+              analyzer,
+              index.createFieldDefinitionResolver(IndexFormatVersion.CURRENT),
+              new IndexMetricsUpdater.IndexingMetricsUpdater(
+                  SearchIndex.mockMetricsFactory(), IndexDefinition.Type.SEARCH),
+              flags);
+      var source = BsonDocument.parse("{_id:1,'items.v':1,items:[{v:2,other:0}]}");
+      var block = policy.createBuilder(LuceneDocumentIdEncoder.encodeDocumentId(source.get("_id")));
+      BsonDocumentProcessor.process(BsonUtils.documentToRaw(source), block);
+      writer.addDocuments(block.buildBlock());
+      try (var reader = DirectoryReader.open(writer)) {
+        var searcher = new IndexSearcher(reader);
+        var declarations = BsonDocument.parse("{'items.v':3,'root.computed':0}");
+        var rootRange = "{range:{path:'items.v',%s}}";
+        var childRange = "{embeddedDocument:{path:'items',operator:" + rootRange + "}}";
+        var splitZero = "gt:-0.0,lte:0.0";
+        var nanToThree = "gte:NaN,lte:3.0";
+        for (var entry :
+            Map.of(
+                    rootRange.formatted("gte:0,lte:2"), 1,
+                    rootRange.formatted(splitZero), 0,
+                    childRange.formatted("gte:3,lte:3"), 1,
+                    childRange.formatted(nanToThree), 1)
+                .entrySet()) {
+          var body = BsonDocument.parse(entry.getKey()).append("computedFields", declarations);
+          var query = translateComputed(body, index, reader, factory, false, false);
+          assertThat(searcher.count(query)).isEqualTo(entry.getValue());
+        }
+        // A computed int64 remains between adjacent doubles even when the lower endpoint
+        // rounds to the same double as that int64.
+        var large = BsonDocument.parse("{'items.v':9007199254740993}");
+        var exact =
+            BsonDocument.parse(childRange.formatted("gt:9007199254740992.0,lte:9007199254740993"))
+                .append("computedFields", large);
+        assertThat(searcher.count(translateComputed(exact, index, reader, factory, false, false)))
+            .isEqualTo(1);
+
+        // Sort options carry the selector as BSON; recompiling it must retain its scope.
+        var sortedBody =
+            BsonDocument.parse(
+                    "{exists:{path:'items.v'},sort:{'items.v':{order:1,embeddedDocument:{path:'items',operator:"
+                        + rootRange.formatted(nanToThree)
+                        + "}}}}")
+                .append("computedFields", declarations);
+        var parsed =
+            (OperatorQuery)
+                SearchQuery.fromBson(
+                    sortedBody,
+                    DEFAULT_OPTIONS,
+                    new SearchQueryParseOptions(false, false, true, true));
+        var binding =
+            new ComputedBinding(parsed.computedFields().orElseThrow(), index, false, false);
+        var sort =
+            factory
+                .createSort(
+                    parsed.sortSpec(),
+                    Optional.empty(),
+                    FieldToSortableTypesMapping.create(reader),
+                    parsed.returnScope(),
+                    DEFAULT_OPTIONS,
+                    Optional.empty(),
+                    false,
+                    reader,
+                    true,
+                    Optional.of(binding))
+                .orElseThrow();
+        var parents = translateComputed(sortedBody, index, reader, factory, false, false);
+        var sorted = searcher.search(parents, 1, sort);
+        assertThat(sorted.scoreDocs).hasLength(1);
+        assertThat(((BsonValue) ((FieldDoc) sorted.scoreDocs[0]).fields[0]).asNumber().intValue())
+            .isEqualTo(3);
+
+        var physicalFirst = rootRange.replace("'items.v'", "['items.v','root.computed']");
+        var computedFirst = rootRange.replace("'items.v'", "['root.computed','items.v']");
+        var reversedZero = "gt:0.0,lte:-0.0";
+        for (var entry :
+            Map.of(
+                    childRange.formatted(splitZero), "inclusive",
+                    rootRange.formatted(nanToThree), "greater than",
+                    physicalFirst.formatted(splitZero), "inclusive",
+                    computedFirst.formatted(nanToThree), "greater than",
+                    rootRange.formatted(reversedZero), "greater than",
+                    childRange.formatted(reversedZero), "inclusive",
+                    physicalFirst.formatted(reversedZero), "greater than",
+                    computedFirst.formatted(reversedZero), "greater than")
+                .entrySet()) {
+          var body = BsonDocument.parse(entry.getKey()).append("computedFields", declarations);
+          var error =
+              Assert.assertThrows(
+                  InvalidQueryException.class,
+                  () -> translateComputed(body, index, reader, factory, false, false));
+          assertThat(error).hasMessageThat().contains(entry.getValue());
+        }
+      }
+    }
   }
 
   @Test
@@ -2873,6 +2994,123 @@ public class LuceneSearchQueryFactoryDistributorTest {
   }
 
   @Test
+  public void createSort_scopedSingleType_selectsExplicitNullButSkipsMissingChildren()
+      throws Exception {
+    var definition = SearchIndexDefinitionBuilder.VALID_INDEX.toBson();
+    definition.put(
+        "mappings",
+        BsonDocument.parse(
+            """
+            {fields:{_id:{type:'number'},items:{type:'embeddedDocuments',fields:{
+              take:{type:'number'},i:{type:'number',representation:'int64'},
+              n:{type:'number'},d:{type:'date'},s:{type:'token'}}}}}
+            """));
+    var index = SearchIndexDefinition.fromBson(definition);
+    var flags = FeatureFlags.withQueryFeaturesEnabled();
+    var factory =
+        LuceneSearchQueryFactoryDistributor.create(
+            index,
+            IndexFormatVersion.CURRENT,
+            AnalyzerRegistryBuilder.empty(),
+            SynonymRegistryBuilder.empty(),
+            queryMetrics(),
+            false,
+            flags);
+    try (var analyzer = new KeywordAnalyzer();
+        var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig(analyzer))) {
+      var policy =
+          DefaultIndexingPolicy.create(
+              analyzer,
+              index.createFieldDefinitionResolver(IndexFormatVersion.CURRENT),
+              new IndexMetricsUpdater.IndexingMetricsUpdater(
+                  SearchIndex.mockMetricsFactory(), IndexDefinition.Type.SEARCH),
+              flags);
+      // Null can occur inside one matching child or alongside another matching child. Neither
+      // a missing field nor an explicit null on a nonmatching child contributes a value.
+      for (String json :
+          List.of(
+              "{_id:1,items:[{take:1,i:[null,4],n:[null,4],d:[null,new Date(4)],s:[null,'d']}]}",
+              "{_id:2,items:[{take:1,i:null,n:null,d:null,s:null},"
+                  + "{take:1,i:7,n:7,d:new Date(7),s:'g'}]}",
+              "{_id:3,items:[{take:1,i:1,n:1,d:new Date(1),s:'a'}]}",
+              "{_id:4,items:[{take:1},{i:null,n:null,d:null,s:null},"
+                  + "{take:1,i:9,n:9,d:new Date(9),s:'i'}]}")) {
+        var source = BsonDocument.parse(json);
+        var block =
+            policy.createBuilder(LuceneDocumentIdEncoder.encodeDocumentId(source.get("_id")));
+        BsonDocumentProcessor.process(BsonUtils.documentToRaw(source), block);
+        writer.addDocuments(block.buildBlock());
+      }
+      try (var reader = DirectoryReader.open(writer)) {
+        var searcher = new IndexSearcher(reader);
+        var mapping = FieldToSortableTypesMapping.create(reader);
+        var parents =
+            new TermQuery(new Term(FieldName.MetaField.EMBEDDED_ROOT.getLuceneFieldName(), "T"));
+        record Scenario(String options, List<Integer> ids, List<BsonValue> nullKeys) {}
+        var scenarios =
+            List.of(
+                new Scenario(
+                    "order:1,noData:'lowest'",
+                    List.of(1, 2, 3, 4),
+                    List.of(BsonUtils.MIN_KEY, BsonUtils.MIN_KEY)),
+                new Scenario(
+                    "order:-1,noData:'highest'",
+                    List.of(1, 2, 4, 3),
+                    List.of(BsonUtils.MAX_KEY, BsonUtils.MAX_KEY)),
+                new Scenario("order:1,noData:'highest'", List.of(3, 1, 2, 4), List.of()),
+                new Scenario("order:-1,noData:'lowest'", List.of(4, 2, 1, 3), List.of()));
+        for (String key : List.of("i", "n", "d", "s")) {
+          for (var scenario : scenarios) {
+            var stage =
+                BsonDocument.parse(
+                    """
+                    {exists:{path:'_id'},sort:{'items.%s':{%s,
+                      embeddedDocument:{path:'items',operator:{exists:{path:'items.take'}}}},_id:1}}
+                    """
+                        .formatted(key, scenario.options()));
+            var spec =
+                SearchQuery.fromBson(
+                        stage,
+                        DEFAULT_OPTIONS,
+                        new SearchQueryParseOptions(false, false, true, true))
+                    .sortSpec()
+                    .orElseThrow();
+            // Inversion for last and backward pagination changes order but preserves selection.
+            for (boolean invert : List.of(false, true)) {
+              var sort =
+                  factory
+                      .createSort(
+                          Optional.of(invert ? spec.invert() : spec),
+                          Optional.empty(),
+                          mapping,
+                          Optional.empty(),
+                          DEFAULT_OPTIONS,
+                          Optional.empty(),
+                          false,
+                          reader,
+                          true)
+                      .orElseThrow();
+              var ids = new ArrayList<Integer>();
+              var nullKeys = new ArrayList<BsonValue>();
+              for (var hit : searcher.search(parents, 4, sort).scoreDocs) {
+                var fields = ((FieldDoc) hit).fields;
+                ids.add(((BsonValue) fields[1]).asNumber().intValue());
+                if (BsonUtils.MIN_KEY.equals(fields[0]) || BsonUtils.MAX_KEY.equals(fields[0])) {
+                  nullKeys.add((BsonValue) fields[0]);
+                }
+              }
+              var check = assertWithMessage("sort %s, inverted %s", stage, invert);
+              check.that(ids).isEqualTo(invert ? scenario.ids().reversed() : scenario.ids());
+              check.that(nullKeys).isEqualTo(scenario.nullKeys());
+            }
+          }
+        }
+      }
+    }
+  }
+
+  @Test
   public void createSort_scopedSort_recordsChildEvaluationMetricsOnce() throws Exception {
     FieldPath path = FieldPath.parse("variants.price");
     FieldPath scope = FieldPath.parse("variants");
@@ -3038,6 +3276,19 @@ public class LuceneSearchQueryFactoryDistributorTest {
                     true));
 
     assertThat(exception).hasMessageThat().contains("mixed sortable types");
+  }
+
+  @Test
+  public void createSort_scopedNullWithUndeclaredType_stillRejected() {
+    var mapping =
+        scopedMapping(
+            FieldName.TypeField.NUMBER_INT64_V2,
+            FieldName.TypeField.NULL,
+            FieldName.TypeField.TOKEN);
+    var error =
+        Assert.assertThrows(InvalidQueryException.class, () -> createScopedSort(mapping, true));
+
+    assertThat(error).hasMessageThat().contains("mixed sortable types");
   }
 
   @Test
