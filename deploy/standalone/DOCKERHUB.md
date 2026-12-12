@@ -4,16 +4,21 @@ NoMongo-T is based on MongoDB's `mongot`, licensed under the Server Side Public 
 version 1. Both images include the license at `/opt/mongot/LICENSE/LICENSE` and dependency
 notices at `/opt/mongot/LICENSE/THIRD_PARTY_NOTICES.txt`.
 [MongoDB's upstream SSPL license](https://github.com/mongodb/mongot/blob/main/LICENSE) ·
-[NoMongo-T 0.13.0 source](https://github.com/beardsandbeers/nomongo-t/tree/standalone-v0.13.0)
+[NoMongo-T 0.14.0 source](https://github.com/beardsandbeers/nomongo-t/tree/standalone-v0.14.0)
 
-Release 0.13.0 is available as `mybyte/nomongo-t:0.13.0` (Linux amd64). The `latest`,
-`mongot-standalone`, and `mongot-standalone-v0.13.0` tags point to this release. Prefer a versioned
+Release 0.14.0 is available as `mybyte/nomongo-t:0.14.0` (Linux amd64). The `latest`,
+`mongot-standalone`, and `mongot-standalone-v0.14.0` tags point to this release. Prefer a versioned
 tag for reproducible upgrades.
 
-The `community-0.13.0` and `community` tags provide the official-container replacement, using
+The `community-0.14.0` and `community` tags provide the official-container replacement, using
 `/mongot-community/config.default.yml` and the upstream runtime user. Both variants select
 standalone or dual ingestion from `syncSource`; remote standalone API calls on a native listener
 require TLS and configured bearer principals.
+
+Version 0.14.0 adds query-scoped computed fields for filtering and sorting, raw BSON mapping
+export, and fixes for numeric ordering, facets, pagination, and catalog recovery. See the
+[computed fields guide](https://github.com/beardsandbeers/nomongo-t/blob/standalone-v0.14.0/docs/computed-search-fields.md)
+and [upgrade notes](https://github.com/beardsandbeers/nomongo-t/blob/standalone-v0.14.0/docs/releases/standalone-0.14.0.md).
 
 Version 0.7.0 enables concurrent gRPC ingestion batches, including into the same index. Each
 batch targets one index and preserves document order internally. Writes default to `INDEXED`,
@@ -38,7 +43,7 @@ Java, and TypeScript clients are available; see the [client guide](https://githu
 
 ```sh
 docker run -d --name mongot -p 127.0.0.1:27029:27029 \
-  -v nomongo-t-push_state:/var/lib/mongot mybyte/nomongo-t:0.13.0
+  -v nomongo-t-push_state:/var/lib/mongot mybyte/nomongo-t:0.14.0
 docker exec mongot mongotctl status
 ```
 

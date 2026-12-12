@@ -5,22 +5,22 @@ you can find pickup windows with at least seven free places and show the ones wi
 space first. The index stores capacity and reservations. You can change the formula at query
 time without writing an `available` field to every document.
 
-**Availability.** Use a [source build](../README.md#build-from-source). The published
-`0.13.0` image predates this feature. For a rolling upgrade, wait until all serving Search
-nodes support `computedFields` before using it.
+**Availability.** Available in release `0.14.0` and later. Follow the
+[Docker quick start](../README.md#quick-start) to run the published image. For a rolling
+upgrade, wait until all serving Search nodes support `computedFields` before using it.
 
 ## Try it with the standalone Python client
 
-Start the source build with Docker Compose as described above. From the repository root,
-copy its credentials and install the client from the same checkout.
+Start the published container with the Docker quick start above, then copy its credentials
+and install the matching client.
 
 ```sh
 mkdir -p .nomongo-t
-docker compose -f deploy/standalone/compose.yaml cp mongot:/var/lib/mongot/config/server.crt .nomongo-t/server.crt
-docker compose -f deploy/standalone/compose.yaml cp mongot:/var/lib/mongot/config/admin.token .nomongo-t/admin.token
+docker cp nomongo-t:/var/lib/mongot/config/server.crt .nomongo-t/server.crt
+docker cp nomongo-t:/var/lib/mongot/config/admin.token .nomongo-t/admin.token
 chmod 600 .nomongo-t/admin.token
 python3 -m venv .venv-nomongo-t
-.venv-nomongo-t/bin/python -m pip install ./clients/python
+.venv-nomongo-t/bin/python -m pip install mongot-standalone-client==0.14.0
 ```
 
 Save this example as `pickup.py` and run `.venv-nomongo-t/bin/python pickup.py`. It creates a
