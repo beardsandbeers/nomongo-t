@@ -8,6 +8,11 @@ Use it for keyword search with mongot's mappings and analyzers, vector similarit
 your own embeddings, or both. Indexes persist on disk. Clients are available for
 [Python, Rust, Java, and TypeScript](clients/README.md).
 
+Version 0.15.0 lets a computed field branch on an indexed string. For example,
+`{ $eq: ["$country", "US"] }` uses the `token` mapping's normalizer and works with
+`storedSource: false`. See the [example](docs/computed-search-fields.md#branch-on-an-indexed-string)
+and [upgrade notes](docs/releases/standalone-0.15.0.md).
+
 Version 0.14.0 adds query-scoped computed fields for filtering and sorting, raw BSON mapping
 export, and fixes for numeric sorting, facets, pagination, and catalog recovery. See the
 [computed fields guide](docs/computed-search-fields.md) and
@@ -61,7 +66,7 @@ Full-text search, vector search, mappings, and analyzers build on the upstream e
 | --- | --- |
 | Dual ingestion | Configure `syncSource.replicaSet` to run MongoDB replication alongside direct gRPC writes into separate standalone indexes in one process. See [configuration](docs/coexistence-mode.md). |
 | Standalone indexes | Run without MongoDB. Create independent named indexes and write BSON directly through gRPC `Upsert` and `Delete`. Each index owns its content and lifecycle. |
-| Computed search fields | Version 0.14.0 supports `computedFields` to filter and sort by values calculated for one query, such as available places (`capacity - reserved`). If the inputs are in `storedSource`, you can change the formula without rebuilding the index. See the [computed search fields guide](docs/computed-search-fields.md) for setup, syntax, and examples. |
+| Computed search fields | Use `computedFields` to filter and sort by values calculated for one query, such as available places (`capacity - reserved`). Read numbers and dates from `storedSource` or test indexed tokens with `$eq` and `$ne`. See the [computed search fields guide](docs/computed-search-fields.md). |
 | Delete by query | `DeleteByQuery` exhausts matching roots in pinned readers, with parallel segment collection, native bulk deletes, dry runs, and no client-supplied document limit. See the [API guide](docs/standalone-mongot.md#delete-by-query). |
 | Inline `join` search predicate | Filter or exclude local documents using matching keys from another index or the same index, while retaining local relevance, sorting, counts, and facets. Eligible string and ObjectId joins retry with ordinal bitmaps when hash membership reaches a key or memory limit, including keys spread across segments. Memory admission scales with the JVM heap and is shared across both APIs. See [join examples](#join-searches-across-indexes), [strategy selection](docs/join-design-guide.md#adaptive-choice-during-join-preparation), and [memory limits](docs/join-design-guide.md#limits-and-errors). |
 | Coupled joins through MongoDB | Source builds support inline joins in `$search` and `$searchMeta` over replicated indexes in the same database and non-sharded mongot deployment. See [syntax, limits, and the authorization caveat](docs/coupled-joins.md). |
@@ -118,7 +123,7 @@ See the [explain guide](clients/README.md#explain-and-trace-queries) for levels 
 
 ## Quick start
 
-You need Docker. The image includes Java 21 and the native libraries. The published `0.14.0`
+You need Docker. The image includes Java 21 and the native libraries. The published `0.15.0`
 image targets Linux amd64. ARM hosts need amd64 emulation and the `--platform linux/amd64`
 option.
 
@@ -127,7 +132,7 @@ docker run --detach --name nomongo-t \
   --publish 127.0.0.1:27029:27029 \
   --memory 4g \
   --volume nomongo-t-data:/var/lib/mongot \
-  mybyte/nomongo-t:0.14.0
+  mybyte/nomongo-t:0.15.0
 ```
 
 The API listens at **localhost:27029 over gRPC with TLS**. On first startup, the container
@@ -158,7 +163,7 @@ docker cp nomongo-t:/var/lib/mongot/config/admin.token .nomongo-t/admin.token
 chmod 600 .nomongo-t/admin.token
 
 python3 -m venv .venv-nomongo-t
-.venv-nomongo-t/bin/python -m pip install mongot-standalone-client==0.14.0
+.venv-nomongo-t/bin/python -m pip install mongot-standalone-client==0.15.0
 ```
 
 Save the following as `demo.py`, then run `.venv-nomongo-t/bin/python demo.py`. It creates a
@@ -407,7 +412,7 @@ docker run --detach --name nomongo-t \
   --memory 8g \
   --env JAVA_TOOL_OPTIONS="-Xms512m -Xmx4g -XX:MaxDirectMemorySize=512m" \
   --volume nomongo-t-data:/var/lib/mongot \
-  mybyte/nomongo-t:0.14.0
+  mybyte/nomongo-t:0.15.0
 ```
 
 `--memory` limits the entire container; `-Xmx` limits only the Java heap. Leave space outside the
@@ -480,7 +485,7 @@ docker run --detach --name nomongo-t \
   --env MONGOT_CONTROL_ADDRESS=localhost:27029 \
   --env MONGOT_CONTROL_CA=/etc/nomongo-t/ca.crt \
   --env MONGOT_CONTROL_TOKEN_FILE=/etc/nomongo-t/admin.token \
-  mybyte/nomongo-t:0.14.0 --config /etc/nomongo-t/standalone.yaml
+  mybyte/nomongo-t:0.15.0 --config /etc/nomongo-t/standalone.yaml
 ```
 
 `--config` selects your YAML file instead of automatic credential generation. The
@@ -586,4 +591,4 @@ not needed. For client development, install `./clients/python` instead of the Py
 - [Join syntax, mappings, and execution](docs/join-design-guide.md)
 - [Coupled joins through MongoDB and authorization caveat](docs/coupled-joins.md)
 - [Docker images](https://hub.docker.com/r/mybyte/nomongo-t) and [Python packages](https://pypi.org/project/mongot-standalone-client/)
-- [Release downloads](https://github.com/beardsandbeers/nomongo-t/releases/tag/standalone-v0.14.0)
+- [Release downloads](https://github.com/beardsandbeers/nomongo-t/releases/tag/standalone-v0.15.0)

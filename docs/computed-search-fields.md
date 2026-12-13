@@ -7,7 +7,7 @@ time without writing an `available` field to every document.
 
 **Availability.** Release `0.14.0` introduced `computedFields`. Follow the
 [Docker quick start](../README.md#quick-start) to run the published image.
-[Indexed string comparisons](#branch-on-an-indexed-string) require a newer build.
+[Indexed string comparisons](#branch-on-an-indexed-string) require version `0.15.0` or later.
 During a rolling upgrade, wait until every serving Search node supports the expressions
 in your query.
 
@@ -22,7 +22,7 @@ docker cp nomongo-t:/var/lib/mongot/config/server.crt .nomongo-t/server.crt
 docker cp nomongo-t:/var/lib/mongot/config/admin.token .nomongo-t/admin.token
 chmod 600 .nomongo-t/admin.token
 python3 -m venv .venv-nomongo-t
-.venv-nomongo-t/bin/python -m pip install mongot-standalone-client==0.14.0
+.venv-nomongo-t/bin/python -m pip install mongot-standalone-client==0.15.0
 ```
 
 Save this example as `pickup.py` and run `.venv-nomongo-t/bin/python pickup.py`. It creates a
@@ -131,8 +131,8 @@ An evaluated division by zero or unsupported value such as Decimal128 raises a q
 
 ### Branch on an indexed string
 
-The `0.14.0` image rejects string literals in computed comparisons. Use a
-[source build](../README.md#build-from-source) for this example.
+Use server version `0.15.0` or later on every serving Search node. Version `0.14.0`
+rejects string literals in computed comparisons.
 
 With `country` mapped as `{ type: "token" }`, this query sorts US documents first.
 It works with `storedSource: false`.

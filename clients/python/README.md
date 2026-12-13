@@ -2,7 +2,10 @@
 
 See [the client guide](https://github.com/beardsandbeers/nomongo-t/blob/main/clients/README.md) for build instructions, examples, TLS, deadlines and write
 semantics. This client targets indexes directly using the schema bundled with this checkout.
-Version 0.14.0 uses this push API and is incompatible with the older collection-backed 0.2.x API. Use the matching server.
+Version 0.15.0 uses this push API and is incompatible with the older collection-backed 0.2.x API. Use the matching server.
+
+Server 0.15.0 lets a computed field compare a `token` field with a string, even with
+`storedSource: false`. See [the indexed string example](https://github.com/beardsandbeers/nomongo-t/blob/standalone-v0.15.0/docs/computed-search-fields.md#branch-on-an-indexed-string).
 
 Upsert replaces BSON documents by `_id`; Delete sends BSON `_id` wrappers. No source documents,
 request ledger or collection catalog are maintained outside Lucene. Compatible mapping updates
