@@ -9,6 +9,7 @@ import static com.xgen.mongot.index.query.QueryOptimizationFlags.DEFAULT_OPTIONS
 import com.google.common.base.Ascii;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSetMultimap;
+import com.google.common.collect.Iterables;
 import com.google.errorprone.annotations.Var;
 import com.xgen.mongot.featureflag.Feature;
 import com.xgen.mongot.featureflag.FeatureFlags;
@@ -96,12 +97,15 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntFunction;
+import java.util.stream.IntStream;
 import org.apache.commons.lang3.RandomStringUtils;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.TokenStream;
@@ -158,6 +162,7 @@ import org.bson.BsonArray;
 import org.bson.BsonBoolean;
 import org.bson.BsonDocument;
 import org.bson.BsonInt32;
+import org.bson.BsonInt64;
 import org.bson.BsonString;
 import org.bson.BsonValue;
 import org.bson.RawBsonDocument;
@@ -650,6 +655,612 @@ public class LuceneSearchQueryFactoryDistributorTest {
         Optional.empty(),
         Optional.of(
             new ComputedBinding(parsed.computedFields().orElseThrow(), index, prune, memo)));
+  }
+
+  @Test
+  public void createQuery_singleTokenPredicate_stopsAtFirstMatchingValue() throws Exception {
+    var stage =
+        BsonDocument.parse(
+            "{equals:{path:'f0',value:true},computedFields:{f0:{$eq:['$labels','z0']}}}");
+
+    assertTokenQuery(stage, 1, 1, 129);
+  }
+
+  @Test
+  public void createQuery_repeatedTokenPredicate_scoresEachClauseWithOneScan() throws Exception {
+    var clause = BsonDocument.parse("{equals:{path:'f0',value:true}}");
+    var stage =
+        BsonDocument.parse("{computedFields:{f0:{$eq:['$labels','z0']}}}")
+            .append(
+                "compound",
+                new BsonDocument("should", new BsonArray(Collections.nCopies(32, clause))));
+
+    assertTokenQuery(stage, 32, 1, 129);
+  }
+
+  @Test
+  public void createQuery_unusedTokenDeclarations_skipTheirDictionaryLookups() throws Exception {
+    var fields = tokenDeclarations(i -> "z" + i);
+    var stage =
+        BsonDocument.parse("{equals:{path:'f0',value:true}}").append("computedFields", fields);
+
+    assertTokenQuery(stage, 1, 1, 129);
+  }
+
+  @Test
+  public void createQuery_distinctTokenPredicates_shareNormalizedTermsAcrossScorers()
+      throws Exception {
+    var stage = tokenClauses(i -> (i % 2 == 0 ? "Z" : "z") + (15 - i / 2));
+
+    assertTokenQuery(stage, 32, 16, 144);
+  }
+
+  @Test
+  public void createQuery_absentTokenPredicates_skipDocumentOrdinals() throws Exception {
+    var stage = tokenClauses(i -> "absent");
+
+    withTokenQuery(
+        stage,
+        (reader, searcher, query, sort) -> {
+          var hits = searcher.search(query, 2).scoreDocs;
+
+          assertThat(hits).isEmpty();
+          assertTokenWork(reader.snapshot(), 1, 1, 0);
+        });
+  }
+
+  @Test
+  public void createQuery_manyLiteralsOnLongPath_sharesOnePhysicalNameAndLookup() throws Exception {
+    String path = "a".repeat(4096);
+    var definition = tokenDefinition(path);
+    var factory = tokenFactory(definition);
+    var choices = new BsonArray();
+    IntStream.range(0, 500)
+        .forEach(i -> choices.add(tokenEquals(path, String.format(Locale.ROOT, "%04d", i))));
+    var stage =
+        BsonDocument.parse("{equals:{path:'matched',value:true}}")
+            .append(
+                "computedFields", new BsonDocument("matched", new BsonDocument("$or", choices)));
+    var parsed =
+        (OperatorQuery)
+            SearchQuery.fromBson(
+                BsonUtils.documentToRaw(stage),
+                DEFAULT_OPTIONS,
+                new SearchQueryParseOptions(false, false, true, true));
+    var binding = factory.bindComputed(parsed.computedFields().orElseThrow(), true, true);
+    // Even the matching rows need to visit the last alternative.
+    var rows =
+        IntStream.range(0, 1000)
+            .mapToObj(i -> new BsonDocument(path, new BsonString(i % 50 == 0 ? "0499" : "actual")))
+            .toList();
+    try (var dir = new ByteBuffersDirectory()) {
+      writeTokenRows(dir, definition, rows);
+      try (var reader = DirectoryReader.open(dir)) {
+        assertThat(reader.leaves()).hasSize(1);
+        var physical =
+            FieldName.TypeField.TOKEN.getLuceneFieldName(FieldPath.parse(path), Optional.empty());
+        var leaf = new CountingTokenReader(reader.leaves().getFirst().reader(), physical);
+        var searcher = new IndexSearcher(leaf);
+        var query =
+            factory.createQuery(
+                parsed.operator(),
+                leaf,
+                parsed.returnScope(),
+                DEFAULT_OPTIONS,
+                Optional.empty(),
+                Optional.of(binding));
+
+        var hits = searcher.search(query, 1000).scoreDocs;
+        var afterSearch = leaf.snapshot();
+        int count = searcher.count(query);
+        var terms = binding.tokenTerms("matched").values();
+        var field = terms.iterator().next().field();
+
+        assertThat(Arrays.stream(hits).map(hit -> hit.doc).toList())
+            .containsExactlyElementsIn(IntStream.range(0, 20).map(i -> i * 50).boxed().toList())
+            .inOrder();
+        assertThat(Arrays.stream(hits).map(hit -> hit.score).distinct().toList())
+            .containsExactly(1f);
+        assertThat(afterSearch.opens()).isEqualTo(0);
+        assertThat(afterSearch.dictionaries()).isEqualTo(1);
+        assertThat(afterSearch.seeks()).isEqualTo(500);
+        assertThat(afterSearch.postings()).isEqualTo(1);
+        assertThat(count).isEqualTo(20);
+        assertThat(terms.stream().distinct().count()).isEqualTo(500);
+        assertThat(field).isEqualTo(physical);
+        terms.forEach(term -> assertThat(term.field()).isSameInstanceAs(field));
+      }
+    }
+  }
+
+  @Test
+  public void createQuery_collidingTokenPaths_preservesIndependentWorkerColumns() throws Exception {
+    String prefix = "a".repeat(4094);
+    String first = prefix + "Aa";
+    String second = prefix + "BB";
+    var definition = tokenDefinition(first, second);
+    var factory = tokenFactory(definition);
+    var declarations =
+        new BsonDocument("left", tokenEquals(first, "US"))
+            .append("right", tokenEquals(second, "us"));
+    var fields = ComputedFields.parse(BsonUtils.documentToRaw(declarations));
+    var binding = factory.bindComputed(fields, true, true);
+    var left = tokenTerm(binding, fields, "left");
+    var right = tokenTerm(binding, fields, "right");
+    assertThat(left.field()).isNotEqualTo(right.field());
+    assertThat(left.field().hashCode()).isEqualTo(right.field().hashCode());
+    assertThat(left.bytes()).isEqualTo(right.bytes());
+    var us = new BsonString("Us");
+    var rows =
+        List.of(
+            new BsonDocument(),
+            new BsonDocument(first, us),
+            new BsonDocument(second, us),
+            new BsonDocument(first, us).append(second, us));
+    try (var dir = new ByteBuffersDirectory()) {
+      writeTokenRows(dir, definition, rows);
+      try (var reader = DirectoryReader.open(dir)) {
+        assertThat(reader.leaves()).hasSize(1);
+        var searcher = new IndexSearcher(reader);
+        var worker = binding.currentWorker();
+
+        var leftIds = tokenHits(factory, binding, searcher, "left");
+        var rightIds = tokenHits(factory, binding, searcher, "right");
+        var leftColumn = worker.cachedColumn(left.field());
+        var rightColumn = worker.cachedColumn(right.field());
+
+        assertThat(leftIds).containsExactly(1, 3).inOrder();
+        assertThat(rightIds).containsExactly(2, 3).inOrder();
+        assertThat(leftColumn).isNotNull();
+        assertThat(rightColumn).isNotNull();
+        assertThat(leftColumn).isNotSameInstanceAs(rightColumn);
+        // A value-keyed map still compares long prefixes when different names have equal hashes.
+        assertThat(worker.cachedColumn(new String(left.field().toCharArray()))).isNull();
+        assertThat(worker.cachedColumn(new String(right.field().toCharArray()))).isNull();
+      }
+    }
+  }
+
+  @Test
+  public void createQuery_failedLateTokenSeek_reopensOnlyTheAffectedColumn() throws Exception {
+    var definition = tokenDefinition("Aa", "BB");
+    var factory = tokenFactory(definition);
+    var declarations =
+        new BsonDocument("left", tokenEquals("Aa", "US"))
+            .append("right", tokenEquals("BB", "US"))
+            .append("alias", tokenEquals("BB", "us"))
+            .append("late", tokenEquals("BB", "CA"));
+    var fields = ComputedFields.parse(BsonUtils.documentToRaw(declarations));
+    var binding = factory.bindComputed(fields, true, true);
+    var left = tokenTerm(binding, fields, "left").field();
+    var right = tokenTerm(binding, fields, "right").field();
+    var rows = List.of(BsonDocument.parse("{Aa:'US',BB:'CA'}"), BsonDocument.parse("{BB:'US'}"));
+    try (var dir = new ByteBuffersDirectory()) {
+      writeTokenRows(dir, definition, rows);
+      try (var reader = DirectoryReader.open(dir)) {
+        var leaf =
+            new CountingTokenReader(reader.leaves().getFirst().reader(), List.of(left, right));
+        var searcher = new IndexSearcher(leaf);
+        var worker = binding.currentWorker();
+
+        var leftIds = tokenHits(factory, binding, searcher, "left");
+        var rightIds = tokenHits(factory, binding, searcher, "right");
+        var healthy = worker.cachedColumn(left);
+        var original = worker.cachedColumn(right);
+        var warmed = leaf.snapshot();
+
+        leaf.failNextSeek();
+        var failure =
+            Assert.assertThrows(
+                IOException.class, () -> tokenHits(factory, binding, searcher, "late"));
+        var leftAfterFailure = worker.cachedColumn(left);
+        var rightAfterFailure = worker.cachedColumn(right);
+        var afterFailure = leaf.snapshot();
+        var aliasIds = tokenHits(factory, binding, searcher, "alias");
+        var afterAlias = leaf.snapshot();
+        var reopened = worker.cachedColumn(right);
+        var lateIds = tokenHits(factory, binding, searcher, "late");
+        var afterLate = leaf.snapshot();
+        var retriedLeft = tokenHits(factory, binding, searcher, "left");
+
+        assertThat(leftIds).containsExactly(0);
+        assertThat(rightIds).containsExactly(1);
+        assertThat(healthy).isNotNull();
+        assertThat(original).isNotNull();
+        assertThat(warmed.seeks()).isEqualTo(2);
+        assertThat(failure).hasMessageThat().isEqualTo("failed after token seek");
+        assertThat(rightAfterFailure).isNull();
+        assertThat(leftAfterFailure).isSameInstanceAs(healthy);
+        assertThat(afterFailure.seeks()).isEqualTo(3);
+        assertThat(afterFailure.postings()).isEqualTo(warmed.postings());
+        // The alias must recover US and CA together, before the next query asks for CA.
+        assertThat(aliasIds).containsExactly(1);
+        assertThat(reopened).isNotNull();
+        assertThat(reopened).isNotSameInstanceAs(original);
+        assertThat(afterAlias.seeks()).isEqualTo(5);
+        assertThat(afterAlias.dictionaries()).isEqualTo(afterFailure.dictionaries() + 1);
+        assertThat(afterAlias.postings()).isEqualTo(afterFailure.postings() + 2);
+        assertThat(lateIds).containsExactly(0);
+        assertThat(afterLate).isEqualTo(afterAlias);
+        assertThat(retriedLeft).containsExactly(0);
+        assertThat(worker.cachedColumn(right)).isSameInstanceAs(reopened);
+        assertThat(worker.cachedColumn(left)).isSameInstanceAs(healthy);
+        // Rewinding the healthy column can restart postings without another full seek.
+        assertThat(leaf.seeks).isEqualTo(5);
+      }
+    }
+  }
+
+  @Test
+  public void createQuery_retryMissingToken_resolvesMatchingAliasInTheSameBatch() throws Exception {
+    var definition = tokenDefinition("country");
+    var factory = tokenFactory(definition);
+    var declarations =
+        new BsonDocument("original", tokenEquals("country", "US"))
+            .append("alias", tokenEquals("country", "us"))
+            .append("missing", tokenEquals("country", "MX"));
+    var fields = ComputedFields.parse(BsonUtils.documentToRaw(declarations));
+    var binding = factory.bindComputed(fields, true, true);
+    var column = tokenTerm(binding, fields, "original").field();
+    // MX sorts between two indexed terms, so the failed seek is an in-range miss.
+    var rows = List.of(BsonDocument.parse("{country:'CA'}"), BsonDocument.parse("{country:'US'}"));
+    try (var dir = new ByteBuffersDirectory()) {
+      writeTokenRows(dir, definition, rows);
+      try (var reader = DirectoryReader.open(dir)) {
+        var leaf = new CountingTokenReader(reader.leaves().getFirst().reader(), column);
+        var searcher = new IndexSearcher(leaf);
+        var worker = binding.currentWorker();
+
+        var original = tokenHits(factory, binding, searcher, "original");
+        var warmed = leaf.snapshot();
+
+        leaf.failNextSeek();
+        var failure =
+            Assert.assertThrows(
+                IOException.class, () -> tokenHits(factory, binding, searcher, "missing"));
+        var afterFailure = leaf.snapshot();
+        var evicted = worker.cachedColumn(column);
+        var missing = tokenHits(factory, binding, searcher, "missing");
+        var afterRetry = leaf.snapshot();
+        var recovered = worker.cachedColumn(column);
+        var alias = tokenHits(factory, binding, searcher, "alias");
+        var repeatedMiss = tokenHits(factory, binding, searcher, "missing");
+
+        assertThat(original).containsExactly(1);
+        assertThat(warmed.seeks()).isEqualTo(1);
+        assertThat(failure).hasMessageThat().isEqualTo("failed after token seek");
+        assertThat(afterFailure.seeks()).isEqualTo(2);
+        assertThat(afterFailure.postings()).isEqualTo(warmed.postings());
+        assertThat(evicted).isNull();
+        assertThat(missing).isEmpty();
+        assertThat(recovered).isNotNull();
+        assertThat(afterRetry.seeks()).isEqualTo(4);
+        assertThat(afterRetry.dictionaries()).isEqualTo(afterFailure.dictionaries() + 1);
+        assertThat(afterRetry.postings()).isEqualTo(afterFailure.postings() + 1);
+        assertThat(alias).containsExactly(1);
+        assertThat(repeatedMiss).isEmpty();
+        assertThat(worker.cachedColumn(column)).isSameInstanceAs(recovered);
+        assertThat(leaf.snapshot()).isEqualTo(afterRetry);
+      }
+    }
+  }
+
+  private static Term tokenTerm(ComputedBinding binding, ComputedFields fields, String name) {
+    var match = Iterables.getOnlyElement(fields.tokenMatches(name));
+    return binding.tokenTerms(name).get(match);
+  }
+
+  private static List<Integer> tokenHits(
+      LuceneSearchQueryFactoryDistributor factory,
+      ComputedBinding binding,
+      IndexSearcher searcher,
+      String name)
+      throws Exception {
+    var query =
+        factory.createQuery(
+            OperatorBuilder.equals().path(name).value(true).build(),
+            searcher.getIndexReader(),
+            Optional.empty(),
+            DEFAULT_OPTIONS,
+            Optional.empty(),
+            Optional.of(binding));
+    return Arrays.stream(searcher.search(query, 4).scoreDocs).map(hit -> hit.doc).toList();
+  }
+
+  private static BsonDocument tokenEquals(String path, String literal) {
+    return new BsonDocument(
+        "$eq", new BsonArray(List.of(new BsonString("$" + path), new BsonString(literal))));
+  }
+
+  private static BsonDocument tokenDefinition(String... paths) {
+    var fields = new BsonDocument();
+    for (String path : paths) {
+      fields.put(path, BsonDocument.parse("{type:'token',normalizer:'lowercase'}"));
+    }
+    var definition = SearchIndexDefinitionBuilder.VALID_INDEX.toBson();
+    definition.put("mappings", new BsonDocument("fields", fields));
+    return definition;
+  }
+
+  private static void writeTokenRows(
+      Directory dir, BsonDocument definition, List<BsonDocument> rows) throws Exception {
+    var index = SearchIndexDefinition.fromBson(definition);
+    try (var analyzer = LuceneAnalyzer.indexAnalyzer(index, AnalyzerRegistryBuilder.empty());
+        var writer = new IndexWriter(dir, new IndexWriterConfig(analyzer))) {
+      var policy =
+          DefaultIndexingPolicy.create(
+              analyzer,
+              index.createFieldDefinitionResolver(IndexFormatVersion.CURRENT),
+              new IndexMetricsUpdater.IndexingMetricsUpdater(
+                  SearchIndex.mockMetricsFactory(), IndexDefinition.Type.SEARCH),
+              FeatureFlags.withQueryFeaturesEnabled());
+      for (int i = 0; i < rows.size(); i++) {
+        var id = new BsonInt32(i);
+        var source = new BsonDocument("_id", id);
+        source.putAll(rows.get(i));
+        var block = policy.createBuilder(LuceneDocumentIdEncoder.encodeDocumentId(id));
+        BsonDocumentProcessor.process(BsonUtils.documentToRaw(source), block);
+        writer.addDocuments(block.buildBlock());
+      }
+    }
+  }
+
+  @Test
+  public void createQuery_manyTokenColumnsWithAbsentTerms_boundsDictionaryReaders()
+      throws Exception {
+    assertTokenColumns(500, "missing", 0);
+  }
+
+  @Test
+  public void createQuery_manyTokenColumnsWithHits_boundsDictionaryReaders() throws Exception {
+    assertTokenColumns(500, "match", 500);
+  }
+
+  @Test
+  public void createQuery_singleTokenColumnWithHits_boundsDictionaryReaders() throws Exception {
+    assertTokenColumns(1, "match", 1);
+  }
+
+  private static void assertTokenColumns(int columns, String literal, int present)
+      throws Exception {
+    var mappings = new BsonDocument();
+    var choices = new BsonArray();
+    var first = new Document();
+    var lastColumnOnly = new Document();
+    var all = new Document();
+    for (int i = 0; i < columns; i++) {
+      String name = "label" + i;
+      mappings.put(name, BsonDocument.parse("{type:'token'}"));
+      choices.add(BsonDocument.parse("{$eq:['$" + name + "','" + literal + "']}"));
+      var field =
+          FieldName.TypeField.TOKEN.getLuceneFieldName(FieldPath.parse(name), Optional.empty());
+      // Seek between real values, so a miss must consult the dictionary too.
+      addToken(first, field, "a".repeat(8000), true);
+      addToken(first, field, "z", true);
+      addToken(all, field, "match", true);
+      if (i == columns - 1) {
+        addToken(lastColumnOnly, field, "match", true);
+      }
+    }
+    var stage =
+        BsonDocument.parse("{equals:{path:'matched',value:false}}")
+            .append(
+                "computedFields", new BsonDocument("matched", new BsonDocument("$or", choices)));
+    var definition = SearchIndexDefinitionBuilder.VALID_INDEX.toBson();
+    definition.put("mappings", new BsonDocument("fields", mappings));
+    var factory = tokenFactory(definition);
+    var parsed =
+        (OperatorQuery)
+            SearchQuery.fromBson(
+                stage, DEFAULT_OPTIONS, new SearchQueryParseOptions(false, false, true, true));
+    var binding = factory.bindComputed(parsed.computedFields().orElseThrow(), true, true);
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      writer.addDocument(first);
+      writer.addDocument(lastColumnOnly);
+      writer.addDocument(all);
+      writer.addDocument(new Document());
+      try (var reader = DirectoryReader.open(writer)) {
+        assertThat(reader.leaves()).hasSize(1);
+        var leaf = new CountingTokenReader(reader.leaves().getFirst().reader());
+        var searcher = new IndexSearcher(leaf);
+        var query =
+            factory.createQuery(
+                parsed.operator(),
+                leaf,
+                parsed.returnScope(),
+                DEFAULT_OPTIONS,
+                Optional.empty(),
+                Optional.of(binding));
+
+        var expected = present == 0 ? List.of(0, 1, 2, 3) : List.of(0, 3);
+
+        var hits = searcher.search(query, 4).scoreDocs;
+        var afterSearch = leaf.snapshot();
+        int count = searcher.count(query);
+
+        assertThat(Arrays.stream(hits).map(hit -> hit.doc).toList())
+            .containsExactlyElementsIn(expected)
+            .inOrder();
+        assertThat(hits[0].score).isEqualTo(1f);
+        assertThat(afterSearch.opens()).isEqualTo(0);
+        assertThat(afterSearch.seeks()).isEqualTo(columns);
+        assertThat(afterSearch.dictionaries()).isEqualTo(columns);
+        assertThat(afterSearch.postings()).isEqualTo(present);
+        assertThat(count).isEqualTo(expected.size());
+        assertThat(leaf.opens).isEqualTo(0);
+        assertThat(leaf.seeks).isAtMost(2 * columns);
+        assertThat(leaf.postings).isAtMost(2 * present);
+      }
+    }
+  }
+
+  private static void addToken(Document doc, String field, String token, boolean indexed) {
+    doc.add(new SortedSetDocValuesField(field, new BytesRef(token)));
+    if (indexed) {
+      doc.add(new StringField(field, token, Field.Store.NO));
+    }
+  }
+
+  @Test
+  public void createSort_computedTokenKeys_shareReaderWithPredicateAcrossPages() throws Exception {
+    withTokenQuery(
+        tokenSortStage(),
+        (reader, searcher, query, sort) -> {
+          var first = searcher.search(query, 1, sort.orElseThrow()).scoreDocs;
+          var afterFirst = reader.snapshot();
+          var next = searcher.searchAfter(first[0], query, 1, sort.orElseThrow()).scoreDocs;
+          var afterNext = reader.snapshot();
+
+          assertThat(first).hasLength(1);
+          assertThat(first[0].doc).isEqualTo(1);
+          assertThat(((FieldDoc) first[0]).fields)
+              .asList()
+              .containsExactlyElementsIn(Collections.nCopies(16, new BsonInt64(1)));
+          assertTokenWork(afterFirst, 1, 16, 144);
+          assertThat(next).hasLength(1);
+          assertThat(next[0].doc).isEqualTo(0);
+          assertThat(((FieldDoc) next[0]).fields)
+              .asList()
+              .containsExactlyElementsIn(Collections.nCopies(16, new BsonInt64(0)));
+          assertTokenWork(afterNext, 2, 32, 288);
+        });
+  }
+
+  private static BsonDocument tokenSortStage() {
+    var fields = new BsonDocument();
+    var keys = new BsonDocument();
+    for (int i = 0; i < 16; i++) {
+      fields.put("k" + i, BsonDocument.parse("{$cond:[{$eq:['$labels','z" + i + "']},1,0]}"));
+      keys.put("k" + i, new BsonInt32(-1));
+    }
+    return BsonDocument.parse("{exists:{path:'k0'}}")
+        .append("computedFields", fields)
+        .append("sort", keys);
+  }
+
+  private static BsonDocument tokenDeclarations(IntFunction<String> literal) {
+    var fields = new BsonDocument();
+    for (int i = 0; i < 32; i++) {
+      fields.put("f" + i, BsonDocument.parse("{$eq:['$labels','" + literal.apply(i) + "']}"));
+    }
+    return fields;
+  }
+
+  private static BsonDocument tokenClauses(IntFunction<String> literal) {
+    var clauses = new BsonArray();
+    for (int i = 0; i < 32; i++) {
+      clauses.add(BsonDocument.parse("{equals:{path:'f" + i + "',value:true}}"));
+    }
+    return new BsonDocument("compound", new BsonDocument("should", clauses))
+        .append("computedFields", tokenDeclarations(literal));
+  }
+
+  private static void assertTokenQuery(BsonDocument stage, float score, int terms, int visits)
+      throws Exception {
+    withTokenQuery(
+        stage,
+        (reader, searcher, query, sort) -> {
+          var hits = searcher.search(query, 2).scoreDocs;
+          var afterSearch = reader.snapshot();
+          int count = searcher.count(query);
+          var afterCount = reader.snapshot();
+
+          assertThat(hits).hasLength(1);
+          assertThat(hits[0].doc).isEqualTo(1);
+          assertThat(hits[0].score).isEqualTo(score);
+          assertTokenWork(afterSearch, 1, terms, visits);
+          assertThat(count).isEqualTo(1);
+          assertTokenWork(afterCount, 2, 2 * terms, 2 * visits);
+        });
+  }
+
+  private static void assertTokenWork(
+      CountingTokenReader.Work actual, int opens, int lookups, int visits) {
+    var work = assertWithMessage("Token work across consumers %s", actual);
+    work.that(actual.opens()).isAtMost(opens);
+    work.that(actual.lookups() + actual.seeks()).isAtMost(lookups);
+    work.that(actual.dictionaries()).isAtMost(opens * 2);
+    work.that(actual.postings()).isAtMost(lookups);
+    work.that(actual.visits()).isAtMost(visits);
+  }
+
+  @FunctionalInterface
+  private interface TokenCheck {
+    void run(CountingTokenReader reader, IndexSearcher searcher, Query query, Optional<Sort> sort)
+        throws Exception;
+  }
+
+  private static LuceneSearchQueryFactoryDistributor tokenFactory(BsonDocument definition)
+      throws Exception {
+    return LuceneSearchQueryFactoryDistributor.create(
+        SearchIndexDefinition.fromBson(definition),
+        IndexFormatVersion.CURRENT,
+        AnalyzerRegistryBuilder.empty(),
+        SynonymRegistryBuilder.empty(),
+        queryMetrics(),
+        false,
+        FeatureFlags.withQueryFeaturesEnabled());
+  }
+
+  private static void withTokenQuery(BsonDocument stage, TokenCheck check) throws Exception {
+    withTokenQuery(stage, false, check);
+    withTokenQuery(stage, true, check);
+  }
+
+  private static void withTokenQuery(BsonDocument stage, boolean indexed, TokenCheck check)
+      throws Exception {
+    var definition = SearchIndexDefinitionBuilder.VALID_INDEX.toBson();
+    definition.put(
+        "mappings", BsonDocument.parse("{fields:{labels:{type:'token',normalizer:'lowercase'}}}"));
+    var factory = tokenFactory(definition);
+    var parsed =
+        (OperatorQuery)
+            SearchQuery.fromBson(
+                stage, DEFAULT_OPTIONS, new SearchQueryParseOptions(false, false, true, true));
+    var binding =
+        Optional.of(factory.bindComputed(parsed.computedFields().orElseThrow(), true, true));
+    var field =
+        FieldName.TypeField.TOKEN.getLuceneFieldName(FieldPath.parse("labels"), Optional.empty());
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      // Long labels make each duplicate dictionary buffer expensive, even on an absent term.
+      var first = new Document();
+      for (int i = 0; i < 128; i++) {
+        addToken(first, field, "a" + i + "x".repeat(7996), indexed);
+      }
+      var second = new Document();
+      for (int i = 0; i < 16; i++) {
+        addToken(second, field, "z" + i, indexed);
+      }
+      writer.addDocument(first);
+      writer.addDocument(second);
+      try (var reader = DirectoryReader.open(writer)) {
+        var leaf = new CountingTokenReader(reader.leaves().getFirst().reader());
+        var searcher = new IndexSearcher(leaf);
+        var query =
+            factory.createQuery(
+                parsed.operator(),
+                leaf,
+                parsed.returnScope(),
+                DEFAULT_OPTIONS,
+                Optional.empty(),
+                binding);
+        var sort =
+            factory.createSort(
+                parsed.sortSpec(),
+                Optional.empty(),
+                FieldToSortableTypesMapping.create(leaf),
+                parsed.returnScope(),
+                DEFAULT_OPTIONS,
+                Optional.empty(),
+                false,
+                leaf,
+                true,
+                binding);
+        check.run(leaf, searcher, query, sort);
+      }
+    }
   }
 
   @Test

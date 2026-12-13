@@ -25,6 +25,33 @@ import org.junit.Test;
 
 public class WrappedExplainWeightTest {
   @Test
+  public void explain_ordinaryReadFailure_keepsNoMatchPlaceholder() throws IOException {
+    var query = new TermQuery(new Term("tag", "ready"));
+    var weight =
+        new MockWeight(null, null, query) {
+          @Override
+          public Explanation explain(LeafReaderContext context, int doc) throws IOException {
+            throw new IOException("transient read failure");
+          }
+        };
+
+    var actual = new WrappedExplainWeight(weight).explain(null, 0);
+
+    assertThat(actual)
+        .isEqualTo(Explanation.noMatch("Could not generate explanation on query " + query));
+  }
+
+  @Test
+  public void explain_unconfirmedTarget_keepsGenuineMiss() throws IOException {
+    var query = new TermQuery(new Term("tag", "ready"));
+    var weight = new MockWeight(Explanation.match(5f, "other document"), null, query);
+
+    var actual = new WrappedExplainWeight(weight, true).explain(null, 0);
+
+    assertThat(actual).isEqualTo(Explanation.noMatch(query.toString()));
+  }
+
+  @Test
   public void testNullScorerProducesNoMatchExplanation() throws IOException {
     Query query = mock(Query.class);
     when(query.toString()).thenReturn("my-query");

@@ -85,14 +85,16 @@ public class WrappedExplainWeight extends Weight {
 
   @Override
   public Explanation explain(LeafReaderContext context, int doc) throws IOException {
+    if (this.confirmTarget) {
+      // A native block join can seek into the next parent when explaining a miss.
+      // Confirm this document before asking it to explain the parent or any of its children.
+      // Let I/O failures reach the score manager. Treating a failed computed clause as a
+      // miss can silently drop its contribution from a parent explanation.
+      var target = scorerOnDoc(context, doc);
+      if (target == null) return Explanation.noMatch(this.parentQuery.toString());
+      return checkedExplanation(rewriteExplanation(context, doc), target);
+    }
     try {
-      if (this.confirmTarget) {
-        // A native block join can seek into the next parent when explaining a miss.
-        // Confirm this document before asking it to explain the parent or any of its children.
-        var target = scorerOnDoc(context, doc);
-        if (target == null) return Explanation.noMatch(this.parentQuery.toString());
-        return checkedExplanation(rewriteExplanation(context, doc), target);
-      }
       return checkedExplanation(rewriteExplanation(context, doc), scorerOnDoc(context, doc));
     } catch (IOException ignored) {
       return Explanation.noMatch(

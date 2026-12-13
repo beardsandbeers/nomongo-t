@@ -647,9 +647,8 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
     if (query.computedFields().isEmpty() || query.computedFields().get().names().isEmpty())
       return Optional.empty();
     var fields =
-        new ComputedBinding(
+        this.queryFactory.bindComputed(
             query.computedFields().get(),
-            this.indexDefinition,
             this.dynamicFeatureFlagRegistry.evaluateClusterInvariant(
                 DynamicFeatureFlags.COMPUTED_FIELD_PRUNING),
             this.dynamicFeatureFlagRegistry.evaluateClusterInvariant(

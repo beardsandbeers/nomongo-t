@@ -16,18 +16,74 @@ Write expressions using MQL syntax. `"$fieldName"` reads a field, including dott
 | --- | --- |
 | Math | `$add`, `$subtract`, `$multiply`, `$divide` on BSON int32, int64 and double. Integral overflow widens to int64 and then double. Division returns double. Decimal128 literals and evaluated Decimal128 inputs raise a query error. |
 | Date arithmetic | Add milliseconds to a date, subtract milliseconds from a date, or subtract two dates to get a signed 64-bit millisecond difference using Java long subtraction. Use `$add` and `$subtract`. |
-| Conditions | Compare numbers with numbers or dates with dates using `$eq`, `$ne`, `$lt`, `$lte`, `$gt` and `$gte`. Combine predicates with `$and` or `$or`. Use `$cond` to select a branch. |
+| Conditions | Compare numbers with numbers or dates with dates using `$eq`, `$ne`, `$lt`, `$lte`, `$gt` and `$gte`. Compare a `token` path and a string literal with `$eq` or `$ne`. Combine predicates with `$and` or `$or`. Use `$cond` to select a branch. |
 | Fallback | `{ $ifNull: ["$observed", "$scheduled", 0] }` returns the first non-nullish value. Missing fields take the fallback. Zero is a valid observation. |
 
 Conditions produce booleans. A computed range or sort consumes a number or a date. A missing or null result fails a numeric or date range. Sorting uses Search’s normal missing-value order and honors the existing `noData` option. An unsupported operand or division by zero in an evaluated branch raises an error. Use `$cond` to guard the operation. [MongoDB expressions](https://www.mongodb.com/docs/manual/reference/mql/expressions/) · [Date addition](https://www.mongodb.com/docs/manual/reference/operator/aggregation/add/) · [Date subtraction](https://www.mongodb.com/docs/manual/reference/operator/aggregation/subtract/)
 
 Keep arithmetic evaluation in operand order. In a MongoDB 8.2.1 aggregation probe, adding a missing operand returned BSON null, overflowing an int64 addition produced a double, and adding two successive 0.6 ms operands to an initial date advanced it by 2 ms. Reassociating that expression would change the result. Test range rewrites and cached evaluations at these boundaries. Validate the structure and dependencies of both `$cond` branches, then evaluate only the chosen branch for a document. This last rule is an explicit Search guarantee. MongoDB 8.2.1 successfully guarded a document-dependent division but raised an optimization-time error for a constant division by zero in an unselected branch. The Search constant folder must preserve its branch guarantee. [MongoDB addition and rounding](https://www.mongodb.com/docs/manual/reference/operator/aggregation/add/)
 
+### Resolve declaration references once
+
+[ComputedFields](../src/main/java/com/xgen/mongot/index/query/ComputedFields.java) resolves each ordinary `$path` to one evaluator per parse. A forward reference and its later declaration share that evaluator. A path without a declaration reads the physical input when reached. The dependency list, single-input cache and stored-input callback all receive the same path instance. External callers can still select a declaration with any equal string.
+
+Each evaluation memoizes reached references by evaluator identity. Sharing name strings alone still requires comparing different names that have equal hashes. Keep document values out of the compiled graph and preserve lazy branches. Indexed token comparisons use their own keys because scope and normalization depend on the mapping.
+
+[ComputedBinding](../src/main/java/com/xgen/mongot/index/lucene/query/ComputedBinding.java) resolves the output, scope-specific terms, collection ID eligibility, cache input and cost when constructing a predicate or sort key. Score details can reopen a scorer for each hit. Reuse this metadata across scorers, while keeping source reads, term registration and constant folding at their existing execution points.
+
+For performance checks, vary declaration names separately from token paths and literals. Compare 500 inline comparisons with 500 named comparisons referenced by one `$or`. Use short names, 4,096-character names with a common prefix and names with identical Java hashes. Also request score details for one long output among 499 unused declarations. Measure parsing, binding, collection and replay separately. Verify IDs and scores in each case.
+
+### Indexed token conditions
+
+For `{ $eq: ["$country", "US"] }`, bind the path in the declaration's document scope and normalize the literal with the Search `equals` analyzer. Either operand order works. Resolve the normalized term separately for each leaf. Any matching indexed token makes `$eq` true, including a match in an array. A missing token column or a document with no tokens yields false. `$ne` negates that result. The indexed comparison works independently of `storedSource`. [Example](computed-search-fields.md#branch-on-an-indexed-string)
+
+Resolve shadowing when the mapping is available. If `items` is indexed as both `document` and `embeddedDocuments`, the root and child versions of `items.country` can have different normalizers. A computed declaration in the child scope hides only the child column. A root condition still requires its own indexed token column.
+
+Track token tests separately from BSON reads. A leaf without stored source can still contain matching tokens. A formula that also reads a stored scalar can produce different answers for the same scalar, so the single-input cache and collection ID rewrite exclude such formulas.
+
+#### Bound the work across predicates and sort keys
+
+The [compiler](../src/main/java/com/xgen/mongot/index/query/ComputedFields.java) shares an exact path and literal pair within one parse. The expression and its dependency set must refer to the same object. Each scope resolves these keys by identity so candidates with long common-prefix literals avoid repeated string comparisons. A second level of sharing happens after scope selection and normalization.
+
+[ComputedBinding](../src/main/java/com/xgen/mongot/index/lucene/query/ComputedBinding.java) validates every declaration. It registers the token terms of expressions requested by scorers and collectors, following references to other declarations. Registration happens before handing work to another thread. Unused declarations require no leaf dictionary lookups.
+
+Within a binding, equivalent normalized literals on the same physical field share a term. Different terms on that field still share one complete Lucene field name, including the embedded owner. [Worker column lookup](computed-token-column-lookup-plan.md) uses that name by identity. This avoids comparing long names per candidate even when different fields have the same Java hash. Keep these changes together. Identity lookup with separate name instances would open multiple readers and resolve the same active terms repeatedly.
+
+[ComputedTokenLookup](../src/main/java/com/xgen/mongot/index/lucene/query/ComputedTokenLookup.java) belongs to one worker, its current leaf and one physical column. Switching leaves discards the worker's column state. [Token ingestion](../src/main/java/com/xgen/mongot/index/lucene/document/single/IndexableFieldFactory.java) writes the same normalized bytes to exact postings and sorted-set doc values. Use postings for indexed columns. Opening a doc-values reader per column can retain a large dictionary buffer for every column even when every literal misses.
+
+Resolve each batch of active terms in sorted order with one temporary dictionary iterator per column. Discard that iterator after the batch because even an unsuccessful seek can load a large block of labels. Cache misses and save each hit's term state and postings position. Cancellation leaves complete entries available to a retry. Late readers only resolve new terms.
+
+If a token read fails and score replay can continue, [discard the failed column](computed-token-execution-plan.md#recover-after-an-iterator-moves) on that worker. The reader may already have advanced when it throws. The next consumer reopens the column from the binding's registered terms. Other columns and stored fields remain available, and a cooperative cancellation check preserves the completed dictionary entries.
+
+A sparse posting can skip ahead of the requested document. Remember the beginning of that gap, so probes inside it do not restart the iterator. Each matching term has its own forward position and can acquire a trailing position and a third position for deeper rewinds. Trailing consumers remember answers for a 64-document window per term. On a rewind outside that window, restore only the affected term from its saved state. An iterator used for restores never performs a full dictionary search. Switching terms during a child sort therefore preserves progress on each one.
+
+The 2,048-node expression limit allows at most 682 distinct token comparisons. Retained posting positions scale with matching normalized terms and live workers. Indexed columns retain no doc-values readers. For readers exposing only doc values, the compatibility path merges sorted target ordinals with each document's ordinals. It keeps at most two readers per worker, leaf and column. The repository's token writers always emit postings.
+
+#### Score details across leaves
+
+[Score details](../src/main/java/com/xgen/mongot/index/lucene/LuceneScoreDetailsManager.java) can revisit every winning document. When a predicate in the rewritten query depends on a token comparison, including through an alias, explain the batch in global Lucene document order. Retain the current thread's worker for each participating binding during the batch. Individual explanations release their accessors and the weak worker map alone cannot ensure reuse. Already ordered batches need no permutation.
+
+Write each explanation to its original hit slot. Highlights, projections, shard sort keys and continuation tokens all depend on the original order. Preserve the existing fallback and retry order when initial query preparation fails. Physical-only queries, numeric predicates, a token used only for sorting, and open-ended vector streams keep their existing replay paths. See the [implementation and verification notes](computed-token-execution-plan.md) and [two-leaf regression](../src/test/unit/java/com/xgen/mongot/index/lucene/LuceneScoreDetailsManagerTest.java).
+
+If a computed predicate encounters a read error during explanation, [preserve the collected score](computed-token-execution-plan.md#handle-failures-during-score-replay) and omit the incomplete detail tree for that hit. Genuine misses remain misses. Poll cancellation after failed preparation and before each explanation, including after a retry in the original hit order.
+
+#### Regression checks
+
+The [query tests](../src/test/unit/java/com/xgen/mongot/index/lucene/query/LuceneSearchQueryFactoryDistributorTest.java) vary physical columns, literals and sibling clauses separately. Check hits, scores, count and paging together with reader opens, term seeks and postings starts. The [accessor and child sort tests](../src/test/unit/java/com/xgen/mongot/index/lucene/query/ComputedBindingTest.java) combine alternating terms, multiple columns, sparse and dense hits, and child blocks wider than the cache. See also [ordinal joins](join-design-guide.md) and [sparse counts](sparse-term-in-count-plan.md).
+
+| One-leaf fixture | Earlier implementation | Indexed postings |
+| --- | --- | --- |
+| 500 sibling predicates on 500 distinct literals in one field | 250,000 dictionary lookups across scorers | 500 term seeks |
+| One `$or` over 500 fields, 128 documents, 8,000-byte labels in the first 64 documents | About 253 MiB retained with the scorer live, even on a miss | About 0.2 MiB for misses and 1.9 MiB for hits |
+| Four computed sort keys with a computed child filter, two alternating terms, six parents with 257 children each | 9,192 postings starts | 4 postings starts |
+
+Heap figures measure retained memory after garbage collection. Temporary dictionary decoding still costs work and allocations. The exact number of postings starts depends on the gaps between matching documents.
+
 ### Nested objects
 
 Evaluate each computed field against the document in the consuming operator’s scope. At the top level this is the root document. Split a dotted path into object keys and walk the stored BSON. For `{ window: { capacity: 24, reserved: 17 } }`, the expression `{ $subtract: ["$window.capacity", "$window.reserved"] }` returns `7`. Nested expressions and references to other computed fields inherit that scope.
 
-A missing key, or a null or scalar parent before the end of the path, yields missing. An explicitly null leaf yields null. Either can use an `$ifNull` fallback. If an evaluated path encounters an array anywhere, even a one-element array, report an unsupported-array error with the path. This keeps v1 scalar and prevents combining values from different array elements. A doc-values optimization needs evidence that it preserves these object boundaries and array errors; otherwise read the stored BSON. MongoDB aggregation can traverse arrays, which is outside this first version. [MongoDB field paths](https://www.mongodb.com/docs/manual/core/field-paths/)
+A missing key, or a null or scalar parent before the end of the path, yields missing. An explicitly null leaf yields null. Either can use an `$ifNull` fallback. If a stored BSON read encounters an array anywhere, even a one-element array, report an unsupported-array error with the path. This keeps stored operands scalar and prevents combining values from different array elements. [MongoDB field paths](https://www.mongodb.com/docs/manual/core/field-paths/)
 
 ### Fields mapped as `embeddedDocuments`
 
@@ -143,11 +199,11 @@ These rules apply to indexed fields even when a query also declares computed fie
 
 ## Execution
 
-Register the declared paths with the query’s field resolver before clause validation. Resolve each path in its document scope to either an indexed field or an expression-backed field. Bind the expression once, require its underlying document inputs in that scope’s `storedSource`, and evaluate on demand. All consumers use the ordinary field’s rules for matching, presence, scoring, sort order and BSON sort keys. Filtering happens before counts and top hits.
+Register the declared paths with the query’s field resolver before clause validation. Resolve each path in its document scope to either an indexed field or an expression-backed field. Bind the expression once, require its BSON inputs in that scope’s `storedSource`, and evaluate on demand. All consumers use the ordinary field’s rules for matching, presence, scoring, sort order and BSON sort keys. Filtering happens before counts and top hits.
 
 Use the owner’s `isStored` check for a source operand. In a projection that includes only `window.opens`, `isPathToStored(window)` is true because ingestion must descend through the parent, while `isStored(window)` is false. Accept a constant-only expression without stored source. Read a covered source operand regardless of `returnStoredSource`. The existing metric fetcher has a different contract for an array encountered along a dotted path and can silently return missing. Share BSON decoding while keeping v1’s array error. [StoredSourceDefinition](../src/main/java/com/xgen/mongot/index/definition/StoredSourceDefinition.java) · [FieldValueFetcher](../src/main/java/com/xgen/mongot/index/query/aggregation/FieldValueFetcher.java)
 
-Expose a request-local value reader for each expression. Give each scorer or collector its own iterator for the leaf, keyed by leaf-local doc ID. Accessors on a worker share one stored-field decoder for its current leaf. This bounds decoder allocation when `first` or `last` creates a comparator for each bucket. A Lucene `NumericDocValues` adapter works for a known, losslessly encoded 64-bit value, such as a date in milliseconds. Use the typed BSON value for mixed results and consumers that distinguish explicit null from missing. Keep virtual names out of the shared reader’s `FieldInfos`. [Lucene NumericDocValues](https://lucene.apache.org/core/10_4_0/core/org/apache/lucene/index/NumericDocValues.html)
+Expose a request-local value reader for each expression. Give each scorer or collector its own logical position and last result, keyed by leaf-local doc ID. Accessors on a worker share one stored-field decoder for its current leaf. This bounds decoder allocation when `first` or `last` creates a comparator for each bucket. A Lucene `NumericDocValues` adapter works for a known, losslessly encoded 64-bit value, such as a date in milliseconds. Use the typed BSON value for mixed results and consumers that distinguish explicit null from missing. Keep virtual names out of the shared reader’s `FieldInfos`. [Lucene NumericDocValues](https://lucene.apache.org/core/10_4_0/core/org/apache/lucene/index/NumericDocValues.html)
 
 A Lucene point query needs a physical point index. For a virtual range, expose a `TwoPhaseIterator` on the scorer. Its approximation yields a superset of candidate IDs in the bound scope. Its `matches()` confirms the computed predicate for the current candidate, and `matchCost()` estimates that work so Lucene can order conjunctions. An exact rewrite onto indexed inputs can use their physical points. Preserve numeric precision and the BSON Date type through collection, merge and pagination. [Lucene TwoPhaseIterator](https://lucene.apache.org/core/10_4_0/core/org/apache/lucene/search/TwoPhaseIterator.html) · [Numeric range factory](../src/main/java/com/xgen/mongot/index/lucene/query/NumericRangeQueryFactory.java) · [Date range factory](../src/main/java/com/xgen/mongot/index/lucene/query/DateRangeQueryFactory.java)
 

@@ -5,9 +5,11 @@ you can find pickup windows with at least seven free places and show the ones wi
 space first. The index stores capacity and reservations. You can change the formula at query
 time without writing an `available` field to every document.
 
-**Availability.** Available in release `0.14.0` and later. Follow the
-[Docker quick start](../README.md#quick-start) to run the published image. For a rolling
-upgrade, wait until all serving Search nodes support `computedFields` before using it.
+**Availability.** Release `0.14.0` introduced `computedFields`. Follow the
+[Docker quick start](../README.md#quick-start) to run the published image.
+[Indexed string comparisons](#branch-on-an-indexed-string) require a newer build.
+During a rolling upgrade, wait until every serving Search node supports the expressions
+in your query.
 
 ## Try it with the standalone Python client
 
@@ -118,6 +120,7 @@ db.windows.aggregate([{ $searchMeta: { ...selection, count: { type: "total" } } 
 | Arithmetic | `$add`, `$subtract`, `$multiply`, `$divide` | `{ $multiply: ["$unitPrice", "$quantity"] }` |
 | Date arithmetic | Add or subtract milliseconds, or subtract two dates to get milliseconds | `{ $add: ["$opensAt", 720000] }` |
 | Comparison | `$eq`, `$ne`, `$lt`, `$lte`, `$gt`, `$gte` | `{ $gte: ["$available", 7] }` |
+| Token equality | `$eq` or `$ne` with a `token` field and a string literal, in either order | `{ $eq: ["$country", "US"] }` |
 | Logic | `$and`, `$or` | `{ $and: ["$isOpen", "$hasSpace"] }` |
 | Conditional | `$cond: [test, then, else]` or `$cond: {if, then, else}` | `{ $cond: [{ $gt: ["$capacity", 0] }, { $divide: ["$booked", "$capacity"] }, 0] }` |
 | Fallback | `$ifNull` selects the first non-null, non-missing value, then the final fallback | `{ $ifNull: ["$reserved", "$estimate", 0] }` |
@@ -125,6 +128,33 @@ db.windows.aggregate([{ $searchMeta: { ...selection, count: { type: "total" } } 
 Use BSON int32, int64, double, date, boolean, or null literals. Division returns a double.
 Only the selected branch of `$cond` runs, so it can guard against division by zero.
 An evaluated division by zero or unsupported value such as Decimal128 raises a query error.
+
+### Branch on an indexed string
+
+The `0.14.0` image rejects string literals in computed comparisons. Use a
+[source build](../README.md#build-from-source) for this example.
+
+With `country` mapped as `{ type: "token" }`, this query sorts US documents first.
+It works with `storedSource: false`.
+
+```javascript
+{
+  computedFields: {
+    priority: { $cond: [{ $eq: ["$country", "US"] }, 1, 0] }
+  },
+  range: { path: "priority", gte: 0 },
+  sort: { priority: -1 }
+}
+```
+
+The comparison uses the same indexed values and normalizer as Search `equals`, even when
+`country` is also stored. With `normalizer: "lowercase"`, both `"us"` and `"US"` match.
+For an array, any matching token makes `$eq` true. A missing field, null, or an empty array
+makes it false. `$ne` reverses the result. A string starting with `$` is a field reference.
+
+If a token path is indexed in both the root document and an embedded document, each
+formula uses the token values and normalizer in its own scope. Declaring a computed
+field in the embedded document leaves the root token available to root formulas.
 
 ### Where you can use the result
 
@@ -140,12 +170,13 @@ An evaluated division by zero or unsupported value such as Decimal128 raises a q
 
 ### Stored inputs and document scope
 
-Include every stored input in the index's `storedSource` or set `storedSource: true`.
-An indexed field alone does not provide the original BSON value. If you add stored inputs
+For expressions that read BSON values, include those inputs in the index's `storedSource`
+or set `storedSource: true`. For example, a condition on an indexed country can choose
+between two prices from `storedSource`. If you add stored inputs
 to a standalone index, [reingest the affected documents](standalone-mongot.md#mapping-changes-and-index-lifecycle).
 
-Use dotted references such as `"$window.capacity"` for nested objects. Expressions cannot
-traverse arrays. For an array of objects mapped as `embeddedDocuments`, store the inputs
+Use dotted references such as `"$window.capacity"` for nested objects. Stored BSON reads
+require scalar values. For an array of objects mapped as `embeddedDocuments`, configure the inputs
 on the child mapping, declare a name such as `windows.available`, and filter inside
 `embeddedDocument`. Both inputs must come from the same child. See the
 [complete child mapping and query](computed-search-fields-design.md#fields-mapped-as-embeddeddocuments).

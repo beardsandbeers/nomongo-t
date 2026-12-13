@@ -5377,6 +5377,183 @@ public class StandaloneGrpcServerTest {
           + "NumberLong('9007199254740993'),NumberLong('9007199254740994')]}";
 
   @Test
+  public void search_computedTokenConditionWithoutSource_matchesIndexedEquality() throws Exception {
+    var flags = DynamicFeatureFlagRegistry.communityDefault();
+    flags.updateDynamicFeatureFlags(
+        List.of(
+            enabledFlag(DynamicFeatureFlags.ENABLE_COMPUTED_FIELDS),
+            enabledFlag(DynamicFeatureFlags.COMPUTED_FIELD_PRUNING),
+            enabledFlag(DynamicFeatureFlags.COMPUTED_FIELD_MEMOIZATION)));
+    try (var f =
+        new Fixture(
+            StandaloneConfig.development(data(), 0),
+            new io.grpc.Metadata(),
+            FeatureFlags.communityDefaults(),
+            flags)) {
+      var index =
+          f.create(
+              "country",
+              """
+              {storedSource:false,mappings:{fields:{
+                country:{type:'token',normalizer:'lowercase'},_id:{type:'number'}}}}
+              """);
+      upsertAll(
+          f,
+          index,
+          List.of(
+              "{_id:1,country:'CA'}",
+              "{_id:2,country:'us'}",
+              "{_id:3}",
+              "{_id:4,country:['CA','Us']}",
+              "{_id:5,country:null}"));
+
+      var expected = hitIds(f.query(index, "{equals:{path:'country',value:'US'}}"));
+      var priority =
+          """
+          {computedFields:{priority:{$cond:{if:{$eq:['$country','US']},then:10,else:0}}},
+           range:{path:'priority',gte:0},sort:{priority:-1,_id:1}}
+          """;
+      var other =
+          """
+          {computedFields:{other:{$ne:['US','$country']}},equals:{path:'other',value:true}}
+          """;
+
+      assertThat(expected).containsExactly(2, 4);
+      assertThat(hitIds(f.query(index, priority))).containsExactly(2, 4, 1, 3, 5).inOrder();
+      assertThat(hitIds(f.query(index, other))).containsExactly(1, 3, 5);
+    }
+  }
+
+  @Test
+  public void search_computedTokenAndStoredNumber_evaluatesOnlySelectedBranch() throws Exception {
+    try (var f = new Fixture(data())) {
+      var index =
+          f.create(
+              "delivery",
+              """
+              {storedSource:{include:['price']},mappings:{fields:{
+                address:{type:'document',fields:{country:{type:'token'}}}}}}
+              """);
+      upsertAll(
+          f,
+          index,
+          List.of(
+              "{_id:1,address:{country:'US'},price:2}",
+              "{_id:2,address:{country:'us'},price:0}",
+              "{_id:3,price:0}"));
+
+      var query =
+          """
+          {computedFields:{
+             charge:{$cond:['$domestic',{$divide:[10,'$price']},0]},
+             domestic:{$eq:['$address.country','US']}},
+           range:{path:'charge',gte:5}}
+          """;
+
+      assertThat(hitIds(f.query(index, query))).containsExactly(1);
+    }
+  }
+
+  @Test
+  public void search_computedTokenOnStoredChild_usesChildIndexAndNormalizer() throws Exception {
+    try (var f = new Fixture(data())) {
+      var index =
+          f.create(
+              "offers",
+              """
+              {mappings:{fields:{offers:{type:'embeddedDocuments',storedSource:true,fields:{
+                country:{type:'token',normalizer:'lowercase'},price:{type:'number'}}}}}}
+              """);
+      upsertAll(
+          f,
+          index,
+          List.of(
+              "{_id:1,offers:[{country:'us',price:1},{country:'CA',price:9}]}",
+              "{_id:2,offers:[{country:'us',price:9}]}"));
+
+      var query =
+          """
+          {computedFields:{
+             'offers.cost':{$cond:[{$eq:['$offers.country','US']},'$offers.price',0]}},
+           embeddedDocument:{path:'offers',operator:{range:{path:'offers.cost',gte:5}}}}
+          """;
+
+      assertThat(hitIds(f.query(index, query))).containsExactly(2);
+    }
+  }
+
+  @Test
+  public void search_computedTokenInBothScopes_usesEachScopesNormalizer() throws Exception {
+    try (var f = new Fixture(data())) {
+      var index =
+          f.create(
+              "dual-country",
+              """
+              {storedSource:false,mappings:{fields:{items:[
+                {type:'document',fields:{country:{type:'token',normalizer:'lowercase'}}},
+                {type:'embeddedDocuments',fields:{country:{type:'token'}}}]}}}
+              """);
+      upsertAll(
+          f,
+          index,
+          List.of(
+              "{_id:1,items:[{country:'us'}]}",
+              "{_id:2,items:[{country:'US'}]}",
+              "{_id:3,items:[{country:'CA'}]}"));
+
+      var root = "{equals:{path:'items.country',value:'US'}}";
+      var child = "{embeddedDocument:{path:'items',operator:" + root + "}}";
+      var query =
+          """
+          {computedFields:{
+             priority:{$cond:['$domestic',1,0]},
+             domestic:{$eq:['$items.country','US']},
+             'items.domestic':{$eq:['US','$items.country']}},
+           compound:{filter:[{range:{path:'priority',gte:1}}],
+             mustNot:[{embeddedDocument:{path:'items',
+               operator:{equals:{path:'items.domestic',value:true}}}}]}}
+          """;
+
+      assertThat(hitIds(f.query(index, root))).containsExactly(1, 2);
+      assertThat(hitIds(f.query(index, child))).containsExactly(2);
+      assertThat(hitIds(f.query(index, query))).containsExactly(1);
+    }
+  }
+
+  @Test
+  public void search_computedTokenShadowedInChild_preservesRootToken() throws Exception {
+    try (var f = new Fixture(data())) {
+      var index =
+          f.create(
+              "shadowed-country",
+              """
+              {storedSource:false,mappings:{fields:{items:[
+                {type:'document',fields:{country:{type:'token'}}},
+                {type:'embeddedDocuments',fields:{country:{type:'token'}}}]}}}
+              """);
+      upsertAll(
+          f, index, List.of("{_id:1,items:[{country:'CA'}]}", "{_id:2,items:[{country:'US'}]}"));
+
+      var query =
+          """
+          {computedFields:{'items.country':7,domestic:{$eq:['$items.country','US']}},
+           compound:{filter:[{equals:{path:'domestic',value:true}},
+             {embeddedDocument:{path:'items',operator:{equals:{path:'items.country',value:7}}}}]}}
+          """;
+      var sameScope =
+          """
+          {computedFields:{'items.country':7,'items.domestic':{$eq:['$items.country','US']}},
+           embeddedDocument:{path:'items',operator:{equals:{path:'items.domestic',value:true}}}}
+          """;
+
+      assertThat(assertThrows(StatusRuntimeException.class, () -> f.query(index, sameScope)))
+          .hasMessageThat()
+          .contains("computed field items.country");
+      assertThat(hitIds(f.query(index, query))).containsExactly(2);
+    }
+  }
+
+  @Test
   public void search_mixedZeroEndpoints_preserveDoubleLookupThroughRangeMerge() throws Exception {
     var flags = DynamicFeatureFlagRegistry.communityDefault();
     try (var f =

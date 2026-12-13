@@ -18,6 +18,7 @@ import com.xgen.mongot.index.query.operators.value.Value;
 import com.xgen.mongot.util.FieldPath;
 import java.io.IOException;
 import java.util.Optional;
+import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.document.SortedSetDocValuesField;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.ConstantScoreQuery;
@@ -98,20 +99,20 @@ class EqualsQueryFactory {
   private Query stringQuery(
       StringValue stringValue, FieldPath path, Optional<FieldPath> embeddedRoot)
       throws InvalidQueryException {
-
     var fieldName = FieldName.TypeField.TOKEN.getLuceneFieldName(path, embeddedRoot);
-    var analyzer = this.queryFactoryContext.getTokenFieldAnalyzer();
+    var term =
+        tokenTerm(
+            fieldName, path, stringValue.value(), this.queryFactoryContext.getTokenFieldAnalyzer());
+    var indexQuery = new ConstantScoreQuery(new TermQuery(term));
+    var docValuesQuery = SortedSetDocValuesField.newSlowExactQuery(term.field(), term.bytes());
+    return new IndexOrDocValuesQuery(indexQuery, docValuesQuery);
+  }
 
+  static Term tokenTerm(String fieldName, FieldPath path, String value, Analyzer analyzer)
+      throws InvalidQueryException {
     try {
-      var analyzedToken =
-          new BytesRef(
-              AnalyzedText.applyTokenFieldTypeNormalizer(fieldName, analyzer, stringValue.value()));
-
-      var indexQuery = new ConstantScoreQuery(new TermQuery(new Term(fieldName, analyzedToken)));
-      var docValuesQuery = SortedSetDocValuesField.newSlowExactQuery(fieldName, analyzedToken);
-
-      return new IndexOrDocValuesQuery(indexQuery, docValuesQuery);
-
+      return new Term(
+          fieldName, AnalyzedText.applyTokenFieldTypeNormalizer(fieldName, analyzer, value));
     } catch (InvalidAnalyzerOutputException e) {
       throw new InvalidQueryException(
           String.format("Path '%s' needs to be indexed as token", path));

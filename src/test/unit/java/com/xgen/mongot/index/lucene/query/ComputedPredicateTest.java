@@ -1,6 +1,10 @@
 package com.xgen.mongot.index.lucene.query;
 
 import static com.google.common.truth.Truth.assertThat;
+import static com.xgen.mongot.index.lucene.query.ComputedFieldFixtures.document;
+import static com.xgen.mongot.index.lucene.query.ComputedFieldFixtures.labels;
+import static com.xgen.mongot.index.lucene.query.ComputedFieldFixtures.tagged;
+import static com.xgen.mongot.index.lucene.query.ComputedFieldFixtures.tokenFields;
 import static org.junit.Assert.assertThrows;
 
 import com.sun.management.ThreadMXBean;
@@ -11,7 +15,6 @@ import com.xgen.mongot.index.lucene.explain.explainers.CollectorTimingFeatureExp
 import com.xgen.mongot.index.lucene.explain.explainers.MetadataFeatureExplainer;
 import com.xgen.mongot.index.lucene.explain.profiler.QueryProfiler;
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
-import com.xgen.mongot.index.lucene.field.FieldName;
 import com.xgen.mongot.index.lucene.query.custom.ComputedDisjunction;
 import com.xgen.mongot.index.lucene.query.custom.WrappedQuery;
 import com.xgen.mongot.index.lucene.query.sort.comparator.ScopeFilters;
@@ -28,9 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
-import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
-import org.apache.lucene.document.StoredField;
 import org.apache.lucene.document.StringField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
@@ -57,6 +58,7 @@ import org.apache.lucene.search.join.ToParentBlockJoinQuery;
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.util.BitSet;
 import org.bson.BsonBinary;
+import org.bson.BsonBoolean;
 import org.bson.BsonDateTime;
 import org.bson.BsonDocument;
 import org.bson.BsonInt32;
@@ -66,11 +68,10 @@ import org.bson.RawBsonDocument;
 import org.bson.codecs.BsonDocumentCodec;
 import org.junit.Test;
 import org.mockito.ArgumentMatchers;
+import org.mockito.MockMakers;
 import org.mockito.Mockito;
 
 public class ComputedPredicateTest {
-  private static final String SOURCE = FieldName.StaticField.STORED_SOURCE.getLuceneFieldName();
-
   private static ComputedBinding binding(String declarations, boolean prune, boolean cache)
       throws Exception {
     var definition =
@@ -81,17 +82,47 @@ public class ComputedPredicateTest {
         ComputedFields.parse(BsonDocument.parse(declarations)), definition, prune, cache);
   }
 
-  private static Document document(String state, String source) {
-    var doc = new Document();
-    doc.add(new StringField("state", state, Field.Store.NO));
-    var raw =
-        new RawBsonDocument(BsonDocument.parse(source), new BsonDocumentCodec())
-            .getByteBuffer()
-            .asNIO();
-    byte[] bytes = new byte[raw.remaining()];
-    raw.get(bytes);
-    doc.add(new StoredField(SOURCE, bytes));
-    return doc;
+  @Test
+  public void explain_collidingDeclarationNames_reusesResolvedPredicateAcrossHits()
+      throws Exception {
+    var prefix = "x".repeat(4094);
+    var first = prefix + "Aa";
+    var second = prefix + "BB";
+    var declarations =
+        new BsonDocument(first, BsonDocument.parse("{$eq:['$labels','a0']}"))
+            .append(second, BsonDocument.parse("{$eq:['$labels','b0']}"));
+    var parsed =
+        Mockito.mock(
+            ComputedFields.class,
+            Mockito.withSettings()
+                .mockMaker(MockMakers.INLINE)
+                .spiedInstance(
+                    ComputedFields.parse(
+                        new RawBsonDocument(declarations, new BsonDocumentCodec())))
+                .defaultAnswer(Mockito.CALLS_REAL_METHODS));
+    var fields = tokenFields(parsed);
+    var query =
+        new ComputedPredicate(fields, second, new MatchAllDocsQuery(), BsonBoolean.TRUE::equals);
+    try (var dir = new ByteBuffersDirectory();
+        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
+      writer.addDocument(labels("a", 1));
+      writer.addDocument(labels("b", 1));
+      try (var reader = DirectoryReader.open(writer)) {
+        var searcher = new IndexSearcher(reader);
+        var hits = searcher.search(query, 2);
+        Mockito.clearInvocations(parsed);
+
+        var match = searcher.explain(query, 1);
+        var miss = searcher.explain(query, 0);
+
+        assertThat(hits.scoreDocs).hasLength(1);
+        assertThat(hits.scoreDocs[0].doc).isEqualTo(1);
+        assertThat(match.isMatch()).isTrue();
+        assertThat(miss.isMatch()).isFalse();
+        // Reopening scorers must not consult the name-keyed declaration maps for every hit.
+        Mockito.verifyNoInteractions(parsed);
+      }
+    }
   }
 
   @Test
@@ -846,12 +877,6 @@ public class ComputedPredicateTest {
     }
   }
 
-  private static Document tagged(Term scope, String state, int units) {
-    var result = document(state, "{units:" + units + "}");
-    result.add(new StringField(scope.field(), scope.text(), Field.Store.NO));
-    return result;
-  }
-
   @Test
   public void guardedSourceReadsAndDiscardedCacheBudgets() throws Exception {
     var expr =
@@ -1005,13 +1030,14 @@ public class ComputedPredicateTest {
         var even = new TermQuery(new Term("state", "open"));
         var predicate =
             new ComputedPredicate(fields, "v", even, v -> v.asNumber().intValue() >= 62);
+        var bound = fields.resolve("v");
         assertThat(
                 fields.dictionaryFilter(
-                    "v", reader.leaves().getFirst(), v -> v.asNumber().intValue() >= 62))
+                    bound, reader.leaves().getFirst(), v -> v.asNumber().intValue() >= 62))
             .isPresent();
         assertThat(
                 fields.dictionaryFilter(
-                    "v", reader.leaves().getLast(), v -> v.asNumber().intValue() >= 62))
+                    bound, reader.leaves().getLast(), v -> v.asNumber().intValue() >= 62))
             .isEmpty();
         var hits = new IndexSearcher(reader).search(new BoostQuery(predicate, 5f), 10).scoreDocs;
         assertThat(java.util.Arrays.stream(hits).map(h -> h.doc).toList())

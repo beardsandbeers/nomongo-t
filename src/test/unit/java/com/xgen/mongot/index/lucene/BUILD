@@ -6,6 +6,7 @@ load("//bazel/java:test.bzl", "mongot_java_unit_test_suite")
 mongot_java_unit_test_suite(
     name = "lib",
     exclude_files = [
+        "ComputedTokenReplayFixture.java",
         "VectorIndexingAndQueryingTestHarness.java",
     ],
     resources = True,

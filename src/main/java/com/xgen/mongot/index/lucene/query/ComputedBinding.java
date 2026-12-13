@@ -3,17 +3,26 @@ package com.xgen.mongot.index.lucene.query;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.MapMaker;
 import com.google.errorprone.annotations.Var;
+import com.xgen.mongot.index.analyzer.AnalyzerContainer;
+import com.xgen.mongot.index.analyzer.InvalidAnalyzerDefinitionException;
+import com.xgen.mongot.index.analyzer.definition.NormalizerDefinition;
+import com.xgen.mongot.index.analyzer.wrapper.AnalyzerMapping;
+import com.xgen.mongot.index.definition.FieldDefinition;
 import com.xgen.mongot.index.definition.SearchFieldDefinitionResolver;
 import com.xgen.mongot.index.definition.SearchIndexDefinition;
+import com.xgen.mongot.index.definition.TokenFieldDefinition;
 import com.xgen.mongot.index.lucene.explain.information.SearchExplainInformationBuilder;
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
 import com.xgen.mongot.index.lucene.explain.tracing.FeatureExplainer;
 import com.xgen.mongot.index.lucene.field.FieldName;
+import com.xgen.mongot.index.lucene.query.context.SearchQueryFactoryContext;
 import com.xgen.mongot.index.lucene.query.sort.ComputedSort;
 import com.xgen.mongot.index.lucene.query.sort.comparator.ScopeFilters;
 import com.xgen.mongot.index.lucene.query.sort.mixed.SortUtil;
 import com.xgen.mongot.index.lucene.query.util.BooleanComposer;
 import com.xgen.mongot.index.query.ComputedFields;
+import com.xgen.mongot.index.query.ComputedFields.Evaluator;
+import com.xgen.mongot.index.query.ComputedFields.TokenMatch;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.operators.CompoundOperator;
 import com.xgen.mongot.index.query.operators.EmbeddedDocumentOperator;
@@ -29,6 +38,7 @@ import com.xgen.mongot.index.query.operators.SpanOperator;
 import com.xgen.mongot.index.query.operators.VectorSearchOperator;
 import com.xgen.mongot.index.query.sort.SortSelector;
 import com.xgen.mongot.index.query.sort.UserFieldSortOptions;
+import com.xgen.mongot.index.version.IndexFormatVersion;
 import com.xgen.mongot.util.BsonUtils;
 import com.xgen.mongot.util.FieldPath;
 import com.xgen.mongot.util.QueryCancellation;
@@ -36,7 +46,10 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -45,11 +58,13 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.index.StoredFields;
+import org.apache.lucene.index.Term;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
@@ -86,27 +101,86 @@ public final class ComputedBinding {
   private final boolean memoize;
   private final @Nullable Stats stats;
 
-  // Buckets, clauses and sort keys on the same worker can share the decoder. Only
-  // active value accessors keep its slot alive. The registry holds weak references to
-  // both workers and slots.
-  private final ConcurrentMap<Thread, WorkerStoredFields> workers =
+  // Only live accessors and a synchronous score replay hold a worker strongly.
+  // A worker only retains its current leaf.
+  private final ConcurrentMap<Thread, Worker> workers =
       new MapMaker().weakKeys().weakValues().makeMap();
 
-  private static final class WorkerStoredFields {
+  Worker currentWorker() {
+    return this.workers.computeIfAbsent(Thread.currentThread(), Worker::new);
+  }
+
+  static final class Worker {
     private final WeakReference<Thread> owner;
     private @Nullable LeafReader lastLeaf;
     private @Nullable StoredFields fields;
+    // Binding assigns one name instance per physical column. Identity also avoids comparing
+    // long common prefixes of different names with the same String hash.
+    private @Nullable IdentityHashMap<String, ComputedTokenLookup> columns;
 
-    WorkerStoredFields(Thread owner) {
+    Worker(Thread owner) {
       this.owner = new WeakReference<>(owner);
     }
 
-    StoredFields open(LeafReader leaf) throws IOException {
-      if (this.fields == null || this.lastLeaf != leaf) {
-        this.fields = leaf.storedFields();
+    @Nullable
+    ComputedTokenLookup cachedColumn(String field) {
+      return this.columns == null ? null : this.columns.get(field);
+    }
+
+    private void cacheColumn(String field, ComputedTokenLookup lookup) {
+      if (this.columns == null) {
+        this.columns = new IdentityHashMap<>(1);
+      }
+      this.columns.put(field, lookup);
+    }
+
+    private void discardColumn(String field) {
+      if (this.columns != null) {
+        this.columns.remove(field);
+      }
+    }
+
+    private void select(LeafReader leaf) {
+      if (this.lastLeaf != leaf) {
         this.lastLeaf = leaf;
+        this.fields = null;
+        if (this.columns != null && !this.columns.isEmpty()) {
+          this.columns.clear();
+        }
+      }
+    }
+
+    private StoredFields open(LeafReader leaf) throws IOException {
+      select(leaf);
+      if (this.fields == null) {
+        this.fields = leaf.storedFields();
       }
       return this.fields;
+    }
+
+    private boolean matchesToken(LeafReader leaf, Term term, int doc, ComputedBinding binding)
+        throws IOException {
+      select(leaf);
+      var field = term.field();
+      try {
+        @Var var lookup = cachedColumn(field);
+        if (lookup == null) {
+          lookup = ComputedTokenLookup.open(leaf, field, binding::activeTerms);
+          cacheColumn(field, lookup);
+        }
+        return lookup.matches(term, doc);
+      } catch (IOException
+          | UncheckedIOException
+          | NullPointerException
+          | UnsupportedOperationException
+          | IllegalArgumentException
+          | ArithmeticException e) {
+        // A recoverable read failure can leave the iterator ahead of its recorded position.
+        // Reopen only this column on retry or getMore. Cooperative cancellation preserves
+        // completed dictionary entries and propagates outside this catch.
+        discardColumn(field);
+        throw e;
+      }
     }
   }
 
@@ -135,19 +209,72 @@ public final class ComputedBinding {
 
   private final Map<String, Optional<FieldPath>> owners;
   private final Map<String, List<String>> paths;
+  // The same dotted path can use different columns and analyzers in different scopes.
+  private final Map<Optional<FieldPath>, Map<TokenMatch, Term>> tokens;
 
-  public ComputedBinding(
-      ComputedFields expressions, SearchIndexDefinition index, boolean prune, boolean memoize)
+  // Accessors can be constructed and evaluated on different threads. Publish the union of
+  // requested expression graphs here. Registration does no I/O and visits each node once.
+  private final Set<Evaluator> registered = Collections.newSetFromMap(new IdentityHashMap<>());
+  private final Map<String, Set<Term>> active = new HashMap<>();
+
+  Map<TokenMatch, Term> tokenTerms(String name) {
+    return this.tokens.getOrDefault(this.owners.get(name), Map.of());
+  }
+
+  // One visitor can encounter the same binding via several predicates and aliases.
+  // Stop walking this binding as soon as any of those paths needs a token.
+  boolean usesTokens(String name, Set<String> visited) {
+    if (this.tokens.isEmpty() || !visited.add(name)) {
+      return false;
+    }
+    if (!this.expressions.tokenMatches(name).isEmpty()) {
+      return true;
+    }
+    for (String input : this.expressions.inputs(name)) {
+      if (this.expressions.names().contains(input) && usesTokens(input, visited)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private synchronized void register(String name, Evaluator field) {
+    if (!this.registered.add(field)) {
+      return;
+    }
+    var terms = tokenTerms(name);
+    for (var match : this.expressions.tokenMatches(name)) {
+      var term = terms.get(match);
+      this.active.computeIfAbsent(term.field(), unused -> new HashSet<>()).add(term);
+    }
+    for (String input : this.expressions.inputs(name)) {
+      if (this.expressions.names().contains(input)) {
+        register(input, this.expressions.evaluator(input));
+      }
+    }
+  }
+
+  private synchronized List<Term> activeTerms(String field) {
+    return List.copyOf(this.active.get(field));
+  }
+
+  ComputedBinding(
+      ComputedFields expressions, SearchQueryFactoryContext context, boolean prune, boolean memoize)
       throws InvalidQueryException {
     this(
         expressions,
-        index,
+        context.getFieldDefinitionResolver(),
+        context.getTokenFieldAnalyzer(),
         prune,
         memoize,
-        Explain.getQueryInfo()
-            .filter(info -> info.getVerbosity() != Explain.Verbosity.QUERY_PLANNER)
-            .map(info -> info.getFeatureExplainer(Stats.class, Stats::new))
-            .orElse(null));
+        explainStats());
+  }
+
+  @VisibleForTesting
+  public ComputedBinding(
+      ComputedFields expressions, SearchIndexDefinition index, boolean prune, boolean memoize)
+      throws InvalidQueryException {
+    this(expressions, index, prune, memoize, explainStats());
   }
 
   ComputedBinding(
@@ -157,16 +284,41 @@ public final class ComputedBinding {
       boolean memoize,
       @Nullable Stats stats)
       throws InvalidQueryException {
+    this(
+        expressions,
+        index.createFieldDefinitionResolver(IndexFormatVersion.CURRENT),
+        null,
+        prune,
+        memoize,
+        stats);
+  }
+
+  private ComputedBinding(
+      ComputedFields expressions,
+      SearchFieldDefinitionResolver resolver,
+      @Nullable Analyzer analyzer,
+      boolean prune,
+      boolean memoize,
+      @Nullable Stats stats)
+      throws InvalidQueryException {
+    var index = resolver.indexDefinition;
     this.stats = stats;
     this.expressions = expressions;
     this.collection = index.getView().isEmpty();
     this.prune = prune;
     this.memoize = memoize;
     var scopes = new HashMap<String, Optional<FieldPath>>();
-    var paths = new HashMap<String, List<String>>();
     for (String name : expressions.names()) {
-      var scope = ComputedFields.owner(name, index);
-      scopes.put(name, scope);
+      scopes.put(name, ComputedFields.owner(name, index));
+    }
+    this.owners = Map.copyOf(scopes);
+    // inputs(), cacheInput() and the evaluator pass the same parse-local name for a stored input.
+    var paths = new IdentityHashMap<String, List<String>>();
+    var tokens = new HashMap<Optional<FieldPath>, Map<TokenMatch, Term>>();
+    var fieldNames = new HashMap<String, String>();
+    var canonical = new HashMap<Term, Term>();
+    for (String name : expressions.names()) {
+      var scope = this.owners.get(name);
       var stored =
           scope
               .map(
@@ -195,6 +347,23 @@ public final class ComputedBinding {
             "Computed field conflicts with mapping at %s",
             prefix);
       }
+      for (var match : expressions.tokenMatches(name)) {
+        var path = FieldPath.parse(match.path());
+        // Share the complete scoped name even when the literals normalize to different terms.
+        var physical = FieldName.TypeField.TOKEN.getLuceneFieldName(path, scope);
+        var existing = fieldNames.putIfAbsent(physical, physical);
+        if (existing == null) {
+          validateToken(name, path, scope, resolver);
+        }
+        var terms = tokens.computeIfAbsent(scope, unused -> new IdentityHashMap<>());
+        if (!terms.containsKey(match)) {
+          // Canonicalize aliases once. Workers key by identity so an 8 KB literal is never
+          // hashed again for every candidate document.
+          var field = existing == null ? physical : existing;
+          var term = tokenTerm(field, path, match.literal(), resolver, analyzer);
+          terms.put(match, canonical.computeIfAbsent(term, Function.identity()));
+        }
+      }
       for (String input : expressions.inputs(name)) {
         InvalidQueryException.validate(
             scope.equals(ComputedFields.owner(input, index)),
@@ -213,8 +382,68 @@ public final class ComputedBinding {
         paths.put(input, List.of(relative.split("\\.", -1)));
       }
     }
-    this.owners = Map.copyOf(scopes);
-    this.paths = Map.copyOf(paths);
+    this.paths = Collections.unmodifiableMap(paths);
+    // The parser interns exact comparisons. Keep identity lookup here so evaluating
+    // each document never compares long common prefixes in the original literals.
+    tokens.replaceAll((scope, terms) -> Collections.unmodifiableMap(terms));
+    this.tokens = Map.copyOf(tokens);
+  }
+
+  private void validateToken(
+      String name,
+      FieldPath path,
+      Optional<FieldPath> scope,
+      SearchFieldDefinitionResolver resolver)
+      throws InvalidQueryException {
+    InvalidQueryException.validate(
+        !contains(path, scope), "Expected an indexed token path, got computed field %s", path);
+    // A dynamic child mapping can supply a default even for a path outside that child.
+    boolean withinScope = scope.isEmpty() || path.isChildOf(scope.get());
+    if (withinScope
+        && resolver
+            .getQueryFieldDefinition(path, scope, FieldDefinition::tokenFieldDefinition)
+            .isPresent()) {
+      return;
+    }
+    InvalidQueryException.validate(
+        withinScope
+            && scope.equals(ComputedFields.owner(path.toString(), resolver.indexDefinition)),
+        "Computed field %s cannot read %s across document scopes",
+        name,
+        path);
+    throw new InvalidQueryException("Path '" + path + "' needs to be indexed as token");
+  }
+
+  private static @Nullable Stats explainStats() {
+    return Explain.getQueryInfo()
+        .filter(info -> info.getVerbosity() != Explain.Verbosity.QUERY_PLANNER)
+        .map(info -> info.getFeatureExplainer(Stats.class, Stats::new))
+        .orElse(null);
+  }
+
+  private static Term tokenTerm(
+      String field,
+      FieldPath path,
+      String literal,
+      SearchFieldDefinitionResolver resolver,
+      @Nullable Analyzer analyzer)
+      throws InvalidQueryException {
+    if (analyzer != null) {
+      return EqualsQueryFactory.tokenTerm(field, path, literal, analyzer);
+    }
+    // A standalone binding created without a query factory has no shared analyzer registry.
+    var normalizer =
+        new AnalyzerMapping(resolver.indexDefinition)
+            .resolve(field)
+            .map(TokenFieldDefinition.class::cast)
+            .flatMap(TokenFieldDefinition::normalizer)
+            .orElse(SearchIndexDefinition.DEFAULT_FALLBACK_NORMALIZER);
+    try (var local =
+        AnalyzerContainer.create(NormalizerDefinition.stockNormalizer(normalizer)).analyzer()) {
+      return EqualsQueryFactory.tokenTerm(field, path, literal, local);
+    } catch (InvalidAnalyzerDefinitionException e) {
+      throw new IllegalStateException(e);
+    }
   }
 
   Set<String> names() {
@@ -407,15 +636,37 @@ public final class ComputedBinding {
         path);
   }
 
-  int cost(String name) {
-    return this.expressions.cost(name);
+  // Explanation can rebuild a scorer for each hit. Resolve all name-keyed metadata before that
+  // loop, without opening readers, registering terms or evaluating a branch.
+  record BoundField(
+      String name,
+      Evaluator evaluator,
+      Map<TokenMatch, Term> terms,
+      boolean usesCollectionId,
+      Optional<String> cacheInput,
+      int cost) {}
+
+  BoundField resolve(String name) {
+    return new BoundField(
+        name,
+        this.expressions.evaluator(name),
+        tokenTerms(name),
+        usesCollectionId(name),
+        this.memoize ? this.expressions.cacheInput(name) : Optional.empty(),
+        this.expressions.cost(name));
   }
 
-  private BsonValue evaluate(String name, Function<String, BsonValue> read) {
+  private BsonValue evaluate(
+      Evaluator field, Function<String, BsonValue> read, Predicate<TokenMatch> matches) {
     if (this.stats != null) {
       this.stats.evaluations.increment();
     }
-    return this.expressions.evaluate(name, read);
+    return field.evaluate(read, matches);
+  }
+
+  // A leaf without stored BSON can still have an indexed token column.
+  private static boolean needsToken(TokenMatch match) {
+    throw NeedsSource.INSTANCE;
   }
 
   void recordRewrite(boolean skippedLeaf) {
@@ -428,20 +679,22 @@ public final class ComputedBinding {
   }
 
   /** No physical source access is permitted when proving a request-wide constant. */
-  Optional<BsonValue> folded(String name, boolean missingSource) {
+  Optional<BsonValue> folded(BoundField field, boolean missingSource) {
     if (!this.prune) {
       return Optional.empty();
     }
     try {
       return Optional.of(
-          this.expressions.evaluate(
-              name,
-              input -> {
-                if (missingSource) {
-                  return ComputedFields.MISSING;
-                }
-                throw NeedsSource.INSTANCE;
-              }));
+          field
+              .evaluator()
+              .evaluate(
+                  input -> {
+                    if (missingSource) {
+                      return ComputedFields.MISSING;
+                    }
+                    throw NeedsSource.INSTANCE;
+                  },
+                  ComputedBinding::needsToken));
     } catch (NeedsSource | ComputedFields.EvaluationException deferred) {
       return Optional.empty();
     }
@@ -464,6 +717,7 @@ public final class ComputedBinding {
   private boolean usesCollectionId(String name) {
     return this.collection
         && this.owners.get(name).isEmpty()
+        && this.expressions.tokenMatches(name).isEmpty()
         && this.expressions.inputs(name).equals(Set.of("_id"));
   }
 
@@ -486,8 +740,8 @@ public final class ComputedBinding {
    * Exact leaf-local rewrite over the lossless id dictionary. No type or ordinal crosses leaves.
    */
   Optional<Query> dictionaryFilter(
-      String name, LeafReaderContext leaf, Predicate<BsonValue> predicate) throws IOException {
-    if (!this.prune || hasNoSource(leaf) || !usesCollectionId(name)) {
+      BoundField field, LeafReaderContext leaf, Predicate<BsonValue> predicate) throws IOException {
+    if (!this.prune || hasNoSource(leaf) || !field.usesCollectionId()) {
       return Optional.empty();
     }
     var terms = leaf.reader().terms(ID);
@@ -505,10 +759,10 @@ public final class ComputedBinding {
         return Optional.empty();
       }
       try {
-        if (predicate.test(evaluate(name, input -> id))) {
+        if (predicate.test(evaluate(field.evaluator(), input -> id, ComputedBinding::needsToken))) {
           matching.add(BytesRef.deepCopyOf(term));
         }
-      } catch (ComputedFields.EvaluationException deferred) {
+      } catch (NeedsSource | ComputedFields.EvaluationException deferred) {
         // This term may belong only to a deleted, excluded or out-of-scope document.
         return Optional.empty();
       }
@@ -523,13 +777,22 @@ public final class ComputedBinding {
   }
 
   Values values(String name, LeafReaderContext leaf) throws IOException {
-    var constant = folded(name, hasNoSource(leaf));
+    return values(resolve(name), leaf);
+  }
+
+  Values values(BoundField bound, LeafReaderContext leaf) throws IOException {
+    var constant = folded(bound, hasNoSource(leaf));
     if (constant.isPresent()) {
       return doc -> constant.get();
     }
+    if (!this.tokens.isEmpty()) {
+      register(bound.name(), bound.evaluator());
+    }
+    var terms = bound.terms();
     boolean readId =
-        usesCollectionId(name) && leaf.reader().getFieldInfos().fieldInfo(SOURCE) != null;
-    var input = this.memoize ? this.expressions.cacheInput(name) : Optional.<String>empty();
+        bound.usesCollectionId() && leaf.reader().getFieldInfos().fieldInfo(SOURCE) != null;
+    var field = bound.evaluator();
+    var input = bound.cacheInput();
     return new Values() {
       private int last = -1;
       private BsonValue value = ComputedFields.MISSING;
@@ -538,18 +801,31 @@ public final class ComputedBinding {
       private boolean readsInput;
       private int misses;
 
-      private @Nullable WorkerStoredFields worker;
+      private @Nullable Worker worker;
       private int currentDoc;
       private @Nullable BsonDocument currentSource;
+
+      private Worker worker() {
+        var thread = Thread.currentThread();
+        if (this.worker == null || !this.worker.owner.refersTo(thread)) {
+          this.worker = currentWorker();
+        }
+        return this.worker;
+      }
+
+      private boolean matchesToken(TokenMatch match) {
+        try {
+          return worker()
+              .matchesToken(leaf.reader(), terms.get(match), this.currentDoc, ComputedBinding.this);
+        } catch (IOException e) {
+          throw new UncheckedIOException(e);
+        }
+      }
 
       private BsonValue loadInput(String ref) {
         try {
           if (this.currentSource == null) {
-            var thread = Thread.currentThread();
-            if (this.worker == null || !this.worker.owner.refersTo(thread)) {
-              this.worker = workers.computeIfAbsent(thread, WorkerStoredFields::new);
-            }
-            var fields = this.worker.open(leaf.reader());
+            var fields = worker().open(leaf.reader());
             if (readId) {
               if (stats != null) stats.reads.increment();
               var bytes = fields.document(this.currentDoc, ID_ONLY).getBinaryValue(ID);
@@ -575,35 +851,36 @@ public final class ComputedBinding {
 
       private BsonValue evaluate() {
         if (this.cache == null) {
-          return ComputedBinding.this.evaluate(name, this::loadInput);
+          return ComputedBinding.this.evaluate(field, this::loadInput, this::matchesToken);
         }
         String dependency = input.orElseThrow();
         // Learn whether the only input is reached from actual evaluation. Until the first
         // read, control flow depends solely on constants, identically for every document.
         if (!this.readsInput) {
           return ComputedBinding.this.evaluate(
-              name,
+              field,
               ref -> {
                 this.readsInput = true;
                 return loadInput(ref);
-              });
+              },
+              this::matchesToken);
         }
         BsonValue key;
         try {
           key = loadInput(dependency);
         } catch (IllegalArgumentException | ArithmeticException e) {
-          throw ComputedFields.evaluationError(name, e);
+          throw ComputedFields.evaluationError(bound.name(), e);
         }
         if (!(key.isNumber()
             || key.isDateTime()
             || key.isBoolean()
             || key.isNull()
             || key == ComputedFields.MISSING)) {
-          return ComputedBinding.this.evaluate(name, ref -> key);
+          return ComputedBinding.this.evaluate(field, ref -> key, this::matchesToken);
         }
         // Preserve the payload of a passthrough NaN. BSON double equality canonicalizes NaNs.
         if (key.isDouble() && Double.isNaN(key.asDouble().getValue())) {
-          return ComputedBinding.this.evaluate(name, ref -> key);
+          return ComputedBinding.this.evaluate(field, ref -> key, this::matchesToken);
         }
         var hit = this.cache.get(key);
         if (hit != null) {
@@ -612,7 +889,7 @@ public final class ComputedBinding {
           }
           return hit;
         }
-        var result = ComputedBinding.this.evaluate(name, ref -> key);
+        var result = ComputedBinding.this.evaluate(field, ref -> key, this::matchesToken);
         // Keep only fixed-size scalars. A full table still serves earlier keys.
         if (this.cache.admit(key, result)) {
           if (stats != null) {
@@ -656,7 +933,8 @@ public final class ComputedBinding {
   public ComputedSort sort(FieldPath field, UserFieldSortOptions options)
       throws InvalidQueryException {
     validateSort(field);
-    return new ComputedSort(field.toString(), options, leaf -> values(field.toString(), leaf)::get);
+    var bound = resolve(field.toString());
+    return new ComputedSort(bound.name(), options, leaf -> values(bound, leaf)::get);
   }
 
   ComputedSort scopedSort(
@@ -667,8 +945,9 @@ public final class ComputedBinding {
       IndexReader reader)
       throws IOException {
     var scope = scopedChildren(owner, predicate, reader);
+    var bound = resolve(field.toString());
     return new ComputedSort(
-        field.toString(),
+        bound.name(),
         options,
         leaf -> {
           var boundaries = scope.parents().getBitSet(leaf);
@@ -676,7 +955,7 @@ public final class ComputedBinding {
           if (boundaries == null || children == null) {
             return doc -> ComputedFields.MISSING;
           }
-          var values = values(field.toString(), leaf);
+          var values = values(bound, leaf);
           return new ComputedSort.Values() {
             private int last = -1;
             private BsonValue lastValue = ComputedFields.MISSING;
