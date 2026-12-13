@@ -1,6 +1,10 @@
 package com.xgen.mongot.index.lucene.query;
 
 import static com.google.common.truth.Truth.assertThat;
+import static com.xgen.mongot.index.lucene.query.ComputedFieldFixtures.document;
+import static com.xgen.mongot.index.lucene.query.ComputedFieldFixtures.labels;
+import static com.xgen.mongot.index.lucene.query.ComputedFieldFixtures.tagged;
+import static com.xgen.mongot.index.lucene.query.ComputedFieldFixtures.tokenFields;
 import static org.junit.Assert.assertThrows;
 
 import com.sun.management.ThreadMXBean;
@@ -11,35 +15,23 @@ import com.xgen.mongot.index.lucene.explain.explainers.CollectorTimingFeatureExp
 import com.xgen.mongot.index.lucene.explain.explainers.MetadataFeatureExplainer;
 import com.xgen.mongot.index.lucene.explain.profiler.QueryProfiler;
 import com.xgen.mongot.index.lucene.explain.tracing.Explain;
-import com.xgen.mongot.index.lucene.field.FieldName;
 import com.xgen.mongot.index.lucene.query.custom.ComputedDisjunction;
 import com.xgen.mongot.index.lucene.query.custom.WrappedQuery;
 import com.xgen.mongot.index.lucene.query.sort.comparator.ScopeFilters;
-import com.xgen.mongot.index.lucene.query.util.DisableBulkScorerQuery;
-import com.xgen.mongot.index.lucene.query.util.WrappedToChildBlockJoinQuery;
 import com.xgen.mongot.index.lucene.query.util.WrappedToParentBlockJoinQuery;
 import com.xgen.mongot.index.lucene.searcher.LuceneIndexSearcher;
 import com.xgen.mongot.index.lucene.util.LuceneDocumentIdEncoder;
 import com.xgen.mongot.index.query.ComputedFields;
-import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.sort.UserFieldSortOptions;
 import com.xgen.mongot.util.FieldPath;
-import com.xgen.mongot.util.QueryCancellation;
 import com.xgen.testing.mongot.index.definition.SearchIndexDefinitionBuilder;
 import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.stream.Collectors;
-import java.util.stream.IntStream;
-import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
-import org.apache.lucene.document.SortedSetDocValuesField;
-import org.apache.lucene.document.StoredField;
 import org.apache.lucene.document.StringField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
@@ -51,7 +43,6 @@ import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.ConstantScoreQuery;
-import org.apache.lucene.search.DisjunctionMaxQuery;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.DoubleValuesSource;
 import org.apache.lucene.search.FieldDoc;
@@ -61,14 +52,11 @@ import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Sort;
-import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.join.QueryBitSetProducer;
 import org.apache.lucene.search.join.ToParentBlockJoinQuery;
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.util.BitSet;
-import org.apache.lucene.util.BytesRef;
-import org.bson.BsonArray;
 import org.bson.BsonBinary;
 import org.bson.BsonBoolean;
 import org.bson.BsonDateTime;
@@ -84,8 +72,6 @@ import org.mockito.MockMakers;
 import org.mockito.Mockito;
 
 public class ComputedPredicateTest {
-  private static final String SOURCE = FieldName.StaticField.STORED_SOURCE.getLuceneFieldName();
-
   private static ComputedBinding binding(String declarations, boolean prune, boolean cache)
       throws Exception {
     var definition =
@@ -94,75 +80,6 @@ public class ComputedPredicateTest {
             .build();
     return new ComputedBinding(
         ComputedFields.parse(BsonDocument.parse(declarations)), definition, prune, cache);
-  }
-
-  private static Document document(String state, String source) {
-    var doc = new Document();
-    doc.add(new StringField("state", state, Field.Store.NO));
-    var raw =
-        new RawBsonDocument(BsonDocument.parse(source), new BsonDocumentCodec())
-            .getByteBuffer()
-            .asNIO();
-    byte[] bytes = new byte[raw.remaining()];
-    raw.get(bytes);
-    doc.add(new StoredField(SOURCE, bytes));
-    return doc;
-  }
-
-  @Test
-  public void values_tokenMatchAndRepeatedNumber_preservesResultsAcrossLeavesAndRewinds()
-      throws Exception {
-    var definition = SearchIndexDefinitionBuilder.VALID_INDEX.toBson();
-    definition.put("mappings", BsonDocument.parse("{fields:{country:{type:'token'}}}"));
-    definition.put("storedSource", BsonDocument.parse("{include:['units']}"));
-    var index = SearchIndexDefinition.fromBson(definition);
-    var stats = new ComputedBinding.Stats();
-    var fields =
-        new ComputedBinding(
-            ComputedFields.parse(
-                BsonDocument.parse(
-                    """
-                    {value:{$add:['$units',{$cond:[{$eq:['$country','US']},10,0]},1]},
-                     matches:{$and:[{$eq:['$country','US']},{$ne:['$country','CA']}]}}
-                    """)),
-            index,
-            true,
-            true,
-            stats);
-    var column =
-        FieldName.TypeField.TOKEN.getLuceneFieldName(FieldPath.parse("country"), Optional.empty());
-    var us = document("lot", "{units:2}");
-    us.add(new SortedSetDocValuesField(column, new BytesRef("US")));
-    var ca = document("lot", "{units:2}");
-    ca.add(new SortedSetDocValuesField(column, new BytesRef("CA")));
-
-    try (var dir = new ByteBuffersDirectory();
-        var writer =
-            new IndexWriter(dir, new IndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE))) {
-      writer.addDocument(ca);
-      writer.addDocument(us);
-      writer.addDocument(ca);
-      writer.commit();
-      writer.addDocument(us);
-      writer.commit();
-      writer.addDocument(new Document());
-      try (var reader = DirectoryReader.open(writer)) {
-        var first = fields.values("value", reader.leaves().getFirst());
-        var second = fields.values("matches", reader.leaves().get(1));
-        var empty = new CountingTokenReader(reader.leaves().getLast().reader());
-        var absent = fields.values("matches", empty.getContext());
-
-        assertThat(first.get(0)).isEqualTo(new BsonInt32(3));
-        assertThat(first.get(1)).isEqualTo(new BsonInt32(13));
-        assertThat(first.get(2)).isEqualTo(new BsonInt32(3));
-        assertThat(first.get(1)).isEqualTo(new BsonInt32(13));
-        assertThat(second.get(0).asBoolean().getValue()).isTrue();
-        assertThat(absent.get(0).asBoolean().getValue()).isFalse();
-        assertThat(empty.opens).isEqualTo(0);
-        assertThat(empty.dictionaries).isEqualTo(0);
-        assertThat(stats.reads.sum()).isEqualTo(4);
-      }
-    }
   }
 
   @Test
@@ -206,452 +123,6 @@ public class ComputedPredicateTest {
         Mockito.verifyNoInteractions(parsed);
       }
     }
-  }
-
-  @Test
-  public void values_manyAbsentLiterals_opensOneTokenColumn() throws Exception {
-    var fields = tokenBinding(tokenDisjunction("absent", 500));
-    try (var dir = new ByteBuffersDirectory();
-        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
-      writer.addDocument(labels("present", 64));
-      try (var reader = DirectoryReader.open(writer)) {
-        var leaf = new CountingTokenReader(reader.leaves().getFirst().reader());
-        var values = fields.values("priority", leaf.getContext());
-
-        assertThat(values.get(0)).isEqualTo(new BsonInt32(0));
-        assertThat(leaf.opens).isEqualTo(1);
-        assertThat(leaf.visits).isEqualTo(0);
-      }
-    }
-  }
-
-  @Test
-  public void values_manyPresentLiterals_scansArrayOnceAndResetsOnRewind() throws Exception {
-    var fields = tokenBinding(tokenDisjunction("z", 500));
-    try (var dir = new ByteBuffersDirectory();
-        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
-      writer.addDocument(labels("a", 10_000));
-      writer.addDocument(labels("z", 500));
-      writer.addDocument(new Document());
-      try (var reader = DirectoryReader.open(writer)) {
-        var leaf = new CountingTokenReader(reader.leaves().getFirst().reader());
-        var values = fields.values("priority", leaf.getContext());
-
-        assertThat(values.get(0)).isEqualTo(new BsonInt32(0));
-        assertThat(leaf.visits).isAtMost(10_000);
-        assertThat(values.get(1)).isEqualTo(new BsonInt32(1));
-        assertThat(leaf.visits).isAtMost(10_001);
-        assertThat(values.get(2)).isEqualTo(new BsonInt32(0));
-        assertThat(values.get(0)).isEqualTo(new BsonInt32(0));
-        assertThat(values.get(1)).isEqualTo(new BsonInt32(1));
-        assertThat(leaf.opens).isEqualTo(2);
-        assertThat(leaf.visits).isAtMost(20_002);
-      }
-    }
-  }
-
-  @Test
-  public void values_lateTokenReader_findsAnEarlierOrdinalThroughAReference() throws Exception {
-    var fields =
-        tokenFields(
-            """
-            {last:{$eq:['$labels','z0']}, first:{$eq:['$labels','A0']}, alias:'$first',
-             unused:{$eq:['$labels','m0']}}
-            """);
-    try (var dir = new ByteBuffersDirectory();
-        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
-      var first = labels("a", 1);
-      first.add(label("z0"));
-      writer.addDocument(first);
-      writer.addDocument(labels("m", 1));
-      try (var reader = DirectoryReader.open(writer)) {
-        var leaf = new CountingTokenReader(reader.leaves().getFirst().reader());
-        var last = fields.values("last", leaf.getContext());
-
-        assertThat(last.get(0).asBoolean().getValue()).isTrue();
-        assertThat(leaf.lookups).isEqualTo(1);
-        var alias = fields.values("alias", leaf.getContext());
-
-        assertThat(alias.get(0).asBoolean().getValue()).isTrue();
-        assertThat(alias.get(1).asBoolean().getValue()).isFalse();
-        assertThat(last.get(1).asBoolean().getValue()).isFalse();
-        assertThat(leaf.lookups).isEqualTo(2);
-        assertThat(leaf.opens).isAtMost(2);
-      }
-    }
-  }
-
-  @Test
-  public void values_tokenReadersHandedOffTogether_shareTheWholeScan() throws Exception {
-    var fields = tokenFields("{a:{$eq:['$labels','z0']},b:{$eq:['$labels','z1']}}");
-    try (var dir = new ByteBuffersDirectory();
-        var writer = new IndexWriter(dir, new IndexWriterConfig());
-        var executor = Executors.newSingleThreadExecutor()) {
-      writer.addDocument(labels("a", 512));
-      writer.addDocument(labels("z", 2));
-      try (var reader = DirectoryReader.open(writer)) {
-        var leaf = new CountingTokenReader(reader.leaves().getFirst().reader());
-        var a = fields.values("a", leaf.getContext());
-        var b = fields.values("b", leaf.getContext());
-
-        var result = executor.submit(() -> List.of(a.get(0), b.get(0), b.get(1), a.get(1))).get();
-
-        assertThat(result)
-            .containsExactly(
-                BsonBoolean.FALSE, BsonBoolean.FALSE, BsonBoolean.TRUE, BsonBoolean.TRUE)
-            .inOrder();
-        assertThat(leaf.opens).isEqualTo(1);
-        assertThat(leaf.lookups).isEqualTo(2);
-        assertThat(leaf.visits).isEqualTo(514);
-      }
-    }
-  }
-
-  @Test
-  public void values_tokenReadersOnDifferentWorkers_keepSeparatePositions() throws Exception {
-    var fields = tokenBinding("{$eq:['$labels','z0']}");
-    try (var dir = new ByteBuffersDirectory();
-        var writer = new IndexWriter(dir, new IndexWriterConfig());
-        var executor = Executors.newSingleThreadExecutor()) {
-      writer.addDocument(labels("a", 2));
-      writer.addDocument(labels("z", 1));
-      writer.addDocument(labels("b", 1));
-      try (var reader = DirectoryReader.open(writer)) {
-        var leaf = new CountingTokenReader(reader.leaves().getFirst().reader());
-        var main = fields.values("priority", leaf.getContext());
-        var other = fields.values("priority", leaf.getContext());
-
-        assertThat(main.get(1)).isEqualTo(new BsonInt32(1));
-        assertThat(executor.submit(() -> other.get(0)).get()).isEqualTo(new BsonInt32(0));
-        assertThat(main.get(2)).isEqualTo(new BsonInt32(0));
-        assertThat(executor.submit(() -> other.get(1)).get()).isEqualTo(new BsonInt32(1));
-
-        assertThat(leaf.opens).isEqualTo(2);
-        assertThat(leaf.lookups).isEqualTo(2);
-        assertThat(leaf.visits).isEqualTo(5);
-      }
-    }
-  }
-
-  @Test
-  public void values_deepRewinds_preserveSparseHitsWhenSwitchingTerms() throws Exception {
-    var fields = tokenFields("{a:{$eq:['$labels','A']}, b:{$ne:['$labels','b']}}");
-    var field =
-        FieldName.TypeField.TOKEN.getLuceneFieldName(FieldPath.parse("labels"), Optional.empty());
-    try (var dir = new ByteBuffersDirectory();
-        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
-      for (int id = 0; id < 256; id++) {
-        var token = id == 10 ? "a" : id == 20 ? "b" : "other";
-        writer.addDocument(List.of(label(token), new StringField(field, token, Field.Store.NO)));
-      }
-      try (var reader = DirectoryReader.open(writer)) {
-        var leaf = new CountingTokenReader(reader.leaves().getFirst().reader(), field);
-        var a = fields.values("a", leaf.getContext());
-        var b = fields.values("b", leaf.getContext());
-
-        assertThat(a.get(255)).isEqualTo(BsonBoolean.FALSE);
-        assertThat(b.get(200)).isEqualTo(BsonBoolean.TRUE);
-        // Both readers have passed the matching documents. Seeking to 0 overshoots to 10.
-        assertThat(a.get(0)).isEqualTo(BsonBoolean.FALSE);
-        assertThat(a.get(9)).isEqualTo(BsonBoolean.FALSE);
-        assertThat(a.get(10)).isEqualTo(BsonBoolean.TRUE);
-        assertThat(b.get(20)).isEqualTo(BsonBoolean.FALSE);
-        assertThat(a.get(110)).isEqualTo(BsonBoolean.FALSE);
-        assertThat(a.get(10)).isEqualTo(BsonBoolean.TRUE);
-        assertThat(b.get(120)).isEqualTo(BsonBoolean.TRUE);
-        assertThat(b.get(20)).isEqualTo(BsonBoolean.FALSE);
-
-        assertThat(leaf.opens).isEqualTo(0);
-        assertThat(leaf.seeks).isEqualTo(2);
-        assertThat(leaf.dictionaries).isAtMost(2);
-        assertThat(leaf.postings).isAtMost(6);
-      }
-    }
-  }
-
-  @Test
-  public void tokenTerms_reboundDualScope_keysAreExactAndTermsRespectTheNormalizer()
-      throws Exception {
-    var fields =
-        ComputedFields.parse(
-            BsonDocument.parse(
-                """
-                {root:{$eq:['$items.country','US']},lower:{$eq:['us','$items.country']},
-                 'items.child':{$ne:['US','$items.country']}}
-                """));
-    var key = fields.tokenMatches("root").iterator().next();
-    var lower = fields.tokenMatches("lower").iterator().next();
-    var copy = new ComputedFields.TokenMatch("items.country", "US");
-
-    var first = dualScope(fields, "lowercase", "none");
-    var second = dualScope(fields, "none", "lowercase");
-
-    assertThat(first.tokenTerms("root").get(copy)).isNull();
-    assertThat(first.tokenTerms("root").get(key).text()).isEqualTo("us");
-    assertThat(first.tokenTerms("root").get(key))
-        .isSameInstanceAs(first.tokenTerms("lower").get(lower));
-    assertThat(first.tokenTerms("items.child").get(key).text()).isEqualTo("US");
-    assertThat(second.tokenTerms("root").get(key).text()).isEqualTo("US");
-    assertThat(second.tokenTerms("lower").get(lower).text()).isEqualTo("us");
-    // Exact normalization keeps two terms, but both must address the same worker column.
-    assertThat(second.tokenTerms("root").get(key).field())
-        .isSameInstanceAs(second.tokenTerms("lower").get(lower).field());
-    assertThat(second.tokenTerms("items.child").get(key).text()).isEqualTo("us");
-    assertThat(second.tokenTerms("items.child").get(key).field())
-        .isNotEqualTo(second.tokenTerms("lower").get(lower).field());
-  }
-
-  private static ComputedBinding dualScope(ComputedFields fields, String root, String child)
-      throws Exception {
-    var definition = SearchIndexDefinitionBuilder.VALID_INDEX.toBson();
-    definition.put(
-        "mappings",
-        BsonDocument.parse(
-            """
-            {fields:{items:[
-              {type:'document',fields:{country:{type:'token',normalizer:'%s'}}},
-              {type:'embeddedDocuments',fields:{country:{type:'token',normalizer:'%s'}}}]}}
-            """
-                .formatted(root, child)));
-    return new ComputedBinding(fields, SearchIndexDefinition.fromBson(definition), true, true);
-  }
-
-  @Test
-  public void values_interruptedIndexedBatch_reusesResolvedTermsAndAcceptsLateReaders()
-      throws Exception {
-    var fields = tokenFields("{a:" + tokenDisjunction("z", 129) + ", b:{$eq:['$labels','late']}}");
-    var field =
-        FieldName.TypeField.TOKEN.getLuceneFieldName(FieldPath.parse("labels"), Optional.empty());
-    try (var dir = new ByteBuffersDirectory();
-        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
-      writer.addDocument(List.of(label("late"), new StringField(field, "late", Field.Store.NO)));
-      writer.addDocument(List.of(label("z128"), new StringField(field, "z128", Field.Store.NO)));
-      try (var reader = DirectoryReader.open(writer)) {
-        var leaf = new CountingTokenReader(reader.leaves().getFirst().reader(), field);
-        var first = fields.values("a", leaf.getContext());
-
-        try (var ignored =
-            QueryCancellation.withAdditionalCheck(
-                () -> {
-                  if (leaf.seeks >= 64) {
-                    throw new QueryCancellation.OwnerClosedException();
-                  }
-                })) {
-          assertThrows(QueryCancellation.OwnerClosedException.class, () -> first.get(0));
-        }
-
-        assertThat(leaf.seeks).isEqualTo(64);
-        assertThat(first.get(0)).isEqualTo(BsonBoolean.FALSE);
-        assertThat(first.get(1)).isEqualTo(BsonBoolean.TRUE);
-        assertThat(leaf.seeks).isEqualTo(129);
-        assertThat(leaf.dictionaries).isEqualTo(2);
-        var late = fields.values("b", leaf.getContext());
-        assertThat(late.get(0)).isEqualTo(BsonBoolean.TRUE);
-        assertThat(first.get(0)).isEqualTo(BsonBoolean.FALSE);
-        assertThat(late.get(1)).isEqualTo(BsonBoolean.FALSE);
-        assertThat(leaf.seeks).isEqualTo(130);
-        assertThat(leaf.postings).isAtMost(3);
-        assertThat(leaf.opens).isEqualTo(0);
-      }
-    }
-  }
-
-  @Test
-  public void values_interruptedDictionarySetup_retriesWithoutPartialOrdinals() throws Exception {
-    var fields = tokenBinding(tokenDisjunction("z", 129));
-    try (var dir = new ByteBuffersDirectory();
-        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
-      writer.addDocument(labels("z", 129));
-      try (var reader = DirectoryReader.open(writer)) {
-        var leaf = new CountingTokenReader(reader.leaves().getFirst().reader());
-        var values = fields.values("priority", leaf.getContext());
-
-        try (var ignored =
-            QueryCancellation.withAdditionalCheck(
-                () -> {
-                  if (leaf.lookups >= 64) {
-                    throw new QueryCancellation.OwnerClosedException();
-                  }
-                })) {
-          assertThrows(QueryCancellation.OwnerClosedException.class, () -> values.get(0));
-        }
-
-        assertThat(leaf.lookups).isEqualTo(64);
-        assertThat(leaf.visits).isEqualTo(0);
-        assertThat(values.get(0)).isEqualTo(new BsonInt32(1));
-        assertThat(leaf.opens).isEqualTo(1);
-        assertThat(leaf.visits).isEqualTo(1);
-      }
-    }
-  }
-
-  @Test
-  public void values_interruptedTokenScan_keepsIndependentAccessorsAndResumes() throws Exception {
-    var fields = tokenBinding("{$eq:['$labels','z0']}");
-    try (var dir = new ByteBuffersDirectory();
-        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
-      writer.addDocument(labels("z", 1));
-      writer.addDocument(labels("a", 2049));
-      try (var reader = DirectoryReader.open(writer)) {
-        var leaf = new CountingTokenReader(reader.leaves().getFirst().reader());
-        var first = fields.values("priority", leaf.getContext());
-        var second = fields.values("priority", leaf.getContext());
-
-        assertThat(first.get(0)).isEqualTo(new BsonInt32(1));
-        try (var ignored =
-            QueryCancellation.withAdditionalCheck(
-                () -> {
-                  throw new QueryCancellation.OwnerClosedException();
-                })) {
-          assertThrows(QueryCancellation.OwnerClosedException.class, () -> first.get(1));
-        }
-        assertThat(leaf.visits).isGreaterThan(1);
-        assertThat(leaf.visits).isLessThan(2050);
-        assertThat(second.get(0)).isEqualTo(new BsonInt32(1));
-        assertThat(first.get(1)).isEqualTo(new BsonInt32(0));
-        assertThat(leaf.opens).isEqualTo(2);
-        assertThat(leaf.visits).isEqualTo(2051);
-      }
-    }
-  }
-
-  @Test
-  public void values_outOfOrderAndRepeatedLiterals_remembersEarlierMatches() throws Exception {
-    var fields =
-        tokenBinding(
-            """
-            {$and:[{$eq:['$labels','z0']},{$ne:['$labels','m0']},
-              {$eq:['A0','$labels']},{$eq:['$labels','a0']},{$eq:['$labels','z0']}]}
-            """);
-    try (var dir = new ByteBuffersDirectory();
-        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
-      var first = labels("a", 1);
-      first.add(label("z0"));
-      writer.addDocument(first);
-      writer.addDocument(labels("m", 1));
-      writer.addDocument(labels("z", 1));
-      try (var reader = DirectoryReader.open(writer)) {
-        var leaf = new CountingTokenReader(reader.leaves().getFirst().reader());
-        var values = fields.values("priority", leaf.getContext());
-
-        assertThat(values.get(0)).isEqualTo(new BsonInt32(1));
-        assertThat(leaf.visits).isEqualTo(2);
-        assertThat(values.get(1)).isEqualTo(new BsonInt32(0));
-        assertThat(values.get(2)).isEqualTo(new BsonInt32(0));
-        assertThat(values.get(0)).isEqualTo(new BsonInt32(1));
-      }
-    }
-  }
-
-  private static String tokenDisjunction(String prefix, int count) {
-    return IntStream.range(0, count)
-        .mapToObj(i -> "{$eq:['$labels','" + prefix + i + "']}")
-        .collect(Collectors.joining(",", "{$or:[", "]}"));
-  }
-
-  private static ComputedBinding tokenBinding(String condition) throws Exception {
-    return tokenFields("{priority:{$cond:[" + condition + ",1,0]}}");
-  }
-
-  private static ComputedBinding tokenFields(String declarations) throws Exception {
-    return tokenFields(ComputedFields.parse(RawBsonDocument.parse(declarations)));
-  }
-
-  private static ComputedBinding tokenFields(ComputedFields fields) throws Exception {
-    var definition = SearchIndexDefinitionBuilder.VALID_INDEX.toBson();
-    definition.put(
-        "mappings", BsonDocument.parse("{fields:{labels:{type:'token',normalizer:'lowercase'}}}"));
-    return new ComputedBinding(fields, SearchIndexDefinition.fromBson(definition), true, true);
-  }
-
-  private static SortedSetDocValuesField label(String value) {
-    var field =
-        FieldName.TypeField.TOKEN.getLuceneFieldName(FieldPath.parse("labels"), Optional.empty());
-    return new SortedSetDocValuesField(field, new BytesRef(value));
-  }
-
-  private static Document labels(String prefix, int count) {
-    var doc = new Document();
-    IntStream.range(0, count).forEach(i -> doc.add(label(prefix + i)));
-    return doc;
-  }
-
-  @Test
-  public void bind_tokenConditions_rejectsShadowedPathsInSameScope() throws Exception {
-    var definition = SearchIndexDefinitionBuilder.VALID_INDEX.toBson();
-    definition.put(
-        "mappings",
-        BsonDocument.parse("{fields:{country:{type:'token'},'address.city':{type:'token'}}}"));
-    var index = SearchIndexDefinition.fromBson(definition);
-    var exact = ComputedFields.parse(BsonDocument.parse("{v:{$eq:['$country','US']},country:1}"));
-    var ancestor =
-        ComputedFields.parse(BsonDocument.parse("{address:1,v:{$ne:['Paris','$address.city']}}"));
-
-    assertThat(
-            assertThrows(
-                InvalidQueryException.class, () -> new ComputedBinding(exact, index, false, false)))
-        .hasMessageThat()
-        .contains("computed field country");
-    assertThat(
-            assertThrows(
-                InvalidQueryException.class,
-                () -> new ComputedBinding(ancestor, index, false, false)))
-        .hasMessageThat()
-        .contains("Cannot traverse computed scalar address");
-  }
-
-  @Test
-  public void bind_dynamicChildToken_rejectsParentPathEvenInUnselectedBranch() throws Exception {
-    var definition = SearchIndexDefinitionBuilder.VALID_INDEX.toBson();
-    definition.put(
-        "mappings",
-        BsonDocument.parse(
-            """
-            {fields:{country:{type:'token'},
-                items:{type:'embeddedDocuments',dynamic:{typeSet:'labels'}}}}
-            """));
-    definition.put("typeSets", BsonArray.parse("[{name:'labels',types:[{type:'token'}]}]"));
-    var index = SearchIndexDefinition.fromBson(definition);
-    var fields =
-        ComputedFields.parse(
-            BsonDocument.parse("{'items.v':{$cond:[false,{$eq:['$country','US']},0]}}"));
-
-    assertThat(
-            assertThrows(
-                InvalidQueryException.class,
-                () -> new ComputedBinding(fields, index, false, false)))
-        .hasMessageThat()
-        .contains("across document scopes");
-  }
-
-  @Test
-  public void bind_tokenConditions_requireTokenMappingAndSameScope() throws Exception {
-    var definition = SearchIndexDefinitionBuilder.VALID_INDEX.toBson();
-    definition.put(
-        "mappings",
-        BsonDocument.parse(
-            """
-            {fields:{label:{type:'string'},offers:{type:'embeddedDocuments',
-              fields:{country:{type:'token'}}}}}
-            """));
-    definition.put("storedSource", BsonBoolean.TRUE);
-    var index = SearchIndexDefinition.fromBson(definition);
-    var unmapped =
-        ComputedFields.parse(BsonDocument.parse("{v:{$cond:[false,{$eq:['$label','US']},0]}}"));
-    var crossScope = ComputedFields.parse(BsonDocument.parse("{v:{$eq:['$offers.country','US']}}"));
-
-    assertThat(
-            assertThrows(
-                InvalidQueryException.class,
-                () -> new ComputedBinding(unmapped, index, false, false)))
-        .hasMessageThat()
-        .contains("indexed as token");
-    assertThat(
-            assertThrows(
-                InvalidQueryException.class,
-                () -> new ComputedBinding(crossScope, index, false, false)))
-        .hasMessageThat()
-        .contains("across document scopes");
   }
 
   @Test
@@ -997,53 +468,6 @@ public class ComputedPredicateTest {
           }
         }
       }
-    }
-  }
-
-  @Test
-  public void tokenWorkers_nestedPredicates_followsAliasesAndRetainsEachBindingOnce()
-      throws Exception {
-    var declarations = "{v:{$eq:['$labels','a']},alias:'$v',unused:1}";
-    var first = tokenFields(declarations);
-    var second = tokenFields(declarations);
-    var scope = new MatchAllDocsQuery();
-    var plain = new ComputedPredicate(first, "unused", scope, value -> true);
-    var alias = new ComputedPredicate(first, "alias", scope, value -> true);
-    var other = new ComputedPredicate(second, "v", scope, value -> true);
-    var parents = new QueryBitSetProducer(scope);
-    var child =
-        new WrappedToParentBlockJoinQuery(
-            new ComputedDisjunction(List.of(alias, plain, alias), 1, 1f),
-            parents,
-            org.apache.lucene.search.join.ScoreMode.Max);
-    var profiled =
-        new WrappedQuery(
-            new FunctionScoreQuery(new BoostQuery(child, 2f), DoubleValuesSource.constant(1)));
-    var excluded = new WrappedToChildBlockJoinQuery(new ConstantScoreQuery(other), parents);
-    var query =
-        new BooleanQuery.Builder()
-            .add(plain, BooleanClause.Occur.MUST)
-            .add(new DisjunctionMaxQuery(List.of(scope, profiled), 0f), BooleanClause.Occur.FILTER)
-            .add(excluded, BooleanClause.Occur.MUST_NOT)
-            .build();
-
-    var wrapped = ScoreDetailsWrappedQuery.wrap(new DisableBulkScorerQuery(query));
-
-    assertThat(ScoreDetailsWrappedQuery.wrap(plain).tokenWorkers()).isEmpty();
-    assertThat(wrapped.tokenWorkers())
-        .containsExactly(first.currentWorker(), second.currentWorker());
-  }
-
-  @Test
-  public void tokenWorkers_rewrittenConstant_skipsUnusedTokenBranch() throws Exception {
-    var fields = tokenFields("{v:{$cond:[true,1,{$eq:['$labels','a']}]}}");
-    var predicate = new ComputedPredicate(fields, "v", new MatchAllDocsQuery(), value -> true);
-    var wrapped = ScoreDetailsWrappedQuery.wrap(predicate);
-    try (var reader = new org.apache.lucene.index.MultiReader()) {
-      var rewritten = (ScoreDetailsWrappedQuery) new IndexSearcher(reader).rewrite(wrapped);
-
-      assertThat(wrapped.tokenWorkers()).hasSize(1);
-      assertThat(rewritten.tokenWorkers()).isEmpty();
     }
   }
 
@@ -1408,123 +832,6 @@ public class ComputedPredicateTest {
   }
 
   @Test
-  public void scopedSort_siblingKeysRevisitChildBlocks_boundsReaderOpens() throws Exception {
-    assertScopedTokenWork(4, 1, 1);
-  }
-
-  @Test
-  public void scopedSort_wideChildBlocks_boundsReaderOpens() throws Exception {
-    assertScopedTokenWork(257, 1, 1);
-  }
-
-  @Test
-  public void scopedSort_alternatingTermsInWideChildBlocks_boundsPostingsStarts() throws Exception {
-    assertScopedTokenWork(257, 2, 1);
-  }
-
-  @Test
-  public void scopedSort_alternatingTermsAcrossColumns_boundsEveryChildPass() throws Exception {
-    assertScopedTokenWork(257, 2, 8);
-  }
-
-  private static void assertScopedTokenWork(int childCount, int termsPerField, int columns)
-      throws Exception {
-    var owner = FieldPath.parse("lots");
-    var mappings = BsonDocument.parse("{fields:{lots:{type:'embeddedDocuments',fields:{}}}}");
-    var mapped = mappings.getDocument("fields").getDocument("lots").getDocument("fields");
-    var fields = new ArrayList<String>();
-    var tests = new BsonArray();
-    for (int i = 0; i < columns; i++) {
-      String name = "tag" + i;
-      mapped.put(name, BsonDocument.parse("{type:'token'}"));
-      String path = "lots." + name;
-      fields.add(
-          FieldName.TypeField.TOKEN.getLuceneFieldName(FieldPath.parse(path), Optional.of(owner)));
-      tests.add(BsonDocument.parse("{$eq:['$" + path + "','ok']}"));
-      if (termsPerField == 2) {
-        tests.add(BsonDocument.parse("{$eq:['$" + path + "','backup']}"));
-      }
-    }
-    var condition = tests.size() == 1 ? tests.getFirst() : new BsonDocument("$or", tests);
-    var definition = SearchIndexDefinitionBuilder.VALID_INDEX.toBson();
-    definition.put("mappings", mappings);
-    var roots = HasRootQueryFactory.ROOT_DOCUMENTS_QUERY;
-    var children = (TermQuery) EmbeddedDocumentQueryFactory.parentFilter(Optional.of(owner));
-    try (var dir = new ByteBuffersDirectory();
-        var writer = new IndexWriter(dir, new IndexWriterConfig())) {
-      for (int parent = 0; parent < 6; parent++) {
-        // Parent 2 must match solely through the second term, outside the trailing 64 docs.
-        boolean backup = termsPerField == 2 && parent == 2;
-        int matchAt = backup ? childCount / 2 : 0;
-        String matchingTag = backup ? "backup" : "ok";
-        for (int child = 0; child < childCount; child++) {
-          var doc = tagged(children.getTerm(), "child", child);
-          for (int i = 0; i < fields.size(); i++) {
-            // Mix dense runs, long gaps, and a hit only in the last column.
-            String value;
-            if (columns > 1 && (parent == 0 || parent == 4) && child % columns == i) {
-              value = (child / columns) % 2 == 0 ? "ok" : "backup";
-            } else if (i == columns - 1 && child == matchAt && parent % 2 == 0) {
-              value = matchingTag;
-            } else {
-              value = "other";
-            }
-            doc.add(new SortedSetDocValuesField(fields.get(i), new BytesRef(value)));
-            doc.add(new StringField(fields.get(i), value, Field.Store.NO));
-          }
-          writer.addDocument(doc);
-        }
-        writer.addDocument(tagged(roots.getTerm(), "root", parent));
-      }
-      try (var reader = DirectoryReader.open(writer)) {
-        var leaf = new CountingTokenReader(reader.leaves().getFirst().reader(), fields);
-        var declarations = new BsonDocument();
-        for (int i = 0; i < 4; i++) {
-          declarations.put(
-              "lots.k" + i,
-              new BsonDocument(
-                  "$cond", new BsonArray(List.of(condition, new BsonInt32(1), new BsonInt32(0)))));
-        }
-        var binding =
-            new ComputedBinding(
-                ComputedFields.parse(declarations),
-                SearchIndexDefinition.fromBson(definition),
-                true,
-                true);
-        var keys = new SortField[4];
-        for (int i = 0; i < keys.length; i++) {
-          keys[i] =
-              binding.scopedSort(
-                  FieldPath.parse("lots.k" + i),
-                  UserFieldSortOptions.DEFAULT_DESC,
-                  owner,
-                  children,
-                  leaf);
-        }
-
-        var hits = new IndexSearcher(leaf).search(roots, 6, new Sort(keys)).scoreDocs;
-
-        assertThat(hits).hasLength(6);
-        for (int i = 0; i < hits.length; i++) {
-          var hit = (FieldDoc) hits[i];
-          int parent = hit.doc / (childCount + 1);
-          assertThat(parent % 2).isEqualTo(i < 3 ? 0 : 1);
-          assertThat(hit.fields)
-              .asList()
-              .containsExactlyElementsIn(
-                  Collections.nCopies(keys.length, new BsonInt64(i < 3 ? 1 : 0)));
-        }
-        assertThat(leaf.opens).isEqualTo(0);
-        assertThat(leaf.seeks).isEqualTo(tests.size());
-        assertThat(leaf.dictionaries).isAtMost(2 * columns);
-        assertThat(leaf.visits).isEqualTo(0);
-        // One start per target and extra pass over a parent, regardless of child count.
-        assertThat(leaf.postings).isAtMost(tests.size() * 6 * (keys.length - 2));
-      }
-    }
-  }
-
-  @Test
   public void scopedSort_explicitNullAndMissing_preservesSelectorOrder() throws Exception {
     var definition = SearchIndexDefinitionBuilder.VALID_INDEX.toBson();
     definition.put(
@@ -1568,12 +875,6 @@ public class ComputedPredicateTest {
         }
       }
     }
-  }
-
-  private static Document tagged(Term scope, String state, int units) {
-    var result = document(state, "{units:" + units + "}");
-    result.add(new StringField(scope.field(), scope.text(), Field.Store.NO));
-    return result;
   }
 
   @Test

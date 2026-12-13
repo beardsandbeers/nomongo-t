@@ -20,7 +20,7 @@ For `{$eq: ["$country", "US"]}`, the compiler shares one exact comparison per pa
 | Physical name → worker column | String value equality, including on hits | Identity using the binding's shared name |
 | Normalized term → posting or ordinal | Identity in [ComputedTokenLookup](../src/main/java/com/xgen/mongot/index/lucene/query/ComputedTokenLookup.java) | Unchanged |
 
-[ComputedTokenScoreDetailsTest](../src/test/unit/java/com/xgen/mongot/index/lucene/ComputedTokenScoreDetailsTest.java) originally used 500 long **literals** on the short path `$label0`. It checked full seeks and explanation trees. All of those checks can pass while the middle lookup repeatedly compares 4,096 characters. The earlier reader and replay repairs still apply.
+[The two-leaf replay fixture](../src/test/unit/java/com/xgen/mongot/index/lucene/ComputedTokenReplayFixture.java) originally used 500 long **literals** on the short path `$label0`. It checked full seeks and explanation trees. All of those checks can pass while the middle lookup repeatedly compares 4,096 characters. The earlier reader and replay repairs still apply.
 
 ## Experiments before implementation
 
@@ -57,7 +57,7 @@ The pinned Lucene fork `10.4.0-5` retains the field reference passed to `Term(St
 
 ### Checks that distinguish the alternatives
 
-1. In [ComputedPredicateTest.tokenTerms_reboundDualScope_keysAreExactAndTermsRespectTheNormalizer](../src/test/unit/java/com/xgen/mongot/index/lucene/query/ComputedPredicateTest.java), the second binding's exact root must produce distinct terms for `US` and `us` with **the same field reference**. This failed on the baseline. In the first binding the lowercase root still shares the whole term. Keep the opposite child normalizer, distinct physical fields, fresh equal raw key miss and rebinding of the same parse. Exercise the local analyzer here and the production analyzer below.
+1. In [ComputedBindingTest.tokenTerms_reboundDualScope_keysAreExactAndTermsRespectTheNormalizer](../src/test/unit/java/com/xgen/mongot/index/lucene/query/ComputedBindingTest.java), the second binding's exact root must produce distinct terms for `US` and `us` with **the same field reference**. This failed on the baseline. In the first binding the lowercase root still shares the whole term. Keep the opposite child normalizer, distinct physical fields, fresh equal raw key miss and rebinding of the same parse. Exercise the local analyzer here and the production analyzer below.
 2. In [LuceneSearchQueryFactoryDistributorTest](../src/test/unit/java/com/xgen/mongot/index/lucene/query/LuceneSearchQueryFactoryDistributorTest.java), build the long single-field fixture above with the production writer, raw BSON, actual factory, one leaf and [CountingTokenReader](../src/test/unit/java/com/xgen/mongot/index/lucene/query/CountingTokenReader.java). Use the exact keys from the parsed declaration. `tokenTerms(name)` returns its whole scope. Assert 500 distinct normalized terms sharing one field reference, the exact IDs and scores, first-search opens, seeks and starts above, and zero sorted-set opens. Test count separately. Keep the fixture generation in helpers.
 3. Give two lowercase fields a common prefix of 4,094 characters, then append `Aa` and `BB` respectively. Assert that their physical names differ and their Java hashes agree. Index four documents with neither value, `Us` only on the first field, `Us` only on the second and both. Bind both comparisons together. Search the fields separately on the same thread and leaf. Expect document IDs `[1, 3]` and `[2, 3]` respectively. Hold `binding.currentWorker()` strongly through the assertions. Each bound name must return its own populated lookup and a fresh equal string must miss. Use the production `cachedColumn` method. An absent column can share the missing sentinel, so two absent fields cannot prove isolation.
 4. Keep the original short-path replay fixture. In a combined check run the [two-leaf replay](computed-token-execution-plan.md#3-check-interacting-mechanisms-before-merging) with eight distinct equal-hash 4,096-character paths, 500 long-prefix literals, reversed duplicate, alias and optional scored term. Compare each hit's score and full explanation to the grouped control, with 509 full seeks per leaf on interleaved and reverse replay. Preserve the existing cancellation, retry and late-registration checks at 64, 129 and 130 seeks.
@@ -81,9 +81,9 @@ Run these focused tests from the repository root. The compatibility manifest alo
 base=//src/test/unit/java/com/xgen/mongot/index
 bazel test --lockfile_mode=off --nocache_test_results --test_output=errors \
   "$base/query:ComputedFieldsTest" \
-  "$base/lucene/query:"{ComputedPredicateTest,LuceneSearchQueryFactoryDistributorTest,ScoreDetailsWrappedQueryTest} \
+  "$base/lucene/query:"{ComputedBindingTest,ComputedPredicateTest,LuceneSearchQueryFactoryDistributorTest,ScoreDetailsWrappedQueryTest} \
   "$base/lucene/query:"{EqualsQueryFactoryTest,EqualsVectorQueryFactoryTest,InQueryFactoryTest,InVectorQueryFactoryTest,VectorSearchFilterQueryFactoryTest} \
-  "$base/lucene:"{ComputedTokenScoreDetailsTest,LuceneScoreDetailsManagerTest,MultiLuceneSearchIndexReaderTest} \
+  "$base/lucene:"{LuceneScoreDetailsManagerTest,MultiLuceneSearchIndexReaderTest} \
   "$base/lucene:"{LuceneSearchBatchProducerTest,LuceneOperatorSearchManagerTest,LuceneAggregationSearchManagerTest}
 ```
 

@@ -28,7 +28,6 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
-import java.util.stream.IntStream;
 import org.apache.lucene.analysis.core.KeywordAnalyzer;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.FilterLeafReader;
@@ -50,39 +49,17 @@ import org.bson.BsonArray;
 import org.bson.BsonDocument;
 import org.bson.BsonInt32;
 import org.bson.BsonString;
-import org.junit.Test;
 
-public class ComputedTokenScoreDetailsTest {
+/** Exercises score replay on two leaves with interleaved hits and long token literals. */
+final class ComputedTokenReplayFixture {
+  static final int COLUMNS = 8;
   private static final int ROWS = 128;
-  private static final int COLUMNS = 8;
   private static final int LONG_LITERALS = 500;
   private static final String PADDING = "x".repeat(7996);
 
-  @Test
-  public void getScoreDetails_interleavedLeaves_resolvesEachTermOnceAndPreservesScores()
-      throws Exception {
-    assertReplay(IntStream.range(0, COLUMNS).mapToObj(i -> "label" + i).toList());
-  }
+  private ComputedTokenReplayFixture() {}
 
-  @Test
-  public void getScoreDetails_collidingLongPaths_resolvesEachTermOnceAndPreservesScores()
-      throws Exception {
-    // Each Aa/BB pair contributes the same Java hash. Only the last six characters vary.
-    var prefix = "x".repeat(4090);
-    var paths =
-        List.of("AaAaAa", "AaAaBB", "AaBBAa", "AaBBBB", "BBAaAa", "BBAaBB", "BBBBAa", "BBBBBB")
-            .stream()
-            .map(suffix -> prefix + suffix)
-            .toList();
-    assertThat(paths).hasSize(COLUMNS);
-    assertThat(paths).containsNoDuplicates();
-    assertThat(paths.stream().map(String::length).distinct()).containsExactly(4096);
-    assertThat(paths.stream().map(String::hashCode).distinct().count()).isEqualTo(1);
-
-    assertReplay(paths);
-  }
-
-  private static void assertReplay(List<String> paths) throws Exception {
+  static void assertReplay(List<String> paths) throws Exception {
     var index = indexDefinition(paths);
     var metrics = SearchIndex.mockMetricsFactory();
     var flags = FeatureFlags.withQueryFeaturesEnabled();
@@ -236,7 +213,10 @@ public class ComputedTokenScoreDetailsTest {
     // A second batch on the same manager starts at the opposite end of the index.
     first.seeks = 0;
     second.seeks = 0;
-    assertThat(manager.getScoreDetails(searcher, reversed)).isEqualTo(byDoc.reversed());
+
+    var reversedDetails = manager.getScoreDetails(searcher, reversed);
+
+    assertThat(reversedDetails).isEqualTo(byDoc.reversed());
     assertThat(first.seeks).isEqualTo(COLUMNS + LONG_LITERALS + 1);
     assertThat(second.seeks).isEqualTo(COLUMNS + LONG_LITERALS + 1);
   }

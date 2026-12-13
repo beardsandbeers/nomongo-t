@@ -19,6 +19,7 @@ final class CountingTokenReader extends FilterLeafReader {
   int postings;
   int dictionaries;
   int seeks;
+  private boolean failNextSeek;
   private final List<String> tokenFields;
 
   CountingTokenReader(LeafReader reader) {
@@ -32,6 +33,17 @@ final class CountingTokenReader extends FilterLeafReader {
   CountingTokenReader(LeafReader reader, List<String> tokenFields) {
     super(reader);
     this.tokenFields = tokenFields;
+  }
+
+  record Work(int opens, int lookups, int visits, int postings, int dictionaries, int seeks) {}
+
+  Work snapshot() {
+    return new Work(
+        this.opens, this.lookups, this.visits, this.postings, this.dictionaries, this.seeks);
+  }
+
+  void failNextSeek() {
+    this.failNextSeek = true;
   }
 
   @Override
@@ -48,7 +60,12 @@ final class CountingTokenReader extends FilterLeafReader {
           @Override
           public boolean seekExact(BytesRef term) throws IOException {
             CountingTokenReader.this.seeks++;
-            return super.seekExact(term);
+            boolean found = super.seekExact(term);
+            if (CountingTokenReader.this.failNextSeek) {
+              CountingTokenReader.this.failNextSeek = false;
+              throw new IOException("failed after token seek");
+            }
+            return found;
           }
 
           @Override

@@ -42,7 +42,7 @@ An identity map alone lost duplicate comparisons because the set had already col
 ### Prove each boundary
 
 - In [ComputedFieldsTest](../src/test/unit/java/com/xgen/mongot/index/query/ComputedFieldsTest.java), evaluate an `$and` containing both orders of `country == "US"` with a callback returning true so both run. Add a sibling `$ne`, a named reference and a BSON round trip. Assert identical callback objects and declaration keys within each parse, independent lifetimes across parses, correct polarity and unchanged cost. Keep distinct paths, case variants and equal-hash strings such as `Aa` and `BB` distinct at this layer.
-- In [ComputedPredicateTest](../src/test/unit/java/com/xgen/mongot/index/lucene/query/ComputedPredicateTest.java), exercise a package-private read-only lookup used in production. A compiled key resolves and a fresh value-equal key misses. This catches accidental conversion back to `Map.copyOf`. Verify that two raw variants can share a normalized term on a lowercase column while the same raw comparison resolves independently on an exact child column. Swap the normalizers and rebind the same parse. Assert IDs and values in each scope.
+- In [ComputedBindingTest](../src/test/unit/java/com/xgen/mongot/index/lucene/query/ComputedBindingTest.java), exercise a package-private read-only lookup used in production. A compiled key resolves and a fresh value-equal key misses. This catches accidental conversion back to `Map.copyOf`. Verify that two raw variants can share a normalized term on a lowercase column while the same raw comparison resolves independently on an exact child column. Swap the normalizers and rebind the same parse. Assert IDs and values in each scope.
 - Run the long-prefix fixture again, including a hit late in the alternatives. Require no per-document raw string comparison in the lookup profile. The in-memory trials took about 10–15 ms for the long-prefix miss. Keep the existing one-seek repeated literal test with every scoring occurrence counted, the many-column tests and the unused-declaration checks.
 
 ## 2. Bound token work during score explanation
@@ -93,7 +93,7 @@ The [manager tests](../src/test/unit/java/com/xgen/mongot/index/lucene/LuceneSco
 
 A successful score fallback can hide damage to the next page. If `PostingsEnum.advance` moves and then throws, [Position](../src/main/java/com/xgen/mongot/index/lucene/query/ComputedTokenLookup.java) still has the old lower bound for its sparse gap. A later probe can incorrectly skip a matching document. On a doc-values-only reader, `nextOrd` can consume a value before the cursor updates its remaining count.
 
-[ComputedBinding](../src/main/java/com/xgen/mongot/index/lucene/query/ComputedBinding.java) discards the affected worker's entry for that physical column before propagating a recoverable read failure. The next read rebuilds it on demand, including any normalized aliases. Updating only the gap bound would leave the ordinal problem and assume the failed reader was safe to reuse. Clearing the entire worker would also force unrelated columns to repeat their dictionary work. Keep cancellation checks between completed operations separate from failed reads.
+The [binding worker](../src/main/java/com/xgen/mongot/index/lucene/query/ComputedBinding.java) selects the leaf, reads the token column and discards only that column before propagating a recoverable read failure. The next read rebuilds it on demand, including any normalized aliases. Updating only the gap bound would leave the ordinal problem and assume the failed reader was safe to reuse. Clearing the entire worker would also force unrelated columns to repeat their dictionary work. Keep cancellation checks between completed operations separate from failed reads. The [factory test](../src/test/unit/java/com/xgen/mongot/index/lucene/query/LuceneSearchQueryFactoryDistributorTest.java) fails a seek after a new literal arrives and checks that the healthy column stays open while the failed column recovers both literals on retry.
 
 The [score manager tests](../src/test/unit/java/com/xgen/mongot/index/lucene/LuceneScoreDetailsManagerTest.java) retain the worker across calls so garbage collection cannot hide the bug. Use one leaf, no stored source and one hit per page. Give document 1 a scoring bonus. Throw once after the posting moves during score replay, then call `getMoreTopDocs` with the original query.
 
@@ -103,6 +103,17 @@ The [score manager tests](../src/test/unit/java/com/xgen/mongot/index/lucene/Luc
 | `$ne` | US, CA, US, CA | Document 0 | Document 3 |
 
 For the ordinal path, use one document containing `["US", "ZZ"]`. Fail after consuming `US`, retry the same document, and compare the entire explanation to a clean run. Verify that only the first result is a placeholder. Include controls with no error, a failure before movement and a fresh worker. Also check forward and trailing positions beyond the 64-document window and count reader opens for an unaffected column.
+
+### Check work before the next consumer runs
+
+Capture counters and reader identity immediately before and after each operation that can fail, retry or resume. Assert those snapshots alongside the final hits and scores. A later consumer can finish work that the first retry should have completed. Both paths can end with five seeks.
+
+| Regression | Intermediate checks |
+| --- | --- |
+| [Late seek failure](../src/test/unit/java/com/xgen/mongot/index/lucene/query/LuceneSearchQueryFactoryDistributorTest.java) | Warming two columns takes two seeks. The failed seek for `CA` brings the total to three. Retrying through the `us` alias must reach five seeks with one new dictionary iterator. Asking for `CA` next adds no work. |
+| [Retry through a missing value](../src/test/unit/java/com/xgen/mongot/index/lucene/query/LuceneSearchQueryFactoryDistributorTest.java) | Retry the in-range miss `MX` first. The retry resolves both `MX` and `US` in one pass. Reading the matching alias and repeating the miss reuse that work. |
+| [Cancellation](../src/test/unit/java/com/xgen/mongot/index/lucene/query/ComputedBindingTest.java) | After 64 of 129 seeks, a resolved hit and miss must remain usable without advancing the batch. Requesting the unresolved term finishes the batch. On the ordinal path, an independent earlier read must leave the interrupted scan able to resume. |
+| [Score fallback](../src/test/unit/java/com/xgen/mongot/index/lucene/LuceneScoreDetailsManagerTest.java) | Capture the failure and token open count before the next call. Fallback opens no replacement. The next page or same-document ordinal retry opens one. |
 
 ## 3. Check interacting mechanisms before merging
 
@@ -117,7 +128,7 @@ Take the interleaved 256-hit fixture with the optional scoring column. Add 500 d
 | Replay change only | 1,018 | 7.8 MB | 4,240 ms |
 | Both changes | 1,018 | 7.8 MB | 18 ms |
 
-All four variants returned the expected ordered hits and scores and the same ordered BSON explanation checksum for each sort. Collection took 2,034 seeks in each case and is excluded from the table. The [permanent regression](../src/test/unit/java/com/xgen/mongot/index/lucene/ComputedTokenScoreDetailsTest.java) checks each slot against independently expected scores and the complete detail trees from grouped replay. The probe times vary with JIT and GC. Neither elapsed time nor seek count alone establishes correctness.
+All four variants returned the expected ordered hits and scores and the same ordered BSON explanation checksum for each sort. Collection took 2,034 seeks in each case and is excluded from the table. The [permanent regression](../src/test/unit/java/com/xgen/mongot/index/lucene/LuceneScoreDetailsManagerTest.java) checks each slot against independently expected scores and the complete detail trees from grouped replay. The probe times vary with JIT and GC. Neither elapsed time nor seek count alone establishes correctness.
 
 ### Protect adjacent callers
 
@@ -137,17 +148,17 @@ Start each repair with its failing regression on the working baseline. Run its f
 ```bash
 bazel test --lockfile_mode=off --nocache_test_results --test_output=errors \
   //src/test/unit/java/com/xgen/mongot/index/query:ComputedFieldsTest \
+  //src/test/unit/java/com/xgen/mongot/index/lucene/query:ComputedBindingTest \
   //src/test/unit/java/com/xgen/mongot/index/lucene/query:ComputedPredicateTest \
   //src/test/unit/java/com/xgen/mongot/index/lucene/query:LuceneSearchQueryFactoryDistributorTest \
   //src/test/unit/java/com/xgen/mongot/index/lucene/query:ScoreDetailsWrappedQueryTest \
   //src/test/unit/java/com/xgen/mongot/index/lucene/query/weights:WrappedExplainWeightTest \
-  //src/test/unit/java/com/xgen/mongot/index/lucene:ComputedTokenScoreDetailsTest \
   //src/test/unit/java/com/xgen/mongot/index/lucene:LuceneScoreDetailsManagerTest \
   //src/test/unit/java/com/xgen/mongot/index/lucene:LuceneSearchBatchProducerTest \
   //src/test/unit/java/com/xgen/mongot/index/lucene:MultiLuceneSearchIndexReaderTest
 ```
 
-Rebuild the broad inventory from the [checked-in targets](../src/test/unit/computed_search_fields_compatibility.targets). The union resolves to 202 labels, covering the earlier 198, the combined regression and three additional vector controls.
+Rebuild the broad inventory from the [checked-in targets](../src/test/unit/computed_search_fields_compatibility.targets). The union resolves to 202 labels, including the binding tests, combined score replay regression and three vector controls.
 
 ```bash
 set -eu

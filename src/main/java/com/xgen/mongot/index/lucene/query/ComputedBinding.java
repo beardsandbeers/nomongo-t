@@ -140,7 +140,7 @@ public final class ComputedBinding {
       }
     }
 
-    void select(LeafReader leaf) {
+    private void select(LeafReader leaf) {
       if (this.lastLeaf != leaf) {
         this.lastLeaf = leaf;
         this.fields = null;
@@ -150,11 +150,37 @@ public final class ComputedBinding {
       }
     }
 
-    StoredFields open(LeafReader leaf) throws IOException {
+    private StoredFields open(LeafReader leaf) throws IOException {
+      select(leaf);
       if (this.fields == null) {
         this.fields = leaf.storedFields();
       }
       return this.fields;
+    }
+
+    private boolean matchesToken(LeafReader leaf, Term term, int doc, ComputedBinding binding)
+        throws IOException {
+      select(leaf);
+      var field = term.field();
+      try {
+        @Var var lookup = cachedColumn(field);
+        if (lookup == null) {
+          lookup = ComputedTokenLookup.open(leaf, field, binding::activeTerms);
+          cacheColumn(field, lookup);
+        }
+        return lookup.matches(term, doc);
+      } catch (IOException
+          | UncheckedIOException
+          | NullPointerException
+          | UnsupportedOperationException
+          | IllegalArgumentException
+          | ArithmeticException e) {
+        // A recoverable read failure can leave the iterator ahead of its recorded position.
+        // Reopen only this column on retry or getMore. Cooperative cancellation preserves
+        // completed dictionary entries and propagates outside this catch.
+        discardColumn(field);
+        throw e;
+      }
     }
   }
 
@@ -784,36 +810,15 @@ public final class ComputedBinding {
         if (this.worker == null || !this.worker.owner.refersTo(thread)) {
           this.worker = currentWorker();
         }
-        this.worker.select(leaf.reader());
         return this.worker;
       }
 
       private boolean matchesToken(TokenMatch match) {
-        var term = terms.get(match);
-        var owner = worker();
         try {
-          @Var var lookup = owner.cachedColumn(term.field());
-          if (lookup == null) {
-            lookup =
-                ComputedTokenLookup.open(
-                    leaf.reader(), term.field(), ComputedBinding.this::activeTerms);
-            owner.cacheColumn(term.field(), lookup);
-          }
-          return lookup.matches(term, this.currentDoc);
+          return worker()
+              .matchesToken(leaf.reader(), terms.get(match), this.currentDoc, ComputedBinding.this);
         } catch (IOException e) {
-          // A failed read can move the iterator before its position is recorded. Score
-          // replay can recover and reuse this worker for an earlier document on getMore.
-          owner.discardColumn(term.field());
           throw new UncheckedIOException(e);
-        } catch (UncheckedIOException
-            | NullPointerException
-            | UnsupportedOperationException
-            | IllegalArgumentException
-            | ArithmeticException e) {
-          // Other failures handled by replay or expression evaluation have the same risk.
-          // Cooperative cancellation leaves completed dictionary entries safe to reuse.
-          owner.discardColumn(term.field());
-          throw e;
         }
       }
 

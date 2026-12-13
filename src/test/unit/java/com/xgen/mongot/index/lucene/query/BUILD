@@ -81,6 +81,8 @@ java_test_suite(
         "AutocompleteQueryFactoryTest.java",
         "BooleanRangeQueryFactoryTest.java",
         "BooleanRangeVectorQueryFactoryTest.java",
+        "ComputedBindingTest.java",
+        "ComputedFieldFixtures.java",
         "ComputedPredicateTest.java",
         "CountingTokenReader.java",
         "DateRangeQueryFactoryTest.java",

@@ -492,6 +492,34 @@ public class LuceneScoreDetailsManagerTest {
   }
 
   @Test
+  public void getScoreDetails_interleavedLeaves_resolvesEachTermOnceAndPreservesScores()
+      throws Exception {
+    var paths =
+        IntStream.range(0, ComputedTokenReplayFixture.COLUMNS).mapToObj(i -> "label" + i).toList();
+
+    ComputedTokenReplayFixture.assertReplay(paths);
+  }
+
+  @Test
+  public void getScoreDetails_collidingLongPaths_resolvesEachTermOnceAndPreservesScores()
+      throws Exception {
+    // Each Aa/BB pair contributes the same Java hash. Only the last six characters vary.
+    var prefix = "x".repeat(4090);
+    var paths =
+        List.of("AaAaAa", "AaAaBB", "AaBBAa", "AaBBBB", "BBAaAa", "BBAaBB", "BBBBAa", "BBBBBB")
+            .stream()
+            .map(suffix -> prefix + suffix)
+            .toList();
+
+    assertThat(paths).hasSize(ComputedTokenReplayFixture.COLUMNS);
+    assertThat(paths).containsNoDuplicates();
+    assertThat(paths.stream().map(String::length).distinct()).containsExactly(4096);
+    assertThat(paths.stream().map(String::hashCode).distinct().count()).isEqualTo(1);
+
+    ComputedTokenReplayFixture.assertReplay(paths);
+  }
+
+  @Test
   public void getScoreDetails_interleavedTokenAlias_restoresEveryOriginalSlot() throws Exception {
     withReplayIndex(
         fixture -> {
@@ -648,17 +676,23 @@ public class LuceneScoreDetailsManagerTest {
             // Hold the worker across all three calls so GC cannot hide a stale iterator.
             var workers = ScoreDetailsWrappedQuery.wrap(query).tokenWorkers();
             var first = pages.initialSearch(reference, 1).topDocs;
+            int opensAfterCollection = reader.tokenOpens;
             reader.armed = true;
 
             var details = new LuceneScoreDetailsManager(query).getScoreDetails(searcher, first);
+            boolean failedDuringReplay = reader.failed;
+            int opensAfterReplay = reader.tokenOpens;
             var next = pages.getMoreTopDocs(reference, first.scoreDocs[0], 1);
             Reference.reachabilityFence(workers);
 
             assertThat(workers).hasSize(1);
             assertThat(first.scoreDocs[0].doc).isEqualTo(1);
             assertThat(first.totalHits.value()).isEqualTo(2);
-            assertThat(reader.failed).isTrue();
+            assertThat(opensAfterCollection).isEqualTo(1);
+            assertThat(failedDuringReplay).isTrue();
+            assertThat(opensAfterReplay).isEqualTo(opensAfterCollection);
             assertThat(details).containsExactly(new ScoreDetails(2f, query.toString(), List.of()));
+            assertThat(reader.tokenOpens).isEqualTo(opensAfterReplay + 1);
             assertThat(next.scoreDocs).hasLength(1);
             assertThat(next.scoreDocs[0].doc).isEqualTo(expectedNextDoc);
             assertThat(next.scoreDocs[0].score).isEqualTo(1f);
@@ -683,12 +717,16 @@ public class LuceneScoreDetailsManagerTest {
             var workers = ScoreDetailsWrappedQuery.wrap(query).tokenWorkers();
 
             var details = manager.getScoreDetails(searcher, hits);
+            boolean failedDuringReplay = reader.failed;
+            int opensAfterReplay = reader.tokenOpens;
             var retry = manager.getScoreDetails(searcher, hits);
             Reference.reachabilityFence(workers);
 
             assertThat(workers).hasSize(1);
-            assertThat(reader.failed).isTrue();
+            assertThat(failedDuringReplay).isTrue();
+            assertThat(opensAfterReplay).isEqualTo(1);
             assertThat(details).containsExactly(new ScoreDetails(2f, query.toString(), List.of()));
+            assertThat(reader.tokenOpens).isEqualTo(opensAfterReplay + 1);
             assertThat(clean.getFirst().getDetails()).isNotEmpty();
             assertThat(retry).isEqualTo(clean);
           }
@@ -705,6 +743,7 @@ public class LuceneScoreDetailsManagerTest {
     private final FailurePoint point;
     private boolean armed;
     private boolean failed;
+    private int tokenOpens;
 
     FailingTokenReader(LeafReader reader, FailurePoint point) {
       super(reader);
@@ -732,6 +771,8 @@ public class LuceneScoreDetailsManagerTest {
       if (!FieldName.TypeField.TOKEN.isTypeOf(field)) {
         return super.terms(field);
       }
+      // Both postings and ordinal fallback probe terms once when opening a token column.
+      this.tokenOpens++;
       if (this.point == FailurePoint.NEXT_ORD) {
         return null;
       }
@@ -913,23 +954,28 @@ public class LuceneScoreDetailsManagerTest {
                   .mapToObj(i -> new ScoreDoc(127 - i % 128, 1f))
                   .toArray(ScoreDoc[]::new);
           var hits = new TopDocs(new TotalHits(docs.length, TotalHits.Relation.EQUAL_TO), docs);
-          var checks = new AtomicInteger();
 
-          try (var ignored =
-              QueryCancellation.openScope(
-                  () -> {
-                    if (checks.incrementAndGet() == 2) {
-                      throw new DeadlineExceededException();
-                    }
-                  })) {
+          try (var ignored = QueryCancellation.openScope(deadlineOnSecondCheck())) {
             Assert.assertThrows(
                 DeadlineExceededException.class, () -> manager.getScoreDetails(searcher, hits));
           }
 
           assertThat(searcher.visits).isEmpty();
           assertThat(hits.scoreDocs[0].doc).isEqualTo(127);
-          assertThat(manager.getScoreDetails(searcher, hits)).hasSize(1024);
+
+          var retry = manager.getScoreDetails(searcher, hits);
+
+          assertThat(retry).hasSize(1024);
         });
+  }
+
+  private static Runnable deadlineOnSecondCheck() {
+    var checks = new AtomicInteger();
+    return () -> {
+      if (checks.incrementAndGet() == 2) {
+        throw new DeadlineExceededException();
+      }
+    };
   }
 
   @Test

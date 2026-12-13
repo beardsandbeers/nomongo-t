@@ -1,25 +1,35 @@
 package com.xgen.mongot.index.lucene.query;
 
+import static com.google.common.truth.Truth.assertThat;
+import static com.xgen.mongot.index.lucene.query.ComputedFieldFixtures.tokenFields;
 import static com.xgen.mongot.index.lucene.query.util.BooleanComposer.filterClause;
 import static com.xgen.mongot.index.lucene.query.util.BooleanComposer.mustClause;
 import static com.xgen.mongot.index.lucene.query.util.BooleanComposer.shouldClause;
 
+import com.xgen.mongot.index.lucene.query.custom.ComputedDisjunction;
+import com.xgen.mongot.index.lucene.query.custom.WrappedQuery;
 import com.xgen.mongot.index.lucene.query.util.DisableBulkScorerQuery;
 import com.xgen.mongot.index.lucene.query.util.WrappedToChildBlockJoinQuery;
 import com.xgen.mongot.index.lucene.query.util.WrappedToParentBlockJoinQuery;
 import com.xgen.testing.TestUtils;
 import com.xgen.testing.mongot.index.lucene.query.ScoreDetailsWrappedQueryBuilder;
 import java.io.IOException;
+import java.util.List;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.MultiReader;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.queries.function.FunctionScoreQuery;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.ConstantScoreQuery;
+import org.apache.lucene.search.DisjunctionMaxQuery;
+import org.apache.lucene.search.DoubleValuesSource;
 import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.MultiTermQuery;
 import org.apache.lucene.search.PrefixQuery;
 import org.apache.lucene.search.Query;
@@ -32,6 +42,56 @@ import org.junit.Assert;
 import org.junit.Test;
 
 public class ScoreDetailsWrappedQueryTest {
+  @Test
+  public void tokenWorkers_nestedPredicates_followsAliasesAndRetainsEachBindingOnce()
+      throws Exception {
+    var declarations = "{v:{$eq:['$labels','a']},alias:'$v',unused:1}";
+    var first = tokenFields(declarations);
+    var second = tokenFields(declarations);
+    var scope = new MatchAllDocsQuery();
+    var plain = new ComputedPredicate(first, "unused", scope, value -> true);
+    var alias = new ComputedPredicate(first, "alias", scope, value -> true);
+    var other = new ComputedPredicate(second, "v", scope, value -> true);
+    var parents = new QueryBitSetProducer(scope);
+    var child =
+        new WrappedToParentBlockJoinQuery(
+            new ComputedDisjunction(List.of(alias, plain, alias), 1, 1f), parents, ScoreMode.Max);
+    var profiled =
+        new WrappedQuery(
+            new FunctionScoreQuery(new BoostQuery(child, 2f), DoubleValuesSource.constant(1)));
+    var excluded = new WrappedToChildBlockJoinQuery(new ConstantScoreQuery(other), parents);
+    var query =
+        new BooleanQuery.Builder()
+            .add(plain, BooleanClause.Occur.MUST)
+            .add(new DisjunctionMaxQuery(List.of(scope, profiled), 0f), BooleanClause.Occur.FILTER)
+            .add(excluded, BooleanClause.Occur.MUST_NOT)
+            .build();
+
+    var wrapped = ScoreDetailsWrappedQuery.wrap(new DisableBulkScorerQuery(query));
+    var noTokens = ScoreDetailsWrappedQuery.wrap(plain).tokenWorkers();
+    var workers = wrapped.tokenWorkers();
+
+    assertThat(noTokens).isEmpty();
+    assertThat(workers).containsExactly(first.currentWorker(), second.currentWorker());
+  }
+
+  @Test
+  public void tokenWorkers_rewrittenConstant_skipsUnusedTokenBranch() throws Exception {
+    var fields = tokenFields("{v:{$cond:[true,1,{$eq:['$labels','a']}]}}");
+    var predicate = new ComputedPredicate(fields, "v", new MatchAllDocsQuery(), value -> true);
+    var wrapped = ScoreDetailsWrappedQuery.wrap(predicate);
+    try (var reader = new MultiReader()) {
+      var searcher = new IndexSearcher(reader);
+
+      var rewritten = (ScoreDetailsWrappedQuery) searcher.rewrite(wrapped);
+      var originalWorkers = wrapped.tokenWorkers();
+      var remainingWorkers = rewritten.tokenWorkers();
+
+      assertThat(originalWorkers).hasSize(1);
+      assertThat(remainingWorkers).isEmpty();
+    }
+  }
+
   @Test
   public void testWrapBooleanQuery() {
     TermQuery termQuery = termQuery("hello");

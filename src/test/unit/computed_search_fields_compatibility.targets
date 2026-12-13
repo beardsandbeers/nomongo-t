@@ -81,6 +81,7 @@
 //src/test/unit/java/com/xgen/mongot/util/bson:JsonCodecTest
 //src/test/unit/java/com/xgen/mongot/util/bson:ProtoConverterTest
 //src/test/unit/java/com/xgen/mongot/util:FieldPathTest
+//src/test/unit/java/com/xgen/mongot/index/lucene/query:ComputedBindingTest
 //src/test/unit/java/com/xgen/mongot/index/lucene/query:ComputedPredicateTest
 //src/test/unit/java/com/xgen/mongot/index/query:ComputedFieldsTest
 //src/test/unit/java/com/xgen/mongot/featureflag/dynamic:DynamicFeatureFlagRegistryTest
@@ -109,7 +110,6 @@
 //src/test/unit/java/com/xgen/mongot/index/lucene:LuceneAggregationSearchManagerTest
 //src/test/unit/java/com/xgen/mongot/server/command/search:ShardedSearchPlannerTest
 //src/test/unit/java/com/xgen/mongot/index/lucene/query/sort/comparator:ScopeFiltersTest
-//src/test/unit/java/com/xgen/mongot/index/lucene:ComputedTokenScoreDetailsTest
 //src/test/unit/java/com/xgen/mongot/index/lucene:LuceneScoreDetailsManagerTest
 //src/test/unit/java/com/xgen/mongot/index/query/operators:OperatorEmbeddedRootValidatorTest
 //src/test/unit/java/com/xgen/mongot/index/lucene:LuceneOperatorSearchManagerTest
